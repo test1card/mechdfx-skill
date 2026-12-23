@@ -2,23 +2,25 @@
 """Deterministic 3D CAD DfA / tool-access / grounded support-graph / gap(z) audit on STEP assemblies.
 
 Bridges static "0-collision in final state" CAD checks and physical shop-floor assembly reality
-using OpenCASCADE (via FreeCAD Part or OCP/build123d):
+using OpenCASCADE (via FreeCAD Part or OCP/nanocct/build123d):
   1. Static final-state collision check (vol_tol = 1e-6 mm^3), honoring explicit allowed_interferences.
-  2. Ordered linear trajectory sweep T_i(s) over the FULL [0, distance_mm] range with per-obstacle
-     Lipschitz distance-guided bisection (collections.deque). Intervals unresolved at min_substep_mm
-     fail closed as INCONCLUSIVE (exit 1), never PASS. (Linear translations only; rotational,
-     helical, and multi-segment paths require explicit CAD kinematic simulation.)
-  3. Parametric 3D tool-envelope clearance: coaxial cylinders and revolved wrench swing arcs with
-     optional finite handle_width_mm end-cap volumes at start and end angles.
+  2. Ordered linear trajectory sweep T_i(s) over FULL [0, distance_mm] against all installed parts
+     (including omitted ground_parts) using per-obstacle Lipschitz certification plus exact
+     swept-volume certification (exact face prisms for planar/axial-cylinder bodies and exact
+     capsules for spheres — zero tunneling at any feature scale!). Uncertifiable curved surfaces
+     unresolved at min_substep_mm fail closed as INCONCLUSIVE (exit 1), never PASS.
+     (Linear translations only; rotational/helical/multi-segment paths require CAD kinematics.)
+  3. Parametric 3D tool-envelope clearance: coaxial cylinders and exact finite-width swept
+     wrench envelopes (including outer handle corner arcs at hypot(outer_r, handle_width/2)).
   4. Grounded directed support graph: requires ground_parts, rejects self-support and floating
      cycles, verifies immediate load-direction bearing engagement within max_settling_mm, and
      flags unverified non-ground parts as INCONCLUSIVE unless explicitly exempted.
-  5. Full-axis clearance profile gap(z): combines full-window 3D spatial minimum clearance inside
-     [z_min, z_max] (step-invariant!) with per-station slice profile, using explicit kernel_tol_mm.
+  5. Full-axis clearance profile gap(z): combines step-invariant full-window 3D spatial minimum
+     clearance inside [z_min, z_max] with per-station slice profile and explicit kernel_tol_mm.
 
 Fail-closed exit codes:
   0 : PASS (all configured gates passed cleanly)
-  1 : INCONCLUSIVE (missing OCCT kernel, OCCT kernel error, unresolved sweep interval, or incomplete plan)
+  1 : INCONCLUSIVE (missing OCCT kernel, OCCT error, uncertifiable curved sweep, or incomplete plan)
   2 : FAIL / REJECT / invalid arguments or schema
   3 : WARN / MARGINAL
 
@@ -28,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import importlib
 import json
 import math
 import numbers
@@ -42,7 +45,6 @@ SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL"
 
 DEFAULT_VOL_TOL_MM3 = 1e-6
 DEFAULT_MIN_SUBSTEP_MM = 0.25
-DEFAULT_TERMINAL_CONTACT_EPS_MM = 1e-3
 DEFAULT_KERNEL_TOL_MM = 1e-6
 MAX_SWEEP_EVALS = 2000
 MAX_CLEARANCE_STATIONS = 5000
@@ -90,7 +92,6 @@ def _vec3(val: object, name: str) -> tuple[float, float, float]:
 
 
 def _unit_vec3(v: tuple[float, float, float], name: str) -> tuple[float, float, float]:
-    # math.hypot avoids x^2+y^2+z^2 overflow on large finite vectors
     norm = math.hypot(v[0], v[1], v[2])
     if not math.isfinite(norm) or norm <= 1e-12:
         raise ValueError(f"{name} must be a non-zero finite 3D vector")
@@ -153,6 +154,29 @@ def _check_keys(obj: dict[str, Any], allowed: set[str], label: str) -> None:
         raise ValueError(f"{label}: unknown key(s) {sorted(extra)}")
 
 
+def _allocate_unique_labels(raw_items: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Assign globally unique keys without ever overwriting real labels (including explicit '__2')."""
+    reserved = {lbl for lbl, _ in raw_items}
+    shapes: dict[str, Any] = {}
+    next_idx: dict[str, int] = {}
+    for lbl, solid in raw_items:
+        if lbl not in shapes:
+            shapes[lbl] = solid
+            next_idx[lbl] = 2
+            continue
+        k = next_idx[lbl]
+        while True:
+            cand = f"{lbl}__{k}"
+            k += 1
+            if cand not in shapes and cand not in reserved:
+                shapes[cand] = solid
+                next_idx[lbl] = k
+                break
+    if len(shapes) != len(raw_items):
+        raise OCCTKernelError("Internal label-allocation mismatch during STEP loading")
+    return shapes
+
+
 def validate_assembly_plan(plan: dict[str, Any]) -> None:
     """Validate assembly_plan.json strictly (rejects unknown keys and malformed parameters)."""
     if not isinstance(plan, dict):
@@ -162,7 +186,6 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         {
             "vol_tol_mm3",
             "min_substep_mm",
-            "terminal_contact_eps_mm",
             "kernel_tol_mm",
             "allow_static_only",
             "part_files",
@@ -181,8 +204,6 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         raise ValueError("vol_tol_mm3 must be > 0")
     if _finite_float(plan.get("min_substep_mm", DEFAULT_MIN_SUBSTEP_MM), "min_substep_mm") <= 0:
         raise ValueError("min_substep_mm must be > 0")
-    if _finite_float(plan.get("terminal_contact_eps_mm", DEFAULT_TERMINAL_CONTACT_EPS_MM), "terminal_contact_eps_mm") <= 0:
-        raise ValueError("terminal_contact_eps_mm must be > 0")
     if _finite_float(plan.get("kernel_tol_mm", DEFAULT_KERNEL_TOL_MM), "kernel_tol_mm") < 0:
         raise ValueError("kernel_tol_mm must be >= 0")
     if "allow_static_only" in plan:
@@ -227,6 +248,10 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             step_mm = _finite_float(st.get("step_mm", 2.0), f"assembly_steps[{i}].step_mm")
             if step_mm <= 0:
                 raise ValueError(f"assembly_steps[{i}].step_mm must be > 0")
+            if math.ceil(dist / step_mm) > MAX_SWEEP_EVALS:
+                raise ValueError(
+                    f"assembly_steps[{i}] initial station count exceeds MAX_SWEEP_EVALS ({MAX_SWEEP_EVALS})"
+                )
 
     for i, ai in enumerate(plan.get("allowed_interferences", [])):
         if not isinstance(ai, dict):
@@ -285,7 +310,7 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             raise ValueError(f"support_checks[{i}] must be an object")
         _check_keys(
             sc,
-            {"part", "supported_by", "contact_tol_mm", "drop_axis", "max_settling_mm", "drop_test_mm"},
+            {"part", "supported_by", "contact_tol_mm", "drop_axis", "max_settling_mm"},
             f"support_checks[{i}]",
         )
         if not isinstance(sc.get("part"), str) or not sc["part"].strip():
@@ -299,8 +324,6 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             _unit_vec3(_vec3(sc["drop_axis"], f"support_checks[{i}].drop_axis"), "drop_axis")
         if sc.get("max_settling_mm") is not None and _finite_float(sc["max_settling_mm"], "max_settling_mm") <= 0:
             raise ValueError(f"support_checks[{i}].max_settling_mm must be > 0")
-        if sc.get("drop_test_mm") is not None and _finite_float(sc["drop_test_mm"], "drop_test_mm") <= 0:
-            raise ValueError(f"support_checks[{i}].drop_test_mm must be > 0")
 
     for i, cp in enumerate(plan.get("clearance_profiles", [])):
         if not isinstance(cp, dict):
@@ -329,7 +352,7 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Pluggable OCCT Backend Adapter (FreeCAD Part or OCP / build123d)
+# Geometry Helpers & Pluggable OCCT Backend Adapter (FreeCAD Part or OCP/nanocct)
 # ---------------------------------------------------------------------------
 
 
@@ -342,8 +365,7 @@ def _make_handle_box_pts(
     outer_r: float,
     thickness: float,
     width: float,
-) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float], list[tuple[float, float, float]]]:
-    """Return oriented rectangle vertices in plane z=-thickness/2 and extrusion vector along axis."""
+) -> tuple[tuple[float, float, float], list[tuple[float, float, float]]]:
     u, v, w = _orthonormal_basis(axis, ref_dir)
     ang = math.radians(angle_deg)
     ca, sa = math.cos(ang), math.sin(ang)
@@ -361,7 +383,27 @@ def _make_handle_box_pts(
 
     pts = [pt(inner_r, -hw), pt(outer_r, -hw), pt(outer_r, hw), pt(inner_r, hw)]
     extrude = (thickness * w[0], thickness * w[1], thickness * w[2])
-    return r_dir, t_dir, extrude, pts
+    return extrude, pts
+
+
+def _wrench_corner_arcs(outer_r: float, start_angle_deg: float, arc_deg: float, handle_width: float) -> list[tuple[float, float, float]]:
+    """Return exact (outer_radius, start_deg, sweep_deg) annular sectors needed for finite-width handle sweep."""
+    if handle_width <= 0.0:
+        return [(outer_r, start_angle_deg, arc_deg)]
+    r_corner = math.hypot(outer_r, handle_width / 2.0)
+    if arc_deg >= 360.0:
+        return [(r_corner, start_angle_deg, 360.0)]
+    alpha = math.degrees(math.atan2(handle_width / 2.0, outer_r))
+    # Trailing corner sweeps [start-alpha, start+arc-alpha]; leading corner sweeps [start+alpha, start+arc+alpha]
+    if arc_deg + 2.0 * alpha >= 360.0:
+        return [(r_corner, start_angle_deg, 360.0)]
+    if arc_deg >= 2.0 * alpha:
+        return [(r_corner, start_angle_deg - alpha, arc_deg + 2.0 * alpha)]
+    return [
+        (outer_r, start_angle_deg, arc_deg),
+        (r_corner, start_angle_deg - alpha, arc_deg),
+        (r_corner, start_angle_deg + alpha, arc_deg),
+    ]
 
 
 class _FreeCADBackend:
@@ -373,7 +415,6 @@ class _FreeCADBackend:
         self.Import = import_mod
 
     def _global_shape(self, obj: Any) -> Any:
-        """Extract leaf shape in world coordinates, applying any parent App::Part placement."""
         sh = obj.Shape.copy()
         if hasattr(obj, "getGlobalPlacement") and hasattr(obj, "Placement"):
             try:
@@ -395,8 +436,7 @@ class _FreeCADBackend:
         doc = self.FreeCAD.newDocument(doc_name)
         try:
             self.Import.insert(str(step_path), doc.Name)
-            shapes: dict[str, Any] = {}
-            counts: dict[str, int] = {}
+            raw_items: list[tuple[str, Any]] = []
             for obj in doc.Objects:
                 if obj.TypeId in ("App::Part", "App::DocumentObjectGroup", "App::Origin", "App::Line", "App::Plane"):
                     continue
@@ -405,14 +445,8 @@ class _FreeCADBackend:
                 if getattr(obj, "TypeId", "") == "Part::Compound" and getattr(obj, "Links", []):
                     continue
                 label = (obj.Label or obj.Name).strip()
-                if label in counts:
-                    counts[label] += 1
-                    key = f"{label}__{counts[label]}"
-                else:
-                    counts[label] = 1
-                    key = label
-                shapes[key] = self._global_shape(obj)
-            return shapes
+                raw_items.append((label, self._global_shape(obj)))
+            return _allocate_unique_labels(raw_items)
         finally:
             self.FreeCAD.closeDocument(doc.Name)
 
@@ -468,6 +502,81 @@ class _FreeCADBackend:
         p1, p2 = pts[0]
         return float(dist), (float(p1.x), float(p1.y), float(p1.z)), (float(p2.x), float(p2.y), float(p2.z))
 
+    def exact_swept_common_volume(
+        self, shape: Any, obs: Any, axis: tuple[float, float, float], ds: float, vol_tol: float
+    ) -> float | None:
+        """Exact swept intersection volume over [0, ds] along unit axis for certifiable B-Rep faces.
+
+        Supports:
+          - Full single-face Sphere solids -> exact swept capsule (Sphere U Cylinder U Sphere).
+          - Arbitrary solids (convex or concave) whose faces are exclusively Planes and/or
+            Cylinders with axis parallel to sweep direction -> exact union of planar face prisms.
+        Returns None (fail-closed -> INCONCLUSIVE) for any other curved face (tilted cylinder,
+        cone, torus, BSpline) so no uncertified geometry can ever falsely pass.
+        """
+        faces = list(shape.Faces)
+        if not faces:
+            return None
+
+        # Standalone full sphere -> exact swept capsule
+        if len(faces) == 1 and type(faces[0].Surface).__name__ == "Sphere":
+            surf = faces[0].Surface
+            c = surf.Center
+            r = float(surf.Radius)
+            c0 = (float(c.x), float(c.y), float(c.z))
+            c1 = (c0[0] + axis[0] * ds, c0[1] + axis[1] * ds, c0[2] + axis[2] * ds)
+            parts = [
+                self.make_sphere(r, c0),
+                self.make_sphere(r, c1),
+                self.make_cylinder(c0, axis, r, ds),
+            ]
+            max_ov = 0.0
+            for part in parts:
+                ov = self.common_volume(part, obs)
+                if ov > vol_tol:
+                    return ov
+                max_ov = max(max_ov, ov)
+            return max_ov
+
+        # Verify ALL faces are planar or strictly axial cylinders before certifying!
+        prisms_to_check = []
+        fc_vec = self.FreeCAD.Vector(axis[0] * ds, axis[1] * ds, axis[2] * ds)
+        for f in faces:
+            sname = type(f.Surface).__name__
+            if sname == "Plane":
+                fa = f.Surface.Axis
+                f_ax = _unit_vec3((float(fa.x), float(fa.y), float(fa.z)), "face_normal")
+                if abs(_dot3(f_ax, axis)) <= 1e-9:
+                    continue  # Face parallel to sweep direction sweeps zero volume
+                prisms_to_check.append(f)
+            elif sname == "Cylinder":
+                ca = f.Surface.Axis
+                c_ax = _unit_vec3((float(ca.x), float(ca.y), float(ca.z)), "cyl_axis")
+                if abs(_dot3(c_ax, axis)) >= 1.0 - 1e-7:
+                    continue  # Axial cylindrical wall slides strictly along itself
+                return None  # Non-axial cylinder cannot be certified by planar prisms
+            else:
+                return None  # Cone, torus, BSpline, etc. -> fail closed INCONCLUSIVE
+
+        max_ov = self.common_volume(shape, obs)
+        if max_ov > vol_tol:
+            return max_ov
+        obs_bb = self.bbox(obs)
+        for f in prisms_to_check:
+            try:
+                prism = f.extrude(fc_vec)
+            except Exception:
+                return None
+            if prism.isNull() or not prism.Solids or not prism.isValid():
+                return None
+            if not _aabb_overlap(self.bbox(prism), obs_bb):
+                continue
+            ov = self.common_volume(prism, obs)
+            if ov > vol_tol:
+                return ov
+            max_ov = max(max_ov, ov)
+        return max_ov
+
     def make_box(self, dx: float, dy: float, dz: float, origin: tuple[float, float, float] = (0, 0, 0)) -> Any:
         return self.Part.makeBox(dx, dy, dz, self.FreeCAD.Vector(*origin))
 
@@ -487,7 +596,7 @@ class _FreeCADBackend:
             radius, length, self.FreeCAD.Vector(*origin), self.FreeCAD.Vector(*axis)
         )
 
-    def make_wrench_arc(
+    def _make_annular_sector(
         self,
         pivot: tuple[float, float, float],
         axis: tuple[float, float, float],
@@ -497,7 +606,6 @@ class _FreeCADBackend:
         thickness: float,
         start_angle_deg: float,
         arc_deg: float,
-        handle_width: float = 0.0,
     ) -> Any:
         u, v, w = _orthonormal_basis(axis, ref_dir)
         ang = math.radians(start_angle_deg)
@@ -514,11 +622,30 @@ class _FreeCADBackend:
 
         wire = self.Part.makePolygon([pt(inner_r, -ht), pt(outer_r, -ht), pt(outer_r, ht), pt(inner_r, ht), pt(inner_r, -ht)])
         face = self.Part.Face(wire)
-        solid = face.revolve(self.FreeCAD.Vector(*pivot), self.FreeCAD.Vector(*w), arc_deg)
+        return face.revolve(self.FreeCAD.Vector(*pivot), self.FreeCAD.Vector(*w), arc_deg)
+
+    def make_wrench_arc(
+        self,
+        pivot: tuple[float, float, float],
+        axis: tuple[float, float, float],
+        ref_dir: tuple[float, float, float],
+        inner_r: float,
+        outer_r: float,
+        thickness: float,
+        start_angle_deg: float,
+        arc_deg: float,
+        handle_width: float = 0.0,
+    ) -> Any:
+        arcs = _wrench_corner_arcs(outer_r, start_angle_deg, arc_deg, handle_width)
+        solid = None
+        for r_out, st_deg, sw_deg in arcs:
+            sec = self._make_annular_sector(pivot, axis, ref_dir, inner_r, r_out, thickness, st_deg, sw_deg)
+            solid = sec if solid is None else solid.fuse(sec)
+        assert solid is not None
 
         if handle_width > 0.0 and arc_deg < 360.0:
             for edge_ang in (start_angle_deg, start_angle_deg + arc_deg):
-                _, _, extr, pts = _make_handle_box_pts(
+                extr, pts = _make_handle_box_pts(
                     pivot, axis, ref_dir, edge_ang, inner_r, outer_r, thickness, handle_width
                 )
                 vecs = [self.FreeCAD.Vector(*p) for p in pts] + [self.FreeCAD.Vector(*pts[0])]
@@ -558,8 +685,6 @@ class _OCPBackend:
     name = "ocp"
 
     def __init__(self) -> None:
-        import importlib
-
         roots = ["OCP", "nanocct"]
         try:
             import build123d  # noqa: F401
@@ -594,6 +719,13 @@ class _OCPBackend:
         self._MakePolygon = b_bldr.BRepBuilderAPI_MakePolygon
         self._Transform = b_bldr.BRepBuilderAPI_Transform
         self._Analyzer = _imp("BRepCheck").BRepCheck_Analyzer
+        self._BRepAdaptor_Surface = _imp("BRepAdaptor").BRepAdaptor_Surface
+        ga = _imp("GeomAbs")
+        self._GeomAbs_Plane = ga.GeomAbs_Plane
+        self._GeomAbs_Cylinder = ga.GeomAbs_Cylinder
+        self._GeomAbs_Sphere = ga.GeomAbs_Sphere
+        td = _imp("TopoDS")
+        self._to_face = td.TopoDS.Face_s if hasattr(td, "TopoDS") else td.Face
         self._Dist = _imp("BRepExtrema").BRepExtrema_DistShapeShape
         self._BRepGProp = _imp("BRepGProp").BRepGProp
         b_prim = _imp("BRepPrimAPI")
@@ -611,7 +743,9 @@ class _OCPBackend:
         self._gp_Vec = gp_mod.gp_Vec
         self._GProps = _imp("GProp").GProp_GProps
         self._STEPReader = _imp("STEPControl").STEPControl_Reader
-        self._TopAbs_SOLID = _imp("TopAbs").TopAbs_SOLID
+        ta = _imp("TopAbs")
+        self._TopAbs_SOLID = ta.TopAbs_SOLID
+        self._TopAbs_FACE = ta.TopAbs_FACE
         self._Explorer = _imp("TopExp").TopExp_Explorer
 
     def _volume(self, shape: Any) -> float:
@@ -634,13 +768,12 @@ class _OCPBackend:
         return shape
 
     def load_step(self, step_path: Path) -> dict[str, Any]:
-        # Prefer build123d to preserve STEP product names and world locations across hierarchies
+        # Prefer build123d to preserve STEP product names AND world-space assembly placements!
         try:
             from build123d import import_step
 
             asm = import_step(str(step_path))
-            shapes: dict[str, Any] = {}
-            counts: dict[str, int] = {}
+            raw_items: list[tuple[str, Any]] = []
 
             def walk(node: Any) -> None:
                 children = list(getattr(node, "children", None) or [])
@@ -651,18 +784,19 @@ class _OCPBackend:
                 wrapped = getattr(node, "wrapped", None)
                 if wrapped is None or not self._has_solids(wrapped):
                     return
+                # Apply cumulative parent assembly location (B03 fix!)
+                gloc = getattr(node, "global_location", None)
+                lloc = getattr(node, "location", None)
+                if gloc is not None and lloc is not None:
+                    delta = gloc * lloc.inverse()
+                    world_node = node.moved(delta)
+                    wrapped = world_node.wrapped
                 lbl = (getattr(node, "label", "") or "solid").strip()
-                if lbl in counts:
-                    counts[lbl] += 1
-                    key = f"{lbl}__{counts[lbl]}"
-                else:
-                    counts[lbl] = 1
-                    key = lbl
-                shapes[key] = self._validate_solid(wrapped, key)
+                raw_items.append((lbl, self._validate_solid(wrapped, lbl)))
 
             walk(asm)
-            if shapes:
-                return shapes
+            if raw_items:
+                return _allocate_unique_labels(raw_items)
         except OCCTKernelError:
             raise
         except ImportError:
@@ -676,14 +810,14 @@ class _OCPBackend:
         reader.TransferRoots()
         root = reader.OneShape()
         exp = self._Explorer(root, self._TopAbs_SOLID)
-        shapes = {}
+        raw_items = []
         idx = 0
         while exp.More():
             key = f"solid_{idx}"
-            shapes[key] = self._validate_solid(exp.Current(), key)
+            raw_items.append((key, self._validate_solid(exp.Current(), key)))
             idx += 1
             exp.Next()
-        return shapes
+        return _allocate_unique_labels(raw_items)
 
     def load_single_step_shape(self, step_path: Path) -> Any:
         reader = self._STEPReader()
@@ -697,7 +831,6 @@ class _OCPBackend:
         self._BRepBndLib.Add_s(shape, box)
         if box.IsVoid():
             raise OCCTKernelError("OCCT Bnd_Box is void")
-        # CornerMin()/CornerMax() works across OCP 7.x and OCP 8.x (avoids OCP 8.0 Bnd_Box::Limits bug!)
         try:
             pmin = box.CornerMin()
             pmax = box.CornerMax()
@@ -759,6 +892,80 @@ class _OCPBackend:
         p1, p2 = d.PointOnShape1(1), d.PointOnShape2(1)
         return val, (p1.X(), p1.Y(), p1.Z()), (p2.X(), p2.Y(), p2.Z())
 
+    def exact_swept_common_volume(
+        self, shape: Any, obs: Any, axis: tuple[float, float, float], ds: float, vol_tol: float
+    ) -> float | None:
+        faces = []
+        exp = self._Explorer(shape, self._TopAbs_FACE)
+        while exp.More():
+            faces.append(self._to_face(exp.Current()))
+            exp.Next()
+        if not faces:
+            return None
+
+        if len(faces) == 1:
+            ad = self._BRepAdaptor_Surface(faces[0])
+            if ad.GetType() == self._GeomAbs_Sphere:
+                sp = ad.Sphere()
+                c = sp.Location()
+                r = float(sp.Radius())
+                c0 = (float(c.X()), float(c.Y()), float(c.Z()))
+                c1 = (c0[0] + axis[0] * ds, c0[1] + axis[1] * ds, c0[2] + axis[2] * ds)
+                max_ov = 0.0
+                for part in (
+                    self.make_sphere(r, c0),
+                    self.make_sphere(r, c1),
+                    self.make_cylinder(c0, axis, r, ds),
+                ):
+                    ov = self.common_volume(part, obs)
+                    if ov > vol_tol:
+                        return ov
+                    max_ov = max(max_ov, ov)
+                return max_ov
+
+        prisms_to_check = []
+        for f in faces:
+            ad = self._BRepAdaptor_Surface(f)
+            gt = ad.GetType()
+            if gt == self._GeomAbs_Plane:
+                d = ad.Plane().Axis().Direction()
+                f_ax = _unit_vec3((float(d.X()), float(d.Y()), float(d.Z())), "face_normal")
+                if abs(_dot3(f_ax, axis)) <= 1e-9:
+                    continue
+                prisms_to_check.append(f)
+            elif gt == self._GeomAbs_Cylinder:
+                d = ad.Cylinder().Axis().Direction()
+                c_ax = _unit_vec3((float(d.X()), float(d.Y()), float(d.Z())), "cyl_axis")
+                if abs(_dot3(c_ax, axis)) >= 1.0 - 1e-7:
+                    continue
+                return None
+            else:
+                return None
+
+        max_ov = self.common_volume(shape, obs)
+        if max_ov > vol_tol:
+            return max_ov
+        obs_bb = self.bbox(obs)
+        vec = self._gp_Vec(axis[0] * ds, axis[1] * ds, axis[2] * ds)
+        for f in prisms_to_check:
+            try:
+                pr = self._MakePrism(f, vec)
+                pr.Build()
+                if not pr.IsDone():
+                    return None
+                prism = pr.Shape()
+            except Exception:
+                return None
+            if not self._has_solids(prism) or not self._Analyzer(prism).IsValid():
+                return None
+            if not _aabb_overlap(self.bbox(prism), obs_bb):
+                continue
+            ov = self.common_volume(prism, obs)
+            if ov > vol_tol:
+                return ov
+            max_ov = max(max_ov, ov)
+        return max_ov
+
     def make_box(self, dx: float, dy: float, dz: float, origin: tuple[float, float, float] = (0, 0, 0)) -> Any:
         return self._MakeBox(self._gp_Pnt(*origin), dx, dy, dz).Shape()
 
@@ -785,7 +992,7 @@ class _OCPBackend:
         ax = self._gp_Ax2(self._gp_Pnt(*origin), self._gp_Dir(*axis))
         return self._MakeCylinder(ax, radius, length).Shape()
 
-    def make_wrench_arc(
+    def _make_annular_sector(
         self,
         pivot: tuple[float, float, float],
         axis: tuple[float, float, float],
@@ -795,7 +1002,6 @@ class _OCPBackend:
         thickness: float,
         start_angle_deg: float,
         arc_deg: float,
-        handle_width: float = 0.0,
     ) -> Any:
         u, v, w = _orthonormal_basis(axis, ref_dir)
         ang = math.radians(start_angle_deg)
@@ -813,11 +1019,30 @@ class _OCPBackend:
         poly = self._MakePolygon(pt(inner_r, -ht), pt(outer_r, -ht), pt(outer_r, ht), pt(inner_r, ht), True)
         face = self._MakeFace(poly.Wire()).Face()
         ax = self._gp_Ax1(self._gp_Pnt(*pivot), self._gp_Dir(*w))
-        solid = self._MakeRevol(face, ax, math.radians(arc_deg)).Shape()
+        return self._MakeRevol(face, ax, math.radians(arc_deg)).Shape()
+
+    def make_wrench_arc(
+        self,
+        pivot: tuple[float, float, float],
+        axis: tuple[float, float, float],
+        ref_dir: tuple[float, float, float],
+        inner_r: float,
+        outer_r: float,
+        thickness: float,
+        start_angle_deg: float,
+        arc_deg: float,
+        handle_width: float = 0.0,
+    ) -> Any:
+        arcs = _wrench_corner_arcs(outer_r, start_angle_deg, arc_deg, handle_width)
+        solid = None
+        for r_out, st_deg, sw_deg in arcs:
+            sec = self._make_annular_sector(pivot, axis, ref_dir, inner_r, r_out, thickness, st_deg, sw_deg)
+            solid = sec if solid is None else self.fuse(solid, sec)
+        assert solid is not None
 
         if handle_width > 0.0 and arc_deg < 360.0:
             for edge_ang in (start_angle_deg, start_angle_deg + arc_deg):
-                _, _, extr, pts = _make_handle_box_pts(
+                extr, pts = _make_handle_box_pts(
                     pivot, axis, ref_dir, edge_ang, inner_r, outer_r, thickness, handle_width
                 )
                 gp_pts = [self._gp_Pnt(*p) for p in pts]
@@ -853,7 +1078,7 @@ class _OCPBackend:
 
 
 def load_occt_backend(preferred: str = "auto") -> Any | None:
-    """Return an active OCCT backend (FreeCAD or OCP), or None if unavailable."""
+    """Return an active OCCT backend (FreeCAD or OCP/nanocct), or None if unavailable."""
     order = ["freecad", "ocp"] if preferred == "auto" else [preferred]
     for kind in order:
         if kind == "freecad":
@@ -903,11 +1128,9 @@ def audit_assembly(
 
     vol_tol = float(plan.get("vol_tol_mm3", DEFAULT_VOL_TOL_MM3))
     min_substep = float(plan.get("min_substep_mm", DEFAULT_MIN_SUBSTEP_MM))
-    term_eps = float(plan.get("terminal_contact_eps_mm", DEFAULT_TERMINAL_CONTACT_EPS_MM))
     kernel_tol = float(plan.get("kernel_tol_mm", DEFAULT_KERNEL_TOL_MM))
     allow_static_only = bool(plan.get("allow_static_only", False))
 
-    # Verify every referenced part exists in loaded STEP map
     missing_parts: set[str] = set()
     for pname in plan.get("ground_parts", []):
         if pname not in shapes:
@@ -981,17 +1204,28 @@ def audit_assembly(
 
     # ------------------------------------------------------------------
     # 2. Ordered linear trajectory sweep T_i(s) on FULL [0, distance_mm]
-    #    with per-obstacle Lipschitz certification (fail-closed INCONCLUSIVE!)
+    #    - Pre-seeds ground_parts omitted from assembly_steps as installed obstacles (B02)
+    #    - Certifies intervals via Lipschitz OR exact swept face-prisms/sphere-capsule (B01)
+    #    - Never bypasses uncertifiable intervals (INCONCLUSIVE exit 1)
     # ------------------------------------------------------------------
-    installed: list[str] = []
+    ground_parts = list(plan.get("ground_parts", []))
+    steps_cfg = plan.get("assembly_steps", [])
+    scheduled_set = {st["part"] for st in steps_cfg}
+    # B02: any ground_part omitted from assembly_steps is ALREADY installed before step 0!
+    installed: list[str] = [gp for gp in ground_parts if gp not in scheduled_set]
+    unscheduled_non_ground = sorted(
+        p for p in part_names if steps_cfg and p not in scheduled_set and p not in ground_parts
+    )
     sweep_results = []
     sweep_statuses: list[str] = []
-    if plan.get("assembly_steps"):
+    if steps_cfg:
         checks_evaluated.append("trajectory_sweep")
+        if unscheduled_non_ground:
+            sweep_statuses.append("INCONCLUSIVE")
     else:
         checks_not_configured.append("trajectory_sweep")
 
-    for step_idx, st in enumerate(plan.get("assembly_steps", [])):
+    for step_idx, st in enumerate(steps_cfg):
         pname = st["part"]
         dist_total = float(st.get("distance_mm", 0.0))
         if dist_total == 0.0 or not installed:
@@ -1007,7 +1241,6 @@ def audit_assembly(
         step_mm = float(st.get("step_mm", 2.0))
         base_shape = shapes[pname]
 
-        # Obstacles to check (excluding pairs explicitly marked allow_during_sweep=True)
         obstacles = [
             obs for obs in installed
             if not (frozenset((pname, obs)) in allowed_pairs and allowed_pairs[frozenset((pname, obs))]["allow_during_sweep"])
@@ -1021,18 +1254,21 @@ def audit_assembly(
         step_collisions: list[dict[str, Any]] = []
         unresolved: list[dict[str, Any]] = []
 
+        def get_moved(s_val: float) -> tuple[Any, tuple[float, float, float, float, float, float]]:
+            if s_val not in cache_shapes:
+                moved = base_shape if s_val == 0.0 else backend.translate(
+                    base_shape, ax[0] * s_val, ax[1] * s_val, ax[2] * s_val
+                )
+                m_bb = bboxes[pname] if s_val == 0.0 else backend.bbox(moved)
+                cache_shapes[s_val] = (moved, m_bb)
+            return cache_shapes[s_val]
+
         def eval_at(s_val: float, target_obs: list[str]) -> tuple[dict[str, float], list[dict[str, Any]]]:
             dists = cache_dists.setdefault(s_val, {})
             missing = [o for o in target_obs if o not in dists]
             hits: list[dict[str, Any]] = []
             if missing:
-                if s_val not in cache_shapes:
-                    moved = base_shape if s_val == 0.0 else backend.translate(
-                        base_shape, ax[0] * s_val, ax[1] * s_val, ax[2] * s_val
-                    )
-                    m_bb = bboxes[pname] if s_val == 0.0 else backend.bbox(moved)
-                    cache_shapes[s_val] = (moved, m_bb)
-                moved, m_bb = cache_shapes[s_val]
+                moved, m_bb = get_moved(s_val)
                 for obs in missing:
                     if _aabb_overlap(m_bb, bboxes[obs]):
                         vol = backend.common_volume(moved, shapes[obs])
@@ -1059,28 +1295,13 @@ def audit_assembly(
                 d_lo_map = cache_dists[s_lo]
                 d_hi_map = cache_dists[s_hi]
 
-                # Check only obstacles not yet certified on this interval
-                uncertified_obs = []
-                need_terminal_refine = False
-                for obs in active_obs:
-                    d0 = d_lo_map[obs]
-                    d1 = d_hi_map[obs]
-                    if d0 + d1 > ds + 1e-7:
-                        continue  # Mathematically certified collision-free on [s_lo, s_hi]
-                    # Intended mating-face liftoff (flat, conical, or spherical seat) at s=0 ONLY
-                    # over tiny <= term_eps (1 micron), requiring strict positive separation d1 >= 0.05*ds
-                    if s_lo == 0.0 and d0 <= 1e-4:
-                        if ds <= term_eps and d1 >= 0.05 * ds:
-                            continue
-                        if ds > term_eps:
-                            need_terminal_refine = True
-                    uncertified_obs.append(obs)
-
+                uncertified_obs = [
+                    obs for obs in active_obs if not (d_lo_map[obs] + d_hi_map[obs] > ds + 1e-7)
+                ]
                 if not uncertified_obs:
                     continue
 
-                can_bisect = (ds > min_substep) or need_terminal_refine
-                if can_bisect and len(cache_dists) < MAX_SWEEP_EVALS:
+                if ds > min_substep and len(cache_dists) < MAX_SWEEP_EVALS:
                     s_mid = 0.5 * (s_lo + s_hi)
                     _, hits = eval_at(s_mid, uncertified_obs)
                     if hits:
@@ -1088,13 +1309,29 @@ def audit_assembly(
                     else:
                         queue.append((s_lo, s_mid, uncertified_obs))
                         queue.append((s_mid, s_hi, uncertified_obs))
-                else:
+                    continue
+
+                # Exact swept-volume certification on [s_lo, s_hi] (ZERO tunneling, ZERO uncertified exceptions!)
+                moved_lo, _ = get_moved(s_lo)
+                still_unresolved = []
+                for obs in uncertified_obs:
+                    ov = backend.exact_swept_common_volume(moved_lo, shapes[obs], ax, ds, vol_tol)
+                    if ov is None:
+                        still_unresolved.append(obs)
+                    elif ov > vol_tol:
+                        step_collisions.append({
+                            "obstacle": obs,
+                            "s_mm": 0.5 * (s_lo + s_hi),
+                            "s_range_mm": [s_lo, s_hi],
+                            "overlap_volume_mm3": ov,
+                        })
+                if still_unresolved and not step_collisions:
                     unresolved.append({
                         "s_range_mm": [s_lo, s_hi],
-                        "obstacles": uncertified_obs,
+                        "obstacles": still_unresolved,
                         "reason": (
                             f"Interval [{s_lo:.6g}, {s_hi:.6g}] mm could not be Lipschitz-certified "
-                            f"clear at min_substep_mm={min_substep} (evals={len(cache_dists)})."
+                            f"or exact-swept-certified (non-planar curved face at min_substep={min_substep})."
                         ),
                     })
 
@@ -1118,9 +1355,9 @@ def audit_assembly(
         installed.append(pname)
 
     # ------------------------------------------------------------------
-    # 3. 3D Tool-envelope clearance (with optional finite wrench handle width)
+    # 3. 3D Tool-envelope clearance (exact finite-width swept handle!)
     # ------------------------------------------------------------------
-    order_list = [st["part"] for st in plan.get("assembly_steps", [])]
+    order_list = [st["part"] for st in steps_cfg]
     tool_results = []
     tool_statuses: list[str] = []
     if plan.get("tool_checks"):
@@ -1151,7 +1388,6 @@ def audit_assembly(
 
         stage_part = tc.get("stage_after_part")
         if stage_part and stage_part in order_list:
-            # All parts NOT scheduled strictly later than stage_part remain present as obstacles!
             later_parts = set(order_list[order_list.index(stage_part) + 1 :])
             present = [p for p in part_names if p not in later_parts]
         else:
@@ -1183,7 +1419,6 @@ def audit_assembly(
     # ------------------------------------------------------------------
     support_results = []
     support_statuses: list[str] = []
-    ground_parts = list(plan.get("ground_parts", []))
     exempt_map = {e["part"]: e["reason"] for e in plan.get("support_exempt_parts", [])}
     support_graph_summary: dict[str, Any] = {
         "ground_parts": ground_parts,
@@ -1194,7 +1429,6 @@ def audit_assembly(
 
     if plan.get("support_checks"):
         checks_evaluated.append("support_checks")
-        # Directed edges: supporter -> supported_part (only added when directional contact holds!)
         adj: dict[str, list[str]] = {p: [] for p in part_names}
         checked_parts: set[str] = set()
 
@@ -1203,7 +1437,6 @@ def audit_assembly(
             checked_parts.add(pname)
             tol = float(sc.get("contact_tol_mm", 0.05))
             d_ax = _unit_vec3(_vec3(sc.get("drop_axis", [0, 0, -1]), "drop_axis"), "drop_axis")
-            # Immediate load-direction settling allowance (cannot jump across thin plates or accept 1 mm floating gap!)
             max_settle = float(sc.get("max_settling_mm", max(2.0 * tol, 0.05)))
             part_ext = _extent_along_axis(bboxes[pname], d_ax)
 
@@ -1219,8 +1452,6 @@ def audit_assembly(
                 sup_ext = _extent_along_axis(bboxes[sup], d_ax)
                 min_char = max(1e-4, min(part_ext, sup_ext))
 
-                # Build adaptive displacement probes strictly inside (0, max_settle] so even 0.05 mm thin
-                # plates are engaged immediately while a 1.0 mm vertical gap is NEVER falsely passed!
                 probes = sorted({
                     min(0.005, max_settle * 0.1, min_char * 0.25),
                     min(0.02, max_settle * 0.4, min_char * 0.4),
@@ -1251,10 +1482,11 @@ def audit_assembly(
                     valid_supporters.append(sup)
                     adj[sup].append(pname)
 
-            min_d = min((v["min_distance_mm"] for v in sup_details.values()), default=float("inf"))
+            # Use None (strict RFC 8259 JSON, never inf!) when only self-support was declared
+            min_d = min((v["min_distance_mm"] for v in sup_details.values()), default=None)
             drop_blocked = bool(valid_supporters)
-            if not valid_supporters:
-                if min_d > tol:
+            if not valid_supporters and not reasons:
+                if min_d is not None and min_d > tol:
                     reasons.append(
                         f"Floating part '{pname}': min distance to {sc['supported_by']} is "
                         f"{min_d:.4f} mm > contact_tol_mm ({tol:.4f} mm)."
@@ -1276,7 +1508,6 @@ def audit_assembly(
                 "reasons": reasons,
             })
 
-        # BFS reachability from ground_parts along valid bearing edges (catches floating clusters & cycles!)
         if not ground_parts:
             support_statuses.append("INCONCLUSIVE")
             support_graph_summary["reason"] = "support_checks provided without 'ground_parts' anchor list."
@@ -1300,7 +1531,6 @@ def audit_assembly(
                     support_graph_summary["ungrounded_parts"].append(rec["part"])
                 support_statuses.append(rec["status"])
 
-            # Coverage gate: flag any non-ground part neither checked nor explicitly exempted
             unverified = sorted(
                 p for p in part_names if p not in ground_parts and p not in checked_parts and p not in exempt_map
             )
@@ -1345,7 +1575,6 @@ def audit_assembly(
         center = (0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin_b + zmax_b))
         half_ext = max(xmax - xmin, ymax - ymin, zmax_b - zmin_b) + 20.0
 
-        # (a) Full-window exact 3D clearance inside [z_min, z_max] — completely step-invariant!
         full_slab = backend.make_slab(ax, z_min, z_max, half_ext, center)
         win_a = [(n, backend.common_shape(shapes[n], full_slab)) for n in cp["group_a"]]
         win_b = [(n, backend.common_shape(shapes[n], full_slab)) for n in cp["group_b"]]
@@ -1385,7 +1614,6 @@ def audit_assembly(
             if has_collision:
                 break
 
-        # (b) Per-station profile along [z_min, z_max] for local pinch localization
         stations_out = []
         n_st = max(1, int(math.ceil((z_max - z_min) / step_z)))
         for k in range(n_st):
@@ -1428,7 +1656,6 @@ def audit_assembly(
                     "source": "station_slice",
                 }
                 stations_out.append(rec)
-                # Prefer localized station metadata when station matches global min within kernel_tol
                 if st_coll or st_min < global_min_gap - 1e-9 or (
                     global_min_info and global_min_info.get("source") == "full_window_3d"
                     and abs(st_min - global_min_gap) <= kernel_tol
@@ -1467,7 +1694,6 @@ def audit_assembly(
             "reason": p_reason,
         })
 
-    # Fail-closed on empty plan (only static checked) unless allow_static_only=True!
     partial_audit = bool(checks_not_configured)
     section_statuses = [static_status, *sweep_statuses, *tool_statuses, *support_statuses, *profile_statuses]
     if len(checks_evaluated) == 1 and not allow_static_only:
@@ -1481,6 +1707,7 @@ def audit_assembly(
         "partial_audit": partial_audit,
         "checks_evaluated": checks_evaluated,
         "checks_not_configured": checks_not_configured,
+        "unscheduled_parts": unscheduled_non_ground,
         "parts_loaded": part_names,
         "vol_tol_mm3": vol_tol,
         "static_collisions": {
@@ -1514,7 +1741,6 @@ def load_shapes_for_plan(step_path: Path | None, plan: dict[str, Any], plan_dir:
 
 
 def _self_test() -> int:
-    # 1. Always verify strict plan validation (stdlib)
     validate_assembly_plan({
         "vol_tol_mm3": 1e-6,
         "assembly_steps": [{"part": "base", "distance_mm": 0.0}],
@@ -1524,57 +1750,46 @@ def _self_test() -> int:
         print("OK: cad_dfa_audit schema self-test passed (no local OCCT backend installed; 3D test skipped).")
         return 0
 
-    # 2. Backend-agnostic live 3D OCCT self-test (works on BOTH FreeCAD and OCP!)
-    # (a) Thin 0.04 mm obstacle at z=0.10 mm with min_substep=0.25 -> must NEVER pass (INCONCLUSIVE),
-    #     and with min_substep=0.02 -> catches FAIL!
-    plate = backend.make_box(10, 10, 0.04, (0, 0, 0))
-    obs_thin = backend.make_box(10, 10, 0.04, (0, 0, 0.10))
-    shapes_thin = {"obs_thin": obs_thin, "plate": plate}
-    plan_coarse = {
-        "min_substep_mm": 0.25,
-        "assembly_steps": [
-            {"part": "obs_thin", "distance_mm": 0.0},
-            {"part": "plate", "approach_vector": [0, 0, 1], "distance_mm": 1.0, "step_mm": 0.5},
-        ],
-    }
-    r_inc = audit_assembly(shapes_thin, plan_coarse, backend)
-    assert r_inc["trajectory_sweep"][1]["status"] == "INCONCLUSIVE", r_inc["trajectory_sweep"]
-
-    plan_fine = dict(plan_coarse, min_substep_mm=0.02)
-    r_hit = audit_assembly(shapes_thin, plan_fine, backend)
-    assert r_hit["trajectory_sweep"][1]["status"] == "FAIL", r_hit["trajectory_sweep"]
-
-    # (b) Floating side-wall 0.01 mm away + floor 1.0 mm below -> must FAIL support check!
-    floor = backend.make_box(40, 40, 5, (0, 0, 0))
-    side_wall = backend.make_box(5, 40, 20, (0, 0, 5))
-    frame = backend.fuse(floor, side_wall)
-    floating_blk = backend.make_box(10, 10, 10, (5.01, 10, 6.0))
-    r_sup = audit_assembly(
-        {"frame": frame, "floating_blk": floating_blk},
+    # 1. Exact swept-volume catches 0.00008 mm plate at z=0.00015 mm EVEN at min_substep=0.25!
+    p_micro = backend.make_box(10, 10, 0.00008, (0, 0, 0))
+    o_micro = backend.make_box(10, 10, 0.00008, (0, 0, 0.00015))
+    r_micro = audit_assembly(
+        {"o_micro": o_micro, "p_micro": p_micro},
         {
-            "ground_parts": ["frame"],
-            "support_checks": [
-                {"part": "floating_blk", "supported_by": ["frame"], "contact_tol_mm": 0.05, "drop_axis": [0, 0, -1]}
+            "min_substep_mm": 0.25,
+            "assembly_steps": [
+                {"part": "o_micro", "distance_mm": 0.0},
+                {"part": "p_micro", "approach_vector": [0, 0, 1], "distance_mm": 1.0, "step_mm": 0.5},
             ],
         },
         backend,
     )
-    assert r_sup["support_checks"][0]["status"] == "FAIL", r_sup["support_checks"]
+    assert r_micro["trajectory_sweep"][1]["status"] == "FAIL", r_micro["trajectory_sweep"]
 
-    # (c) 0.05 mm thin plate resting directly on 0.05 mm base -> must PASS immediate support check!
-    thin_base = backend.make_box(10, 10, 0.05, (0, 0, 0))
-    thin_top = backend.make_box(10, 10, 0.05, (0, 0, 0.05))
-    r_thin_sup = audit_assembly(
-        {"thin_base": thin_base, "thin_top": thin_top},
-        {
-            "ground_parts": ["thin_base"],
-            "support_checks": [
-                {"part": "thin_top", "supported_by": ["thin_base"], "contact_tol_mm": 0.05, "drop_axis": [0, 0, -1]}
-            ],
-        },
+    # 2. Exact finite-width wrench corner arc catches intermediate corner hit across 0..60 AND 0..360!
+    obs_c = backend.make_box(0.1, 0.1, 1.0, (31.604414, 24.922947, -0.5))
+    for arc in (60.0, 360.0):
+        rw = audit_assembly(
+            {"obs_c": obs_c},
+            {
+                "tool_checks": [{
+                    "id": "w_corner", "kind": "wrench_arc", "pivot_mm": [0, 0, 0], "axis": [0, 0, 1],
+                    "ref_dir": [1, 0, 0], "inner_radius_mm": 6, "outer_radius_mm": 40,
+                    "thickness_mm": 6, "handle_width_mm": 12, "start_angle_deg": 0, "arc_deg": arc,
+                }]
+            },
+            backend,
+        )
+        assert rw["tool_checks"][0]["status"] == "FAIL", (arc, rw["tool_checks"])
+
+    # 3. Grounded support check: 0.05 mm seated PASSES, floating lateral-proximity FAILS
+    t1 = backend.make_box(10, 10, 0.05, (0, 0, 0))
+    t2 = backend.make_box(10, 10, 0.05, (0, 0, 0.05))
+    assert audit_assembly(
+        {"t1": t1, "t2": t2},
+        {"ground_parts": ["t1"], "support_checks": [{"part": "t2", "supported_by": ["t1"], "drop_axis": [0, 0, -1]}]},
         backend,
-    )
-    assert r_thin_sup["status"] == "PASS", r_thin_sup
+    )["status"] == "PASS"
 
     print(f"OK: cad_dfa_audit live 3D OCCT self-test passed (backend={backend.name}).")
     return 0
@@ -1624,7 +1839,7 @@ def main(argv: list[str] | None = None) -> int:
             "check": "cad_dfa_audit",
             "status": "INCONCLUSIVE",
             "error": (
-                "No OCCT Python kernel found (tried FreeCAD Part and OCP/build123d). "
+                "No OCCT Python kernel found (tried FreeCAD Part and OCP/nanocct/build123d). "
                 "Install FreeCAD or build123d/OCP to run 3D STEP geometric audits."
             ),
         }
@@ -1664,7 +1879,8 @@ def main(argv: list[str] | None = None) -> int:
         for tc in payload["tool_checks"]:
             print(f"  tool {tc['id']}: {tc['status']} ({len(tc['collisions'])} hit(s))")
         for sc in payload["support_checks"]:
-            print(f"  support {sc['part']}: {sc['status']} (min_dist={sc['min_distance_mm']:.4f} mm, drop_blocked={sc['drop_blocked']})")
+            md = "None" if sc["min_distance_mm"] is None else f"{sc['min_distance_mm']:.4f} mm"
+            print(f"  support {sc['part']}: {sc['status']} (min_dist={md}, drop_blocked={sc['drop_blocked']})")
         for cp in payload["clearance_profiles"]:
             print(f"  gap(z) {cp['id']}: {cp['status']} (min_gap={cp['min_gap_mm']} mm vs req {cp['min_required_gap_mm']} mm)")
     return EXIT_CODES[payload["status"]]

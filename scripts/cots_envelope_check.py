@@ -38,8 +38,14 @@ from typing import Any
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 
-PARAM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_]*)_(min|max)_([A-Za-z0-9]+)$")
-AFFINE_UNITS = {"c", "degc", "f", "degf"}
+PARAM_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9_]*)_(min|max)_([A-Za-z0-9]+)\Z")
+# Explicit ratio-scale unit allowlist for multiplicative derating_factor (excludes ALL temperature/affine scales!)
+DERATABLE_UNITS = {
+    "v", "mv", "kv", "a", "ma", "ua", "w", "mw", "kw",
+    "pa", "kpa", "mpa", "bar", "mbar", "psi",
+    "n", "kn", "nm", "rpm", "hz", "khz", "mhz",
+    "s", "ms", "mm", "m", "g", "kg",
+}
 
 
 def _is_bool_like(val: object) -> bool:
@@ -93,7 +99,7 @@ def _parse_channels(mapping: dict[str, Any], label: str) -> dict[tuple[str, str]
     for k, v in mapping.items():
         if k in ("environments", "prohibited_environments"):
             continue
-        m = PARAM_RE.match(k)
+        m = PARAM_RE.fullmatch(k)
         if not m:
             raise ValueError(
                 f"{label}: key {k!r} must match '<qty>_min_<unit>' or '<qty>_max_<unit>' "
@@ -233,10 +239,10 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                 df = _to_fraction(derating_raw[key_str], f"{cid}.derating_factor.{key_str}")
                 if not (0 < df <= 1):
                     raise ValueError(f"{cid}.derating_factor.{key_str} must be in (0, 1]")
-                if op_unit.lower() in AFFINE_UNITS or qty.lower() in ("t", "temp", "temperature"):
+                if op_unit.lower() not in DERATABLE_UNITS or qty.lower() in ("t", "temp", "temperature", "ambient"):
                     raise ValueError(
-                        f"{cid}.derating_factor.{key_str}: multiplicative derating is invalid for "
-                        "temperature / affine scales; use margin_required instead."
+                        f"{cid}.derating_factor.{key_str}: multiplicative derating is allowed only on "
+                        f"ratio-scale non-temperature units ({sorted(DERATABLE_UNITS)}); use margin_required instead."
                     )
                 if r_val <= 0:
                     raise ValueError(

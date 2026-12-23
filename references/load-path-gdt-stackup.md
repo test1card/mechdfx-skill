@@ -34,7 +34,9 @@ $$w_{\text{eff}} = t_{\min} - c_{\text{in,max}} - c_{\text{out,max}} > 0$$
   - **Conforming spherical seat:** `A_proj = (π/4) · (D_seat,outer² - D_seat,inner²)` (NOT hemispherical surface `2πr²`).
   - **Scope boundary (concentrated contact):** a rigid ball resting on a sharp bore edge (or cylinder on
     flat) is **non-conforming line/point contact** — nominal annular `F / A_proj` does NOT bound peak
-    Hertzian contact stress or edge brinelling; route concentrated contacts to Hertzian hand-calc or FEA (`FEMis`).
+    contact stress or edge brinelling. Classical Hertz equations require finite, well-defined local
+    radii of curvature (a sharp bore edge has undefined/singular curvature); verify actual machined
+    edge radius/chamfer and run suitable nonlinear contact FEA (`FEMis`) or valid Hertzian analysis.
   - **Bearing stress:** `σ_b = F / A_proj <= σ_allowable` against the *weaker* mating material.
 
 ## 3. Full-axis clearance profile `gap(z)`
@@ -54,18 +56,19 @@ bolt heads, collars, weld beads, sensor bosses, cable glands, or deflected hoses
 Evaluating O-rings at nominal dimensions misses both cold/loose leaks and hot/tight flange jacking.
 Run `scripts/tolerance_bearing_check.py oring-groove` across worst-case tolerance extremes:
 
-| Parameter | Worst-case screening formula | Typical static baseline (`ISO 3601-2` guidance) | Failure if violated |
+| Parameter | Worst-case screening formula | Conservative screening default (check `ISO 3601-2`) | Failure if violated |
 |---|---|---|---|
-| **Min squeeze (%)** | `(CS_min - (depth_max + gap_max)) / CS_min × 100` | `>= 15%` (`>= 10%` small dynamic) | Leak path at low compression / cold shrinkage |
-| **Max squeeze (%)** | `(CS_max - depth_min) / CS_max × 100` | `<= 30%` (static elastomer) | Permanent compression set, cracking, excess bolt load |
-| **Max groove fill (%)** | `A_ring_max / (depth_min · width_min - corner_loss) × 100` | `<= 85%` (target `70–85%`) | Elastomeric hydraulic lock → flange cannot close metal-to-metal |
+| **Min squeeze (%)** | `(CS_min - (depth_max + gap_max)) / CS_min × 100` | `>= 15%` static screening default (application-dependent in `ISO 3601-2`) | Leak path at low compression / cold shrinkage |
+| **Max squeeze (%)** | `(CS_max - depth_min) / CS_max × 100` | `<= 30%` static screening default | Permanent compression set, cracking, excess bolt load |
+| **Max groove fill (%)** | `A_ring_max / (depth_min · width_min - corner_loss) × 100` | `<= 85%` (`ISO 3601-2` / supplier guidance) | Elastomeric hydraulic lock → flange cannot close metal-to-metal |
 | **Min groove width** | `width_min > CS_max` (typically `1.25–1.40 × CS_nom`) | Strict `width_min > CS_max` | Seal pinched during install; zero lateral bulge volume |
 
-- **Beyond basic geometric screening:** for radial piston/rod seals, account for installed O-ring ID
-  stretch (`1–5%` target; stretch reduces effective cord cross-section `CS`!), elastomer thermal
-  expansion, chemical volume swell (can push fill > 95%!), gland type (face vs radial vs dovetail),
-  and surface finish (`Ra <= 0.8–1.6 µm` static, `<= 0.4–0.8 µm` vacuum/dynamic; circumferential lay).
-  Verify final gland dimensions against `ISO 3601-2` and your elastomer supplier's handbook.
+- **Beyond basic geometric screening:** `ISO 3601-2` specifies application-dependent compression and
+  stretch criteria by cross-section and gland type. For radial piston/rod seals, account for installed
+  O-ring ID stretch (typically `1–5%` screening range; stretch reduces effective cord cross-section `CS`),
+  elastomer thermal expansion, chemical volume swell (can push fill > 95%), gland type (face vs radial
+  vs dovetail), and surface finish (`Ra <= 0.8–1.6 µm` static, `<= 0.4–0.8 µm` vacuum/dynamic;
+  circumferential lay). Verify final gland dimensions against `ISO 3601-2` and your elastomer supplier's handbook.
 
 ## 5. Blind-tap walls, runout, CTE preload retention & brittle-material isolation
 

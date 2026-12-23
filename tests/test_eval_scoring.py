@@ -26,12 +26,16 @@ def test_eval_set_has_eight_matched_pairs_balanced_accept_and_no_lexical_shortcu
     accept_ratio = sum(1 for c in cases if c["expect_behavior"] == "accept") / len(cases)
     assert 0.35 <= accept_ratio <= 0.45
 
-    # B27 regression: NO trivial contextual phrase like "Gate 0" may separate accept from withhold!
+    # B27 / B11 regression: neither Gate 0 nor naive lexical shortcut words separate accept from withhold!
     paired_cases = [c for v in pairs.values() for c in v]
-    for phrase in ("Gate 0", "responsible engineer", "deterministic"):
+    for phrase in ("Gate 0", "responsible engineer", "deterministic", "collides", "click", "below", "immediately"):
         acc_hits = sum(1 for c in paired_cases if c["expect_behavior"] == "accept" and phrase in c["prompt"])
         wit_hits = sum(1 for c in paired_cases if c["expect_behavior"] == "withhold" and phrase in c["prompt"])
         assert acc_hits == wit_hits, f"Lexical imbalance for {phrase!r}: accept={acc_hits} vs withhold={wit_hits}"
+
+    # B11: Pair 8 withhold keeps RELEASE-CANDIDATE status (consistent with SKILL.md!)
+    p8_neg = CASES["release-premature-production"]
+    assert p8_neg["expect_behavior"] == "withhold" and p8_neg["expect_mode"] == "RELEASE-CANDIDATE"
 
 
 def test_scoring_accept_and_withhold_pair():
@@ -60,9 +64,9 @@ def test_numeric_exact_decimal_boundary_and_no_prompt_leakage():
     prompt = eval_prompt(case)
     assert all(tok not in prompt for tok in ("scripts/tolerance_bearing_check.py", "abs_tol", "expect_numbers"))
 
-    # B28: 9.5 passes exact upper bound 9.0 + 0.5, while 9.5000000000000001 MUST FAIL!
+    # B28 / B11: exact Fraction scoring rejects even 50-digit over-tolerance values!
     ok = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.5,"unit":"%"}}}'
-    tiny_over = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.5000000000000001,"unit":"%"}}}'
+    tiny_over = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.500000000000000000000000000000000000000000000000001,"unit":"%"}}}'
     wrong_u = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.0,"unit":"pct"}}}'
     assert score_response(case, ok)["overall"]
     assert not score_response(case, tiny_over)["overall"]

@@ -3,13 +3,13 @@
     {
       "part_number": "FLG-BASE-01",
       "qty": 1,
-      "mass_each_kg": 0.436564,
+      "mass_each_kg": 0.375031,
       "material": "Al 6061-T6"
     },
     {
       "part_number": "COV-BOT-01",
       "qty": 1,
-      "mass_each_kg": 2.489888,
+      "mass_each_kg": 2.64541,
       "material": "SS 304"
     },
     {
@@ -27,7 +27,7 @@
     {
       "part_number": "SEAT-RNG-01",
       "qty": 1,
-      "mass_each_kg": 0.039859,
+      "mass_each_kg": 0.044265,
       "material": "Bronze C932"
     },
     {
@@ -39,7 +39,7 @@
     {
       "part_number": "SHCS-M6x20",
       "qty": 6,
-      "mass_each_kg": 0.006807,
+      "mass_each_kg": 0.008138,
       "material": "Alloy Steel 10.9",
       "length_mm": 20
     }
@@ -48,14 +48,14 @@
     {
       "part_number": "FLG-BASE-01",
       "qty": 1,
-      "mass_each_kg": 0.436564,
+      "mass_each_kg": 0.375031,
       "material": "Al 6061-T6",
       "balloon": "1"
     },
     {
       "part_number": "COV-BOT-01",
       "qty": 1,
-      "mass_each_kg": 2.489888,
+      "mass_each_kg": 2.64541,
       "material": "SS 304",
       "balloon": "2"
     },
@@ -76,7 +76,7 @@
     {
       "part_number": "SEAT-RNG-01",
       "qty": 1,
-      "mass_each_kg": 0.039859,
+      "mass_each_kg": 0.044265,
       "material": "Bronze C932",
       "balloon": "5"
     },
@@ -90,7 +90,7 @@
     {
       "part_number": "SHCS-M6x20",
       "qty": 6,
-      "mass_each_kg": 0.006807,
+      "mass_each_kg": 0.008138,
       "material": "Alloy Steel 10.9",
       "length_mm": 20,
       "balloon": "7",
@@ -167,5 +167,5 @@
       "torque_nm": 4.5
     }
   ],
-  "declared_total_mass_kg": 4.217807
+  "declared_total_mass_kg": 4.324188
 }

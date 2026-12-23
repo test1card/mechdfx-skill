@@ -43,8 +43,9 @@ physical probe path that will measure it.
 - **Gauge access:** deep internal grooves, hidden back-side counterbores, and blind concentricity
   callouts often cannot be reached by standard micrometers or CMM styli without special fixtures.
 - **General tolerances:** avoid contradictory composite callouts. Specify general geometric tolerances
-  under `ISO 22081` / `ASME Y14.5` (noting legacy `ISO 2768-2` / `ISO 2768-mK` was superseded by
-  `ISO 22081`, and citing national standards such as DIN/GOST only when required by contract).
+  under `ISO 22081` / `ASME Y14.5` (noting that `ISO 22081` superseded the geometric part `ISO 2768-2`
+  — the `K` class in legacy `ISO 2768-mK` — whereas linear class `m` came from `ISO 2768-1`; cite
+  national standards such as DIN/GOST only when required by contract).
 
 ## 4. DFC / DFSC — Cost drivers, standardization & Gate 0 OEM verification
 

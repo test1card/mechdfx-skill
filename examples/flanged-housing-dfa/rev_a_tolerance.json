@@ -4,7 +4,7 @@
       "id": "seat_ring_to_base_thrust_land",
       "type": "bearing_wall",
       "t_min_mm": 1.6,
-      "d_inner_mm": 28.0,
+      "d_inner_mm": 28.5,
       "chamfer_in_max_mm": 0.8,
       "chamfer_out_max_mm": 0.8,
       "force_n": 3000,
@@ -21,6 +21,19 @@
       "groove_width_min_mm": 4.7,
       "groove_width_max_mm": 4.95,
       "groove_corner_radius_max_mm": 0.4
+    },
+    {
+      "id": "cover_m6_blind_tap",
+      "type": "blind_tap",
+      "part_thickness_min_mm": 27.8,
+      "drill_depth_max_mm": 12.2,
+      "nominal_dia_mm": 6.0,
+      "tap_drill_dia_mm": 5.0,
+      "pitch_mm": 1.0,
+      "thread_engagement_min_mm": 8.0,
+      "min_engagement_factor": 1.0,
+      "sealed_or_vacuum": false,
+      "vented": false
     },
     {
       "id": "clamp_bolt_m6",

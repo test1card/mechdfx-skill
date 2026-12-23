@@ -3,10 +3,54 @@
   "ground_parts": [
     "base_flange"
   ],
-  "support_exempt_parts": [
+  "allowed_interferences": [
     {
-      "part": "bottom_service_cover",
-      "reason": "Bottom flange cover retained upward in tension by fasteners and guide studs"
+      "parts": [
+        "clamp_bolt_1",
+        "bottom_service_cover"
+      ],
+      "reason": "ISO M6x1.0 threaded engagement (major D=6.0 mm in D=5.0 mm tap-drill bore)",
+      "allow_during_sweep": true
+    },
+    {
+      "parts": [
+        "clamp_bolt_2",
+        "bottom_service_cover"
+      ],
+      "reason": "ISO M6x1.0 threaded engagement (major D=6.0 mm in D=5.0 mm tap-drill bore)",
+      "allow_during_sweep": true
+    },
+    {
+      "parts": [
+        "clamp_bolt_3",
+        "bottom_service_cover"
+      ],
+      "reason": "ISO M6x1.0 threaded engagement (major D=6.0 mm in D=5.0 mm tap-drill bore)",
+      "allow_during_sweep": true
+    },
+    {
+      "parts": [
+        "clamp_bolt_4",
+        "bottom_service_cover"
+      ],
+      "reason": "ISO M6x1.0 threaded engagement (major D=6.0 mm in D=5.0 mm tap-drill bore)",
+      "allow_during_sweep": true
+    },
+    {
+      "parts": [
+        "clamp_bolt_5",
+        "bottom_service_cover"
+      ],
+      "reason": "ISO M6x1.0 threaded engagement (major D=6.0 mm in D=5.0 mm tap-drill bore)",
+      "allow_during_sweep": true
+    },
+    {
+      "parts": [
+        "clamp_bolt_6",
+        "bottom_service_cover"
+      ],
+      "reason": "ISO M6x1.0 threaded engagement (major D=6.0 mm in D=5.0 mm tap-drill bore)",
+      "allow_during_sweep": true
     }
   ],
   "assembly_steps": [
@@ -133,7 +177,7 @@
       "origin_mm": [
         52.0,
         0.0,
-        20.0
+        18.0
       ],
       "axis": [
         0,
@@ -153,7 +197,7 @@
       "pivot_mm": [
         52.0,
         0.0,
-        17.0
+        15.0
       ],
       "axis": [
         0,
@@ -296,6 +340,23 @@
         0,
         -1
       ]
+    },
+    {
+      "part": "bottom_service_cover",
+      "supported_by": [
+        "clamp_bolt_1",
+        "clamp_bolt_2",
+        "clamp_bolt_3",
+        "clamp_bolt_4",
+        "clamp_bolt_5",
+        "clamp_bolt_6"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
     }
   ],
   "clearance_profiles": [
@@ -308,8 +369,8 @@
         "outer_shroud"
       ],
       "axis": "z",
-      "z_min_mm": 14.0,
-      "z_max_mm": 74.0,
+      "z_min_mm": 12.0,
+      "z_max_mm": 72.0,
       "step_mm": 4.0,
       "min_required_gap_mm": 2.0
     }

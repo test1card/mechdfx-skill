@@ -21,21 +21,28 @@ DfX auditing, and shop-floor release-readiness Agent Skill designed as an orthog
   - Four stdlib-only calculators (`tolerance_bearing_check.py`, `ergonomics_check.py`,
     `cots_envelope_check.py`, `ssot_bom_check.py`) with exact `Decimal` JSON ingestion
     (`parse_float=Decimal`), exact `Fraction` / rigorous rational-interval arithmetic (isolated
-    `localcontext()`), strict JSON boolean validation, symmetric SSOT field checks, bidirectional
-    assembly torque checks, fail-closed `INCONCLUSIVE` (`exit 1`) on missing limits, and strict `--json`.
+    `localcontext()`), strict JSON boolean validation, independent blind-tap runout and engagement
+    checks, strict ratio-scale COTS derating allowlist, symmetric SSOT field checks, mandatory
+    bidirectional assembly torque checks, fail-closed `INCONCLUSIVE` (`exit 1`) on missing limits,
+    and strict `--json`.
   - Optional OpenCASCADE 3D STEP auditor (`cad_dfa_audit.py`, supporting `FreeCAD Part` and
-    `OCP`/`build123d` 7.x/8.x, failing closed with `exit 1` when no kernel is available or on any
+    `OCP`/`nanocct`/`build123d`, failing closed with `exit 1` when no kernel is available or on any
     OCCT kernel error) implementing static collisions, linear trajectory sweep `T_i(s)` over
-    `[0, distance_mm]` with per-obstacle Lipschitz certification, 3D cylinder & finite-width wrench
-    envelopes, grounded directed support graph + immediate load-direction bearing checks, world-space
-    STEP placements, and step-invariant full-window `gap(z)`.
+    `[0, distance_mm]` against all installed parts (including omitted `ground_parts`) with Lipschitz
+    + exact swept-volume certification (planar/axial-cylinder face prisms & sphere capsules;
+    uncertifiable curved faces exit `1`), 3D cylinder & exact finite-width wrench corner-arc
+    envelopes, grounded directed support graph + immediate load-direction bearing checks,
+    world-space STEP placements, globally unique duplicate-label allocation, and step-invariant
+    full-window `gap(z)`.
 - **Worked example, paired evals & CI (`examples/`, `evals/`, `tests/`, `.github/workflows/ci.yml`):**
   - Single-source parametric bolted flanged housing (`examples/flanged-housing-dfa/`, 12 modeled STEP
-    solids with all CAD/BOM/ergonomics masses, CoGs, and shoulder dimensions computed directly from
-    OCCT solids) comparing defective Rev A (`FAIL` across all 5 scripts despite `0` static collisions)
-    against fixed Rev B (`0` failures).
+    solids including ISO 4762 `M6×20` bolts engaging `bottom_service_cover`, machined `4.80 × 2.70 mm`
+    O-ring groove, Rev B chamfered guide studs and M6 jack-screw tapped holes, with all CAD/BOM/
+    ergonomics masses, CoGs, and shoulder dimensions computed directly from OCCT solids) comparing
+    defective Rev A (`FAIL` across all 5 scripts despite `0` static collisions) against fixed Rev B
+    (`0` failures, zero support exemptions).
   - Paired A/B eval rubric (`evals/prompts.json`: 20 cases, 8 matched single-variable `accept`/`withhold`
-    pairs with balanced context, 40% clean `accept` controls) + exact-Decimal neutral JSON scorer
-    (`scripts/run_skill_evals.py`).
-  - CI on Python 3.10–3.13 + dedicated live OCCT geometry job, manifest/index/OpenAI `interface:`/
-    anti-overfitting/privacy gates, and `claude plugin validate`.
+    pairs with balanced phrasing/context, 40% clean `accept` controls) + exact-rational (`Fraction`)
+    neutral JSON scorer (`scripts/run_skill_evals.py`).
+  - CI on Python 3.10–3.13 + dedicated live OCCT (`--backend ocp`) geometry job, manifest/index/
+    OpenAI `interface:`/anti-overfitting/privacy gates, and `claude plugin validate`.

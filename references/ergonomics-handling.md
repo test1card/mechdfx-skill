@@ -27,10 +27,11 @@ Gravity and alignment work against the technician whenever a part is installed f
 
 The `10 / 15 / 20 kg` values below are **configurable conservative internal screening thresholds**
 implemented in `scripts/ergonomics_check.py` — **not** a complete ergonomic compliance assessment.
-The Revised NIOSH Lifting Equation (RNLE) and ISO 11228-1 evaluate task-dependent multipliers
-(horizontal reach, vertical travel, asymmetry/twisting, lift frequency, coupling, and one-handed
-posture): an overhead or extended-reach one-handed task can be unacceptable well below `10 kg` and
-requires a separate task-specific ergonomic evaluation.
+The Revised NIOSH Lifting Equation (RNLE) covers **two-handed** lifting tasks with task-dependent
+multipliers (horizontal reach, vertical travel, asymmetry/twisting, lift frequency, and coupling),
+while ISO 11228-1 addresses broader manual lifting and carrying conditions; **one-handed**, overhead,
+or awkward-posture tasks fall outside RNLE's two-handed scope and can be unacceptable well below
+`10 kg`, requiring dedicated task-specific ergonomic evaluation.
 
 | Mass screening band (default) | Screening gate | Required mechanical provision |
 |---|---|---|

@@ -3,13 +3,13 @@
     {
       "part_number": "FLG-BASE-01",
       "qty": 1,
-      "mass_each_kg": 0.429113,
+      "mass_each_kg": 0.368289,
       "material": "Al 6061-T6"
     },
     {
       "part_number": "COV-BOT-01",
       "qty": 1,
-      "mass_each_kg": 2.474912,
+      "mass_each_kg": 2.620576,
       "material": "SS 304"
     },
     {
@@ -39,7 +39,7 @@
     {
       "part_number": "SHCS-M6x20",
       "qty": 6,
-      "mass_each_kg": 0.006807,
+      "mass_each_kg": 0.008138,
       "material": "Alloy Steel 10.9",
       "length_mm": 20
     }
@@ -48,14 +48,14 @@
     {
       "part_number": "FLG-BASE-01",
       "qty": 1,
-      "mass_each_kg": 0.429113,
+      "mass_each_kg": 0.368289,
       "material": "Al 6061-T6",
       "balloon": "1"
     },
     {
       "part_number": "COV-BOT-01",
       "qty": 1,
-      "mass_each_kg": 2.474912,
+      "mass_each_kg": 2.620576,
       "material": "SS 304",
       "balloon": "2"
     },
@@ -90,7 +90,7 @@
     {
       "part_number": "SHCS-M6x20",
       "qty": 6,
-      "mass_each_kg": 0.006807,
+      "mass_each_kg": 0.008138,
       "material": "Alloy Steel 10.9",
       "length_mm": 20,
       "balloon": "7",
@@ -167,5 +167,5 @@
       "torque_nm": 4.5
     }
   ],
-  "declared_total_mass_kg": 4.169495
+  "declared_total_mass_kg": 4.262321
 }

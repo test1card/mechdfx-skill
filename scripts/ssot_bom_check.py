@@ -424,7 +424,15 @@ def check_ssot_consistency(spec: dict[str, Any]) -> dict[str, Any]:
                     f"Torque-controlled BOM item '{pn}' ({b_row['torque_nm']} N*m) is missing from assembly_torques."
                 )
     else:
-        unchecked_sections.append("assembly_torques")
+        # B09: Never silently skip assembly_torques when BOM contains torque-controlled fasteners!
+        tq_bom_pns = sorted(pn for pn, r in bom_by_pn.items() if r.get("torque_nm") is not None)
+        if tq_bom_pns:
+            checked_sections.append("assembly_torques")
+            diffs["assembly_torques"].append(
+                f"BOM contains torque-controlled item(s) {tq_bom_pns}, but 'assembly_torques' is missing or null."
+            )
+        else:
+            unchecked_sections.append("assembly_torques")
 
     total_diffs = sum(len(v) for v in diffs.values())
     if total_diffs > 0:

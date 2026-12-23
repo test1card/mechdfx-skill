@@ -44,9 +44,10 @@ operating envelope (`[T_min, T_max]`, `[P_min, P_max]`, `V`, `I`, `W`, environme
 ## 3. Mode & safety state-machine verification (`IEC 60204-1` / `ISO 13849-1` context)
 
 Every powered, pressurized, heated, moving, or interlocked hardware system must pass a **risk-assessed
-6-mode safety state-machine table** (noting that full compliance with `IEC 60204-1` and `ISO 13849-1`
-additionally requires formal hazard/risk assessment, stop-category selection, performance-level `PLr`
-architecture, fault-exclusion/diagnostic-coverage analysis, and validation testing):
+6-mode safety state-machine table** (for electrical equipment of machinery and safety-related parts
+of control systems, full compliance with `IEC 60204-1` and `ISO 13849-1` additionally requires formal
+hazard/risk assessment, stop-category selection, performance-level `PLr` architecture, fault-exclusion/
+diagnostic-coverage analysis, and validation testing):
 
 | Operating Mode | Expected physical state | Armed protections & proven permissives | Gated steady-state trips (justified) | Hazard-specific safe state on fault |
 |---|---|---|---|---|

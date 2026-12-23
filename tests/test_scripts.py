@@ -89,12 +89,24 @@ def test_blind_tap_rejects_invalid_angle_zero_runout_and_string_booleans():
             part_thickness_min_mm=12, drill_depth_max_mm=10, nominal_dia_mm=6,
             tap_drill_dia_mm=5, point_angle_deg=270,
         )
-    # B15: 10 mm engagement in 10 mm cylindrical drill depth MUST FAIL (no tap chamfer runout!)
+    # B15 / B08: 10 mm engagement in 10 mm cylindrical drill depth MUST FAIL;
+    # runout=50 in 8 mm hole MUST FAIL; runout <= 0 raises ValueError; omitted engagement -> INCONCLUSIVE!
     r_no_runout = tbc.check_blind_tap(
         part_thickness_min_mm=25, drill_depth_max_mm=10, nominal_dia_mm=6,
         tap_drill_dia_mm=5, pitch_mm=1, thread_engagement_min_mm=10,
     )
     assert r_no_runout["status"] == "FAIL"
+    assert tbc.check_blind_tap(
+        part_thickness_min_mm=20, drill_depth_max_mm=8, nominal_dia_mm=6, thread_runout_mm=50, wall_only=True
+    )["status"] == "FAIL"
+    for bad_r in (0, -1):
+        with pytest.raises(ValueError):
+            tbc.check_blind_tap(
+                part_thickness_min_mm=20, drill_depth_max_mm=8, nominal_dia_mm=6, thread_runout_mm=bad_r
+            )
+    assert tbc.check_blind_tap(
+        part_thickness_min_mm=25, drill_depth_max_mm=12, nominal_dia_mm=6, tap_drill_dia_mm=5
+    )["status"] == "INCONCLUSIVE"
 
     # B16: string "false" MUST raise ValueError (never truthy-bypass venting gate!)
     with pytest.raises(ValueError):
@@ -290,14 +302,22 @@ def test_ergonomics_disassembly_requires_verified_jack_capacity():
 
 
 def test_cots_rejects_negative_derating_malformed_keys_and_cross_bound():
-    # B19: negative rated max (-20 C) with derating 0.5 MUST raise ValueError (never expand to -10 C!)
+    # B19 / B10: negative or affine-temperature derating (Celsius, Fahrenheit) MUST raise ValueError!
+    for unit_key, op_v, r_v in (("T_max_C", -15, -20), ("ambient_max_Celsius", 10, 40), ("ambient_max_Fahrenheit", 50, 100)):
+        with pytest.raises(ValueError):
+            cec.check_cots_envelope({
+                "operating_envelope": {unit_key: op_v},
+                "items": [{
+                    "id": "S1", "verified": True, "datasheet_source": "DS",
+                    "rated": {unit_key: r_v}, "derating_factor": {unit_key: Decimal("0.5")},
+                }],
+            })
+
+    # B10: trailing newline in channel key MUST raise ValueError!
     with pytest.raises(ValueError):
         cec.check_cots_envelope({
-            "operating_envelope": {"T_max_C": -15},
-            "items": [{
-                "id": "S1", "verified": True, "datasheet_source": "DS",
-                "rated": {"T_max_C": -20}, "derating_factor": {"T_max_C": Decimal("0.5")},
-            }],
+            "operating_envelope": {"V_max_V\n": 10},
+            "items": [{"id": "N1", "verified": True, "datasheet_source": "DS", "rated": {"V_max_V\n": 24}}],
         })
 
     # B19: malformed derating key {"V_V": 0.8} MUST raise ValueError (never silently ignored!)
@@ -378,10 +398,14 @@ def test_ssot_symmetric_presence_bidirectional_torques_and_strict_bools(tmp_path
     del d_mat["bom_items"][0]["material"]
     assert ssot.check_ssot_consistency(d_mat)["status"] == "FAIL"
 
-    # B20: reverse torque omission (BOM has torque_nm, assembly_torques omits B1) -> FAIL!
-    d_tq = json.loads(json.dumps(base, default=float), parse_float=Decimal)
-    d_tq["assembly_torques"] = []
-    assert ssot.check_ssot_consistency(d_tq)["status"] == "FAIL"
+    # B20 / B09: empty, null, OR omitted assembly_torques on torque-controlled BOM MUST FAIL!
+    for bad_at in ([], None, "__DELETE__"):
+        d_tq = json.loads(json.dumps(base, default=float), parse_float=Decimal)
+        if bad_at == "__DELETE__":
+            del d_tq["assembly_torques"]
+        else:
+            d_tq["assembly_torques"] = bad_at
+        assert ssot.check_ssot_consistency(d_tq)["status"] == "FAIL"
 
     # B20: missing mass on both sides -> INCONCLUSIVE (never silent PASS!)
     d_mass = json.loads(json.dumps(base, default=float), parse_float=Decimal)
@@ -477,36 +501,73 @@ def test_cad_b01_b02_true_anti_tunneling_and_unresolved_inconclusive():
     )
     assert res["trajectory_sweep"][1]["status"] == "FAIL"
 
-    # B01: 0.04 mm plate sweeping past 0.04 mm obstacles at z=0.10 and z=0.34
+    # B01: 0.00008 mm micro-plate at z=0.00015 AND connected floor+post+lip at z=0.10/0.34 -> FAIL!
+    p_micro = be.make_box(10, 10, 0.00008, (0, 0, 0))
+    o_micro = be.make_box(10, 10, 0.00008, (0, 0, 0.00015))
+    r_micro = cda.audit_assembly(
+        {"o_micro": o_micro, "p_micro": p_micro},
+        {
+            "min_substep_mm": 0.25,
+            "assembly_steps": [
+                {"part": "o_micro", "distance_mm": 0.0},
+                {"part": "p_micro", "approach_vector": [0, 0, 1], "distance_mm": 1.0, "step_mm": 0.5},
+            ],
+        },
+        be,
+    )
+    assert r_micro["trajectory_sweep"][1]["status"] == "FAIL"
+
     for z_obs in (0.10, 0.34):
-        plate = be.make_box(10, 10, 0.04, (0, 0, 0))
-        obs = be.make_box(10, 10, 0.04, (0, 0, z_obs))
-        # At coarse min_substep=0.25 -> NEVER PASS (must be INCONCLUSIVE or FAIL!)
-        r_c = cda.audit_assembly(
-            {"obs": obs, "plate": plate},
+        plate = be.make_box(10, 10, 0.04, (5, 5, 0))
+        conn = be.fuse(
+            be.fuse(be.make_box(20, 20, 5, (0, 0, -5)), be.make_box(2, 20, 6, (0, 0, -5))),
+            be.make_box(15, 20, 0.04, (0, 0, z_obs)),
+        )
+        r_conn = cda.audit_assembly(
+            {"conn": conn, "plate": plate},
             {
                 "min_substep_mm": 0.25,
                 "assembly_steps": [
-                    {"part": "obs", "distance_mm": 0.0},
+                    {"part": "conn", "distance_mm": 0.0},
                     {"part": "plate", "approach_vector": [0, 0, 1], "distance_mm": 1.0, "step_mm": 0.5},
                 ],
             },
             be,
         )
-        assert r_c["trajectory_sweep"][1]["status"] in ("INCONCLUSIVE", "FAIL")
-        # At fine min_substep=0.02 -> catches FAIL!
-        r_f = cda.audit_assembly(
-            {"obs": obs, "plate": plate},
-            {
-                "min_substep_mm": 0.02,
-                "assembly_steps": [
-                    {"part": "obs", "distance_mm": 0.0},
-                    {"part": "plate", "approach_vector": [0, 0, 1], "distance_mm": 1.0, "step_mm": 0.5},
-                ],
-            },
-            be,
-        )
-        assert r_f["trajectory_sweep"][1]["status"] == "FAIL"
+        assert r_conn["trajectory_sweep"][1]["status"] == "FAIL"
+
+    # B01 curved non-planar face unresolved at min_substep=0.25 -> fail-closed INCONCLUSIVE!
+    tilt = be.make_cylinder((0, 0, 0), (1, 0, 0), 0.02, 10.0)
+    o_c = be.make_box(4, 4, 0.04, (3, -2, 0.10))
+    r_curved = cda.audit_assembly(
+        {"o_c": o_c, "tilt": tilt},
+        {
+            "min_substep_mm": 0.25,
+            "assembly_steps": [
+                {"part": "o_c", "distance_mm": 0.0},
+                {"part": "tilt", "approach_vector": [0, 0, 1], "distance_mm": 1.0, "step_mm": 0.5},
+            ],
+        },
+        be,
+    )
+    assert r_curved["trajectory_sweep"][1]["status"] == "INCONCLUSIVE"
+
+    # B02: ground_part omitted from assembly_steps MUST remain an installed sweep obstacle!
+    g0 = be.make_box(10, 10, 1, (0, 0, 0))
+    a0 = be.make_box(10, 10, 1, (0, 0, 1))
+    o0 = be.make_box(10, 10, 1, (0, 0, 4))
+    r_g = cda.audit_assembly(
+        {"g": g0, "a": a0, "o": o0},
+        {
+            "ground_parts": ["g", "o"],
+            "assembly_steps": [
+                {"part": "g", "distance_mm": 0.0},
+                {"part": "a", "approach_vector": [0, 0, 1], "distance_mm": 6.0, "step_mm": 2.0},
+            ],
+        },
+        be,
+    )
+    assert r_g["trajectory_sweep"][1]["status"] == "FAIL"
 
 
 def test_cad_b03_b04_grounded_support_graph_cycles_and_thin_plates():
@@ -528,6 +589,15 @@ def test_cad_b03_b04_grounded_support_graph_cycles_and_thin_plates():
     )
     assert r_cyc["status"] == "FAIL"
     assert set(r_cyc["support_graph"]["ungrounded_parts"]) == {"a", "b"}
+
+    # Exclusive self-support must emit strict JSON (min_distance_mm=None, never inf!)
+    r_self = cda.audit_assembly(
+        {"ground": g, "a": a},
+        {"ground_parts": ["ground"], "support_checks": [{"part": "a", "supported_by": ["a"], "drop_axis": [0, 0, -1]}]},
+        be,
+    )
+    json.dumps(r_self, allow_nan=False)
+    assert r_self["status"] == "FAIL" and r_self["support_checks"][0]["min_distance_mm"] is None
 
     # B04: 0.05 mm plate on 0.05 mm base PASSES; part 1.0 mm above floor with side wall 0.01 mm away FAILS!
     t1 = be.make_box(10, 10, 0.05, (0, 0, 0))
@@ -571,7 +641,11 @@ def test_cad_b06_b10_b11_step_invariant_gap_empty_plan_and_finite_wrench():
         assert r["clearance_profiles"][0]["status"] == "FAIL"
         assert abs(r["clearance_profiles"][0]["min_gap_mm"] - 0.1) < 1e-4
 
-    # B11: finite-width wrench handle catches obstacle right outside nominal start_angle=0
+    # B04: globally unique label allocation never overwrites real '__2' labels
+    alloc = cda._allocate_unique_labels([("bolt", 1), ("bolt", 2), ("bolt__2", 3)])
+    assert len(alloc) == 3 and set(alloc.values()) == {1, 2, 3}
+
+    # B11 / B05: finite-width wrench catches end-cap flank AND intermediate outer corner on 0..60, 30..60, 0..360!
     obs = be.make_box(10, 4, 10, (20, -5, -5))
     rw = cda.audit_assembly(
         {"obs": obs},
@@ -586,28 +660,53 @@ def test_cad_b06_b10_b11_step_invariant_gap_empty_plan_and_finite_wrench():
     )
     assert rw["tool_checks"][0]["status"] == "FAIL"
 
+    obs_corner = be.make_box(0.1, 0.1, 1.0, (31.604414, 24.922947, -0.5))
+    for st_deg, sw_deg in ((0, 60), (30, 30), (0, 360)):
+        rwc = cda.audit_assembly(
+            {"obs_corner": obs_corner},
+            {
+                "tool_checks": [{
+                    "id": "w_c", "kind": "wrench_arc", "pivot_mm": [0, 0, 0], "axis": [0, 0, 1],
+                    "ref_dir": [1, 0, 0], "inner_radius_mm": 6, "outer_radius_mm": 40,
+                    "thickness_mm": 6, "handle_width_mm": 12, "start_angle_deg": st_deg, "arc_deg": sw_deg,
+                }]
+            },
+            be,
+        )
+        assert rwc["tool_checks"][0]["status"] == "FAIL", (st_deg, sw_deg)
+
 
 def test_cad_b09_nested_step_world_placement_preserved(tmp_path):
     be = _require_occt()
-    if be.name != "freecad":
-        pytest.skip("FreeCAD App::Part STEP placement test requires FreeCAD backend")
-    FC, Part, Import = be.FreeCAD, be.Part, be.Import
     step_p = tmp_path / "nested.step"
-    doc = FC.newDocument("nested_reg")
-    try:
-        grp = doc.addObject("App::Part", "sub_asm")
-        grp.Placement = FC.Placement(FC.Vector(30, 0, 0), FC.Rotation())
-        b1 = doc.addObject("Part::Feature", "box_moved")
-        b1.Label = "box_moved"
-        b1.Shape = Part.makeBox(10, 10, 10)
-        grp.addObject(b1)
-        b2 = doc.addObject("Part::Feature", "box_fixed")
-        b2.Label = "box_fixed"
-        b2.Shape = Part.makeBox(10, 10, 10, FC.Vector(30, 0, 0))
-        doc.recompute()
-        Import.export([grp, b2], str(step_p))
-    finally:
-        FC.closeDocument(doc.Name)
+    if be.name == "freecad":
+        FC, Part, Import = be.FreeCAD, be.Part, be.Import
+        doc = FC.newDocument("nested_reg")
+        try:
+            grp = doc.addObject("App::Part", "sub_asm")
+            grp.Placement = FC.Placement(FC.Vector(30, 0, 0), FC.Rotation())
+            b1 = doc.addObject("Part::Feature", "box_moved")
+            b1.Label = "box_moved"
+            b1.Shape = Part.makeBox(10, 10, 10)
+            grp.addObject(b1)
+            b2 = doc.addObject("Part::Feature", "box_fixed")
+            b2.Label = "box_fixed"
+            b2.Shape = Part.makeBox(10, 10, 10, FC.Vector(30, 0, 0))
+            doc.recompute()
+            Import.export([grp, b2], str(step_p))
+        finally:
+            FC.closeDocument(doc.Name)
+    else:
+        import build123d as b3d
+
+        b1 = b3d.Solid.make_box(10, 10, 10)
+        b1.label = "box_moved"
+        sub = b3d.Compound(label="sub_asm", children=[b1])
+        sub.move(b3d.Location((30, 0, 0)))
+        b2 = b3d.Solid.make_box(10, 10, 10).move(b3d.Location((30, 0, 0)))
+        b2.label = "box_fixed"
+        top = b3d.Compound(label="top", children=[sub, b2])
+        b3d.export_step(top, str(step_p))
 
     loaded = be.load_step(step_p)
     res = cda.audit_assembly(loaded, {"allow_static_only": True}, be)

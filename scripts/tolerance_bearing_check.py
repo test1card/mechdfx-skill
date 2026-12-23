@@ -365,11 +365,13 @@ def check_blind_tap(
     min_runout_pitches: Any = 3,
     sealed_or_vacuum: bool = False,
     vented: bool = False,
+    wall_only: bool = False,
 ) -> dict[str, Any]:
     """Check blind tapped hole remaining wall (positive drill cone), thread runout, engagement, and venting."""
     inc_pt = _require_bool(include_drill_point, "include_drill_point")
     sealed = _require_bool(sealed_or_vacuum, "sealed_or_vacuum")
     is_vented = _require_bool(vented, "vented")
+    w_only = _require_bool(wall_only, "wall_only")
 
     thick = _to_fraction(part_thickness_min_mm, "part_thickness_min_mm")
     depth = _to_fraction(drill_depth_max_mm, "drill_depth_max_mm")
@@ -428,6 +430,31 @@ def check_blind_tap(
         status = _worst_status([status, "INCONCLUSIVE"])
         reasons.append("Remaining wall straddles min_remaining_wall_mm within trig precision bracket.")
 
+    # Always validate explicit runout/pitch inputs even if thread_engagement_min_mm is omitted!
+    if thread_runout_mm is not None:
+        runout = _to_fraction(thread_runout_mm, "thread_runout_mm")
+        if runout <= 0:
+            raise ValueError("thread_runout_mm must be > 0 (blind taps require chamfer/chip runout)")
+        runout_basis = "explicit_thread_runout_mm"
+    elif pitch_mm is not None:
+        pitch = _to_fraction(pitch_mm, "pitch_mm")
+        n_pitches = _to_fraction(min_runout_pitches, "min_runout_pitches")
+        if pitch <= 0 or n_pitches <= 0:
+            raise ValueError("pitch_mm and min_runout_pitches must be > 0")
+        runout = pitch * n_pitches
+        runout_basis = f"{float(n_pitches):g}_pitches"
+    else:
+        runout = max(Fraction(3, 2), dia / 2)
+        runout_basis = "conservative_default_runout"
+
+    usable_thread_depth = depth - runout
+    if usable_thread_depth <= 0:
+        status = "FAIL"
+        reasons.append(
+            f"Thread runout {float(runout):.6g} mm leaves no usable full-thread depth inside "
+            f"drill_depth_max_mm {float(depth):.6g} mm."
+        )
+
     engagement_out = None
     if thread_engagement_min_mm is not None:
         eng = _to_fraction(thread_engagement_min_mm, "thread_engagement_min_mm")
@@ -435,26 +462,6 @@ def check_blind_tap(
         if eng <= 0 or fac <= 0:
             raise ValueError("thread_engagement_min_mm and min_engagement_factor must be > 0")
         req_eng = fac * dia
-
-        # Enforce tap chamfer runout + bottom clearance (never allow engagement == full drill depth!)
-        if thread_runout_mm is not None:
-            runout = _to_fraction(thread_runout_mm, "thread_runout_mm")
-            if runout <= 0:
-                raise ValueError("thread_runout_mm must be > 0 (blind taps require chamfer/chip runout)")
-            runout_basis = "explicit_thread_runout_mm"
-        elif pitch_mm is not None:
-            pitch = _to_fraction(pitch_mm, "pitch_mm")
-            n_pitches = _to_fraction(min_runout_pitches, "min_runout_pitches")
-            if pitch <= 0 or n_pitches <= 0:
-                raise ValueError("pitch_mm and min_runout_pitches must be > 0")
-            runout = pitch * n_pitches
-            runout_basis = f"{float(n_pitches):g}_pitches"
-        else:
-            # Conservative screening runout (~3 coarse pitches ~= 0.5*D, floor 1.5 mm)
-            runout = max(Fraction(3, 2), dia / 2)
-            runout_basis = "conservative_default_runout"
-
-        usable_thread_depth = depth - runout
         engagement_out = {
             "thread_engagement_min_mm": _dec_to_float(eng),
             "required_engagement_mm": _dec_to_float(req_eng),
@@ -475,6 +482,11 @@ def check_blind_tap(
                 f"Thread engagement {float(eng):.6g} mm < {float(fac):.4g}*D "
                 f"({float(req_eng):.6g} mm)."
             )
+    elif not w_only:
+        status = _worst_status([status, "INCONCLUSIVE"])
+        reasons.append(
+            "thread_engagement_min_mm omitted; provide engagement depth or set wall_only=true."
+        )
 
     if sealed and not is_vented:
         status = "FAIL"
@@ -870,6 +882,7 @@ def _build_parser() -> argparse.ArgumentParser:
     bt.add_argument("--thread-runout", default=None)
     bt.add_argument("--sealed-or-vacuum", action="store_true")
     bt.add_argument("--vented", action="store_true")
+    bt.add_argument("--wall-only", action="store_true")
     add_json(bt)
 
     og = sub.add_parser("oring-groove", help="Worst-case O-ring squeeze and groove fill check")
@@ -982,6 +995,7 @@ def main(argv: list[str] | None = None) -> int:
                 thread_runout_mm=_parse_cli_decimal(ns.thread_runout, "--thread-runout"),
                 sealed_or_vacuum=ns.sealed_or_vacuum,
                 vented=ns.vented,
+                wall_only=ns.wall_only,
             )
         elif ns.cmd == "oring-groove":
             payload = check_oring_groove(

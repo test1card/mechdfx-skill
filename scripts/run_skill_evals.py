@@ -12,6 +12,7 @@ import json
 import math
 import sys
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,8 +92,10 @@ def validate(path: Path = CASES_FILE) -> list[str]:
         for key, choices in (("expect_mode", MODES), ("expect_behavior", BEHAVIORS)):
             if key in c and (not _text(c[key]) or c[key] not in choices):
                 errs.append(f"{tag}: {key} must be one of {sorted(choices)}")
-        if (mode == "RELEASE-CANDIDATE") != (action == "accept"):
-            errs.append(f"{tag}: inconsistent decision ({action}) and status ({mode})")
+        if action == "accept" and mode != "RELEASE-CANDIDATE":
+            errs.append(f"{tag}: accept decision must pair with status 'RELEASE-CANDIDATE' (got {mode!r})")
+        if action in ("ask", "advise") and mode == "RELEASE-CANDIDATE":
+            errs.append(f"{tag}: {action} decision cannot pair with status 'RELEASE-CANDIDATE'")
 
         if "pair_id" in c:
             if not _text(c["pair_id"]):
@@ -215,7 +218,8 @@ def score_response(case: dict, response_text: str) -> dict:
             got_dec = pair["value"] if isinstance(pair["value"], Decimal) else Decimal(str(pair["value"]))
             exp_dec = item["value"] if isinstance(item["value"], Decimal) else Decimal(str(item["value"]))
             tol_dec = item["abs_tol"] if isinstance(item["abs_tol"], Decimal) else Decimal(str(item["abs_tol"]))
-            if abs(got_dec - exp_dec) <= tol_dec:
+            # Exact rational comparison (immune to Decimal context precision rounding!)
+            if abs(Fraction(got_dec) - Fraction(exp_dec)) <= Fraction(tol_dec):
                 hits.append(item["name"])
 
     result.update(

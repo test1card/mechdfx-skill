@@ -2,7 +2,7 @@
   "handling": [
     {
       "part_id": "bottom_service_cover",
-      "mass_kg": 2.489888,
+      "mass_kg": 2.64541,
       "install_orientation": "overhead",
       "simultaneous_items": 2,
       "has_guide_feature": false,
@@ -34,20 +34,20 @@
         "components": [
           {
             "name": "base_flange",
-            "mass_kg": 0.436564,
+            "mass_kg": 0.375031,
             "cog_mm": [
-              1.59,
+              1.725,
               -0.0,
-              7.16
+              6.171
             ]
           },
           {
             "name": "bottom_service_cover",
-            "mass_kg": 2.489888,
+            "mass_kg": 2.64541,
             "cog_mm": [
+              0.0,
               -0.0,
-              -0.0,
-              -13.0
+              -14.152
             ]
           },
           {
@@ -56,7 +56,7 @@
             "cog_mm": [
               -0.0,
               -0.0,
-              57.55
+              55.55
             ]
           },
           {
@@ -65,16 +65,16 @@
             "cog_mm": [
               -0.0,
               0.0,
-              44.169
+              42.169
             ]
           },
           {
             "name": "seat_ring",
-            "mass_kg": 0.039859,
+            "mass_kg": 0.044265,
             "cog_mm": [
               -0.0,
               -0.0,
-              19.0
+              17.0
             ]
           },
           {
@@ -83,61 +83,61 @@
             "cog_mm": [
               -0.0,
               0.0,
-              24.0
+              22.0
             ]
           },
           {
             "name": "clamp_bolt_1",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               52.0,
               -0.0,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_2",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               26.0,
               45.033,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_3",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               -26.0,
               45.033,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_4",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               -52.0,
               0.0,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_5",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               -26.0,
               -45.033,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_6",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               26.0,
               -45.033,
-              12.435
+              7.909
             ]
           }
         ]
@@ -147,20 +147,20 @@
         "components": [
           {
             "name": "base_flange",
-            "mass_kg": 0.436564,
+            "mass_kg": 0.375031,
             "cog_mm": [
-              1.59,
+              1.725,
               -0.0,
-              7.16
+              6.171
             ]
           },
           {
             "name": "bottom_service_cover",
-            "mass_kg": 2.489888,
+            "mass_kg": 2.64541,
             "cog_mm": [
+              0.0,
               -0.0,
-              -0.0,
-              -13.0
+              -14.152
             ]
           },
           {
@@ -169,16 +169,16 @@
             "cog_mm": [
               -0.0,
               0.0,
-              44.169
+              42.169
             ]
           },
           {
             "name": "seat_ring",
-            "mass_kg": 0.039859,
+            "mass_kg": 0.044265,
             "cog_mm": [
               -0.0,
               -0.0,
-              19.0
+              17.0
             ]
           },
           {
@@ -187,61 +187,61 @@
             "cog_mm": [
               -0.0,
               0.0,
-              24.0
+              22.0
             ]
           },
           {
             "name": "clamp_bolt_1",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               52.0,
               -0.0,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_2",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               26.0,
               45.033,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_3",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               -26.0,
               45.033,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_4",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               -52.0,
               0.0,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_5",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               -26.0,
               -45.033,
-              12.435
+              7.909
             ]
           },
           {
             "name": "clamp_bolt_6",
-            "mass_kg": 0.006807,
+            "mass_kg": 0.008138,
             "cog_mm": [
               26.0,
               -45.033,
-              12.435
+              7.909
             ]
           }
         ]

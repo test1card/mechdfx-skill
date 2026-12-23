@@ -9,22 +9,22 @@
     {
       "file": "references/dfm-cost-inspection.md",
       "title": "Gate 5 — DFM, Cost & Inspection (DFM / DFT / DFQ / DFC / DFSC)",
-      "lines": 69
+      "lines": 70
     },
     {
       "file": "references/ergonomics-handling.md",
       "title": "Gate 3 — Ergonomics, Weight & \"Third-Hand\" Handling",
-      "lines": 84
+      "lines": 85
     },
     {
       "file": "references/load-path-gdt-stackup.md",
       "title": "Gate 4 — Load Path, Support Graph & Worst-Case Tolerance Stack-Up",
-      "lines": 93
+      "lines": 96
     },
     {
       "file": "references/routing-cots-safety.md",
       "title": "Gate 6 — Routing, COTS Operating Envelopes & Safety State Machine",
-      "lines": 76
+      "lines": 77
     },
     {
       "file": "references/ssot-release-governance.md",

@@ -106,9 +106,11 @@ def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
 
     rc_b, b = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", plan])
     assert rc_b == 0 and b["status"] == "PASS"
-    # B05: explicitly verify seat_ring -> base_flange AND alignment_ball -> seat_ring are grounded!
+    # B05 / B06: explicitly verify ALL 12 solids are grounded (incl. seat_ring, alignment_ball, bottom_service_cover!)
     assert "seat_ring" in b["support_graph"]["grounded_parts"]
     assert "alignment_ball" in b["support_graph"]["grounded_parts"]
+    assert "bottom_service_cover" in b["support_graph"]["grounded_parts"]
+    assert len(b["support_graph"]["grounded_parts"]) == 12
     assert not b["support_graph"]["ungrounded_parts"]
     assert not b["support_graph"]["unverified_parts"]
     assert abs(b["clearance_profiles"][0]["min_gap_mm"] - 2.5) < 0.05

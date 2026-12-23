@@ -48,10 +48,11 @@ jobs:
       - name: Install build123d (OCCT/OCP), pytest, and PyYAML
         run: python -m pip install --upgrade pip pytest pyyaml build123d
 
-      - name: Run live 3D OCCT geometry self-test and STEP fixture/adversarial tests
+      - name: Run live 3D OCCT geometry self-test and STEP fixture/adversarial tests (fail if skipped)
         run: |
-          python scripts/cad_dfa_audit.py
-          python -m pytest tests/test_scripts.py tests/test_examples.py -k "cad or step" -v
+          python scripts/cad_dfa_audit.py --step examples/flanged-housing-dfa/rev_b_fixed.step --plan examples/flanged-housing-dfa/assembly_plan.json --backend ocp
+          python -m pytest tests/test_scripts.py tests/test_examples.py -k "cad or step" -rs -v
+          python -c "import sys; sys.path.insert(0, 'scripts'); import cad_dfa_audit as c; assert c.load_occt_backend('ocp') is not None"
 
   hygiene:
     runs-on: ubuntu-latest
