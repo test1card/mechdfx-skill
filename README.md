@@ -17,12 +17,14 @@ LLMs routinely pass static *"0-collision in final CAD state"* checks while appro
 cannot be physically assembled, tightened, or operated. `mechdfx` separates:
 
 1. **Deterministic geometric & tabular gates (code-checked, fail-closed):** exact-Decimal / exact-rational
-   Python scripts (`scripts/`) and OpenCASCADE 3D STEP audits (`FreeCAD Part` or `OCP`/`build123d`) that
-   exit `0` only on a clean `PASS` (`1` = `INCONCLUSIVE/UNVERIFIED`, `2` = `FAIL`, `3` = `WARN`).
+   Python scripts (`scripts/`), Draft 2020-12 input contracts (`schemas/*.schema.json`), and OpenCASCADE
+   3D STEP audits (`FreeCAD Part` or `OCP`/`nanocct`/`build123d`) supporting `--input -` / `--plan -`
+   stdin and unified `--json` exit codes (`0` = `PASS`, `1` = `INCONCLUSIVE/UNVERIFIED`, `2` = `FAIL`,
+   `3` = `WARN`, `64` = `USAGE_ERROR`).
 2. **Human & shop-floor engineering gates (explicitly escalated):** load/safety basis, non-conforming
-   Hertzian contact checks, full task-specific ergonomic review, **Gate 0** OEM interface verification
-   against the actual delivered unit's drawing *before* CNC machining, test-plan/cost-sheet alignment,
-   and formal fabrication/release authority.
+   Hertzian contact checks (`FEMis`), full task-specific ergonomic review, **Gate 0** OEM interface
+   verification against the actual delivered unit's drawing *before* CNC machining, test-plan/cost-sheet
+   alignment, and formal fabrication/release authority.
 
 Every reviewed package carries one consistent two-state status aligned with `FEMis`:
 - **`CONCEPT / DRAFT`** — exploratory CAD, any failing/warn/inconclusive deterministic gate, or unresolved
@@ -39,30 +41,33 @@ Every reviewed package carries one consistent two-state status aligned with `FEM
 
 | # | Gate | Reference & Deterministic Script |
 |---|---|---|
-| **1** | **DFA — Assembly & Serviceability Kinematics** (ordered `T_i(s)` linear sweep with Lipschitz certification, serviceability, 3-2-1 locating, poka-yoke) | [`references/dfa-kinematics-service.md`](references/dfa-kinematics-service.md), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py) |
-| **2** | **Tool, Hand & Fastener Access** (3D socket + finite-width wrench swing arc, gloved hand, calibrated torque range + proof/clamp bounds, galling/inserts/venting) | [`references/tool-and-fastener-access.md`](references/tool-and-fastener-access.md), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py), [`scripts/tolerance_bearing_check.py`](scripts/tolerance_bearing_check.py) |
-| **3** | **Ergonomics, Weight & Third-Hand Handling** (configurable `10 / 15 / 20 kg` mass screening, overhead/horizontal third-hand guides, per-state CoG stability, verified jack screws) | [`references/ergonomics-handling.md`](references/ergonomics-handling.md), [`scripts/ergonomics_check.py`](scripts/ergonomics_check.py) |
-| **4** | **Load Path, Support Graph & Worst-Case Stack-Up** (grounded 3D support graph + immediate directional contact, `t_min - c_in - c_out > 0`, conforming projected `F / A_proj`, step-invariant `gap(z)`, O-ring squeeze/fill, blind-tap wall + runout, CTE/brittle isolation) | [`references/load-path-gdt-stackup.md`](references/load-path-gdt-stackup.md), [`scripts/tolerance_bearing_check.py`](scripts/tolerance_bearing_check.py), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py) |
-| **5** | **DFM, Cost & Inspection** (pocket corner `L/D`, setups, thin walls, stock vs billet, weld/sheet-metal access, measurable tolerances, **Gate 0** OEM hold) | [`references/dfm-cost-inspection.md`](references/dfm-cost-inspection.md) |
-| **6** | **Routing, COTS Envelopes & Safety State Machine** (real cable/tube bend radii & anti-pinch, fail-closed COTS ratings, risk-assessed 6-mode safety state table with proven permissives & physical disconnect trace) | [`references/routing-cots-safety.md`](references/routing-cots-safety.md), [`scripts/cots_envelope_check.py`](scripts/cots_envelope_check.py) |
-| **7** | **SSOT & Release-Maturity Governance** (1:1 symmetric CAD↔BOM↔drawing↔schematic↔torque reconciliation + human test/cost review, verification matrix, honest pre-prototype status) | [`references/ssot-release-governance.md`](references/ssot-release-governance.md), [`scripts/ssot_bom_check.py`](scripts/ssot_bom_check.py) |
+| **1** | **DFA — Assembly & Serviceability Kinematics** (ordered `T_i(s)` linear sweep with tolerance-scaled Lipschitz & selective-fuse certification, serviceability, 3-2-1 locating & diamond-pin float, Whitney wedging/jamming, radial poka-yoke) | [`references/dfa-kinematics-service.md`](references/dfa-kinematics-service.md), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py) |
+| **2** | **Tool, Hand & Fastener Access** (3D socket + finite-width wrench arc, ISO 15534 / gloved-hand access, calibrated torque window + ISO 6789-1 error + `T_prev`/`F_loss` + VDI 2230 combined von Mises, DIN 2197-1 blind taps, inserts, venting) | [`references/tool-and-fastener-access.md`](references/tool-and-fastener-access.md), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py), [`scripts/tolerance_bearing_check.py`](scripts/tolerance_bearing_check.py) |
+| **3** | **Ergonomics, Weight & Third-Hand Handling** (configurable mass + rated WLL/sling-angle verification, overhead/horizontal third-hand guides, `10°` per-state CoG tilt & overturning stability, symmetric jack screws & rated aids) | [`references/ergonomics-handling.md`](references/ergonomics-handling.md), [`scripts/ergonomics_check.py`](scripts/ergonomics_check.py) |
+| **4** | **Load Path, Support Graph & Worst-Case Stack-Up** (grounded 3D support graph, `t_min - c_in - c_out > 0`, conforming projected `F / A_proj` & lug tear-out `e/D` / AISC §J3.11, step-invariant `gap(z)` with `stations`, ASME Rule #1 vs ISO 8015, O-ring squeeze/fill/stretch/extrusion) | [`references/load-path-gdt-stackup.md`](references/load-path-gdt-stackup.md), [`scripts/tolerance_bearing_check.py`](scripts/tolerance_bearing_check.py), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py) |
+| **5** | **DFM, Cost & Inspection** (`ISO 14253-1:2017` guard bands + `TUR >= 4:1`, `ISO 21920-1` roughness, pocket `L/D` & `L³/D⁴` deflection, turning reliefs, alloy-matched welding `ISO 5817`/`ISO 10042`/`ISO 13920`, sheet-metal/PEM, **Gate 0** OEM hold) | [`references/dfm-cost-inspection.md`](references/dfm-cost-inspection.md), [`scripts/dfm_inspection_check.py`](scripts/dfm_inspection_check.py) |
+| **6** | **Routing, COTS Envelopes & Safety State Machine** (inside-curve `R_min`, EMC `90°` crossings, whip restraint, fail-closed `primary_datasheet` COTS ratings + piecewise `derating_curve` + `warn_headroom`, 6-mode safety state table with E-stop Cat 0/1 only) | [`references/routing-cots-safety.md`](references/routing-cots-safety.md), [`scripts/cots_envelope_check.py`](scripts/cots_envelope_check.py) |
+| **7** | **SSOT & Release-Maturity Governance** (1:1 symmetric CAD↔BOM↔drawing↔schematic↔torque reconciliation, `cad_status`/`"AR"`, `--baseline` FFF ECO checks, VCRM `I/A/D/T`, honest pre-prototype `RELEASE-CANDIDATE` cap) | [`references/ssot-release-governance.md`](references/ssot-release-governance.md), [`scripts/ssot_bom_check.py`](scripts/ssot_bom_check.py) |
 
 ---
 
 ## Try the deterministic scripts (Python 3.10+ stdlib; optional OCCT for 3D STEP)
 
 ```bash
-# Built-in self-tests for all scripts
+# Built-in self-tests for all 7 scripts
 python3 scripts/tolerance_bearing_check.py
 python3 scripts/ergonomics_check.py
+python3 scripts/dfm_inspection_check.py
 python3 scripts/cots_envelope_check.py
 python3 scripts/ssot_bom_check.py
 python3 scripts/cad_dfa_audit.py
 python3 scripts/run_skill_evals.py
 
-# Worked example: Rev A (0 static collisions, yet fails all 5 DfX gates) vs Rev B (0 failures)
+# Worked example: Rev A (0 static collisions, yet fails all 5 DfX gates) vs Rev B (0 failures + FFF baseline)
 python3 scripts/tolerance_bearing_check.py --input examples/flanged-housing-dfa/rev_a_tolerance.json --json
 python3 scripts/tolerance_bearing_check.py --input examples/flanged-housing-dfa/rev_b_tolerance.json --json
+python3 scripts/ssot_bom_check.py --input examples/flanged-housing-dfa/rev_b_ssot.json \
+                                  --baseline examples/flanged-housing-dfa/rev_a_ssot.json --json
 
 # Optional 3D STEP audit (requires FreeCAD Part or OCP/build123d; fails closed with exit 1 if absent)
 python3 scripts/cad_dfa_audit.py --step examples/flanged-housing-dfa/rev_a_defective.step \
@@ -79,7 +84,7 @@ single-source parametric walkthrough comparing Rev A and Rev B.
 ## Quick install
 
 Copy or clone this repository into your project's skill directory, keeping `SKILL.md`, `references/`,
-`scripts/`, and `examples/` together:
+`schemas/`, `scripts/`, and `examples/` together:
 
 ```bash
 # Codex-style hosts (invoke with $mechdfx)
@@ -95,11 +100,12 @@ git clone https://github.com/test1card/mechdfx-skill.git .claude/skills/mechdfx
 
 | Component | Purpose |
 |---|---|
-| [`SKILL.md`](SKILL.md) | Lean domain-neutral router (`<= 230` lines): entry situations, code-vs-human gates, two-state status model, 7 universal gates, quantitative guardrails, failure triage. |
-| `references/` ([`references_index.json`](references_index.json)) | **7** concise, standards-grounded DfX reference files (`ISO 286`, `ASME Y14.5`, `ISO 22081`, `ISO 3601-2`, `VDI 2230`, `ISO 6789-1`, `Boothroyd–Dewhurst DFA`, `NIOSH RNLE / ISO 11228-1`, `IEC 60204-1 / ISO 13849-1`). |
-| `scripts/` | **4** stdlib exact-rational calculators (`tolerance_bearing_check.py`, `ergonomics_check.py`, `cots_envelope_check.py`, `ssot_bom_check.py`), **1** optional OCCT 3D STEP auditor (`cad_dfa_audit.py`), and `run_skill_evals.py` — covered by **19** calculator test functions in `tests/test_scripts.py` (CI on Python 3.10–3.13 + live OCCT geometry job). |
-| [`examples/`](examples/README.md) | NDA-free single-source parametric bolted flanged housing (`flanged-housing-dfa`) with 12 modeled STEP solids: defective Rev A caught by all 5 scripts and fixed Rev B passing with `0` failures. |
-| [`evals/prompts.json`](evals/prompts.json) | **20** offline decision cases including **8** matched single-variable A/B pairs (`40%` clean `accept` controls, balanced context across arms) and neutral exact-Decimal JSON scorer (`scripts/run_skill_evals.py`). |
+| [`SKILL.md`](SKILL.md) | Lean domain-neutral router (`<= 125` lines; hard cap `<= 230`): entry situations, code-vs-human gates, two-state status model, 7 universal gates, quantitative guardrails, failure triage. |
+| `references/` ([`references_index.json`](references_index.json)) | **7** concise, standards-grounded DfX reference files (`ISO 286-2`, `ISO 5459:2024`, `ASME Y14.5-2018`, `ISO 8015`, `ISO 22081`, `ISO 3601-2:2025`, `VDI 2230-1:2015`, `ISO 6789-1/-2:2017`, `DIN 2197-1`, `ISO 14253-1:2017`, `ISO 21920-1:2021`, `ISO 5817`/`ISO 10042`, `NIOSH RNLE / ISO 11228-1/-3`, `IEC 60204-1 / ISO 13849-1:2023`, `ASME Y14.35-2025 / IEC 81346-2:2026`). |
+| `schemas/` | **6** closed-key Draft 2020-12 JSON Schemas (`additionalProperties: false`) matching every script's `--input`/`--plan` contract (validated in CI; `scripts/` stay 100% stdlib-only). |
+| `scripts/` | **5** stdlib exact-rational calculators (`tolerance_bearing_check.py`, `ergonomics_check.py`, `dfm_inspection_check.py`, `cots_envelope_check.py`, `ssot_bom_check.py`), **1** optional OCCT 3D STEP auditor (`cad_dfa_audit.py`), and `run_skill_evals.py` — covered by **32** calculator test functions in `tests/test_scripts.py` (CI on Python 3.10–3.13 + live OCCT geometry job). |
+| [`examples/`](examples/README.md) | NDA-free single-source parametric bolted flanged housing (`flanged-housing-dfa`) with 12 modeled STEP solids, FFF Rev B part numbers, `unmodeled_discrete` RTD, and `AR` bulk threadlocker: defective Rev A caught by all 5 scripts and fixed Rev B passing with `0` failures (incl. `--baseline`). |
+| [`evals/prompts.json`](evals/prompts.json) & [`evals/trigger_prompts.json`](evals/trigger_prompts.json) | **28** offline smoke/regression decision cases (**12** matched single-variable A/B pairs, `42.9%` clean `accept` controls) + **22** balanced implicit/negative trigger cases + stdlib paired statistical scorer (`scripts/run_skill_evals.py`). |
 | Manifests & CI | `.claude-plugin/plugin.json`, `skills_index.json`, `references_index.json`, `agents/openai.yaml`, `.github/workflows/ci.yml`. |
 
 See [`EVIDENCE.md`](EVIDENCE.md) for exact verification boundaries and what is not yet proven.

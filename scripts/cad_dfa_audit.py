@@ -5,10 +5,10 @@ Bridges static "0-collision in final state" CAD checks and physical shop-floor a
 using OpenCASCADE (via FreeCAD Part or OCP/nanocct/build123d):
   1. Static final-state collision check (vol_tol = 1e-6 mm^3), honoring explicit allowed_interferences.
   2. Ordered linear trajectory sweep T_i(s) over FULL [0, distance_mm] against all installed parts
-     (including omitted ground_parts) using per-obstacle Lipschitz certification plus exact
-     swept-volume certification (exact face prisms for planar/axial-cylinder bodies and exact
-     capsules for spheres — zero tunneling at any feature scale!). Uncertifiable curved surfaces
-     unresolved at min_substep_mm fail closed as INCONCLUSIVE (exit 1), never PASS.
+     (including omitted ground_parts) using swept-AABB broad-phase culling, per-obstacle eval
+     budgets, tolerance-scaled Lipschitz certification, and exact union-bound + fused swept-volume
+     certification (planar/axial-cylinder face prisms and single/multi-face sphere capsules).
+     Uncertifiable curved surfaces unresolved at min_substep_mm fail closed as INCONCLUSIVE (exit 1).
      (Linear translations only; rotational/helical/multi-segment paths require CAD kinematics.)
   3. Parametric 3D tool-envelope clearance: coaxial cylinders and exact finite-width swept
      wrench envelopes (including outer handle corner arcs at hypot(outer_r, handle_width/2)).
@@ -16,13 +16,14 @@ using OpenCASCADE (via FreeCAD Part or OCP/nanocct/build123d):
      cycles, verifies immediate load-direction bearing engagement within max_settling_mm, and
      flags unverified non-ground parts as INCONCLUSIVE unless explicitly exempted.
   5. Full-axis clearance profile gap(z): combines step-invariant full-window 3D spatial minimum
-     clearance inside [z_min, z_max] with per-station slice profile and explicit kernel_tol_mm.
+     clearance inside [z_min, z_max] with emitted per-station profile and conservative kernel_tol_mm.
 
 Fail-closed exit codes:
-  0 : PASS (all configured gates passed cleanly)
-  1 : INCONCLUSIVE (missing OCCT kernel, OCCT error, uncertifiable curved sweep, or incomplete plan)
-  2 : FAIL / REJECT / invalid arguments or schema
-  3 : WARN / MARGINAL
+  0  : PASS (all configured gates passed cleanly)
+  1  : INCONCLUSIVE (missing OCCT kernel, OCCT error, uncertifiable curved sweep, or incomplete plan)
+  2  : FAIL / REJECT (genuine geometric interference or clearance/support failure)
+  3  : WARN / MARGINAL
+  64 : USAGE_ERROR (invalid CLI arguments, missing file, invalid JSON, or schema error)
 
 Run with no arguments for a built-in self-test (schema + math always; live 3D OCCT when available).
 """
@@ -40,7 +41,9 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3}
+SCHEMA_VERSION = "1.0"
+CHECK_NAME = "cad_dfa_audit"
+EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 
 DEFAULT_VOL_TOL_MM3 = 1e-6
@@ -60,6 +63,19 @@ FREECAD_PROBE_PATHS = (
 
 class OCCTKernelError(RuntimeError):
     """Raised when an OpenCASCADE geometric operation fails (mapped to INCONCLUSIVE exit 1)."""
+
+
+class _CLIUsageError(Exception):
+    pass
+
+
+class _JSONFormatError(ValueError):
+    pass
+
+
+class _SilentArgParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _CLIUsageError(message)
 
 
 def _is_bool_like(val: object) -> bool:
@@ -126,20 +142,25 @@ def _orthonormal_basis(axis: tuple[float, float, float], ref_dir: tuple[float, f
 
 
 def _reject_constant(val: str) -> Any:
-    raise ValueError(f"Non-standard JSON numeric constant not allowed: {val!r}")
+    raise _JSONFormatError(f"Non-standard JSON numeric constant not allowed: {val!r}")
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise ValueError(f"Duplicate JSON key: {k!r}")
+            raise _JSONFormatError(f"Duplicate JSON key: {k!r}")
         out[k] = v
     return out
 
 
 def _loads_exact(text: str) -> Any:
-    return json.loads(text, parse_float=Decimal, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs)
+    try:
+        return json.loads(
+            text, parse_float=Decimal, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs
+        )
+    except json.JSONDecodeError as exc:
+        raise _JSONFormatError(str(exc)) from exc
 
 
 def _worst_status(statuses: list[str]) -> str:
@@ -175,6 +196,26 @@ def _allocate_unique_labels(raw_items: list[tuple[str, Any]]) -> dict[str, Any]:
     if len(shapes) != len(raw_items):
         raise OCCTKernelError("Internal label-allocation mismatch during STEP loading")
     return shapes
+
+
+def _translate_bb(
+    bb: tuple[float, float, float, float, float, float], dx: float, dy: float, dz: float
+) -> tuple[float, float, float, float, float, float]:
+    return (bb[0] + dx, bb[1] + dy, bb[2] + dz, bb[3] + dx, bb[4] + dy, bb[5] + dz)
+
+
+def _swept_aabb(
+    bb: tuple[float, float, float, float, float, float],
+    ax: tuple[float, float, float],
+    s0: float,
+    s1: float,
+) -> tuple[float, float, float, float, float, float]:
+    b0 = _translate_bb(bb, ax[0] * s0, ax[1] * s0, ax[2] * s0)
+    b1 = _translate_bb(bb, ax[0] * s1, ax[1] * s1, ax[2] * s1)
+    return (
+        min(b0[0], b1[0]), min(b0[1], b1[1]), min(b0[2], b1[2]),
+        max(b0[3], b1[3]), max(b0[4], b1[4]), max(b0[5], b1[5]),
+    )
 
 
 def validate_assembly_plan(plan: dict[str, Any]) -> None:
@@ -325,6 +366,7 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         if sc.get("max_settling_mm") is not None and _finite_float(sc["max_settling_mm"], "max_settling_mm") <= 0:
             raise ValueError(f"support_checks[{i}].max_settling_mm must be > 0")
 
+    axis_names = {"x", "y", "z"}
     for i, cp in enumerate(plan.get("clearance_profiles", [])):
         if not isinstance(cp, dict):
             raise ValueError(f"clearance_profiles[{i}] must be an object")
@@ -339,6 +381,9 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             g = cp.get(grp)
             if not isinstance(g, list) or not g or not all(isinstance(x, str) and x.strip() for x in g):
                 raise ValueError(f"clearance_profiles[{i}].{grp} must be a non-empty list of part names")
+        raw_ax = cp.get("axis", "z")
+        if not (isinstance(raw_ax, str) and raw_ax.lower() in axis_names):
+            _unit_vec3(_vec3(raw_ax, f"clearance_profiles[{i}].axis"), "axis")
         z_lo = _finite_float(cp.get("z_min_mm"), f"clearance_profiles[{i}].z_min_mm")
         z_hi = _finite_float(cp.get("z_max_mm"), f"clearance_profiles[{i}].z_max_mm")
         st = _finite_float(cp.get("step_mm"), f"clearance_profiles[{i}].step_mm")
@@ -354,7 +399,6 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
 # ---------------------------------------------------------------------------
 # Geometry Helpers & Pluggable OCCT Backend Adapter (FreeCAD Part or OCP/nanocct)
 # ---------------------------------------------------------------------------
-
 
 def _make_handle_box_pts(
     pivot: tuple[float, float, float],
@@ -386,7 +430,9 @@ def _make_handle_box_pts(
     return extrude, pts
 
 
-def _wrench_corner_arcs(outer_r: float, start_angle_deg: float, arc_deg: float, handle_width: float) -> list[tuple[float, float, float]]:
+def _wrench_corner_arcs(
+    outer_r: float, start_angle_deg: float, arc_deg: float, handle_width: float
+) -> list[tuple[float, float, float]]:
     """Return exact (outer_radius, start_deg, sweep_deg) annular sectors needed for finite-width handle sweep."""
     if handle_width <= 0.0:
         return [(outer_r, start_angle_deg, arc_deg)]
@@ -394,7 +440,6 @@ def _wrench_corner_arcs(outer_r: float, start_angle_deg: float, arc_deg: float, 
     if arc_deg >= 360.0:
         return [(r_corner, start_angle_deg, 360.0)]
     alpha = math.degrees(math.atan2(handle_width / 2.0, outer_r))
-    # Trailing corner sweeps [start-alpha, start+arc-alpha]; leading corner sweeps [start+alpha, start+arc+alpha]
     if arc_deg + 2.0 * alpha >= 360.0:
         return [(r_corner, start_angle_deg, 360.0)]
     if arc_deg >= 2.0 * alpha:
@@ -406,6 +451,40 @@ def _wrench_corner_arcs(outer_r: float, start_angle_deg: float, arc_deg: float, 
     ]
 
 
+def _evaluate_swept_pieces_exact(
+    backend: Any,
+    pieces: list[Any],
+    obs: Any,
+    obs_bb: tuple[float, float, float, float, float, float],
+    vol_tol: float,
+    pad: float,
+) -> float:
+    """Exact non-additive-safe union volume of (U_i P_i) ∩ obs using union bound + selective fuse.
+
+    - Fast FAIL if any single piece overlaps > vol_tol.
+    - Fast PASS (0 fuses) if sum(ov_i) <= vol_tol (exact union bound).
+    - Selective Boolean fuse of positive intersection chunks ONLY when max(ov_i) <= vol_tol < sum(ov_i)
+      (eliminates both seam-split false-PASS and hemisphere/prism double-counting false-FAIL!).
+    """
+    sum_ov = 0.0
+    pos_chunks: list[Any] = []
+    for piece in pieces:
+        if not _aabb_overlap(backend.bbox(piece), obs_bb, pad):
+            continue
+        inter, ov = backend._common_solid_and_volume(piece, obs)
+        if ov > vol_tol:
+            return ov
+        if ov > 0.0 and inter is not None:
+            sum_ov += ov
+            pos_chunks.append(inter)
+    if sum_ov <= vol_tol or len(pos_chunks) <= 1:
+        return sum_ov
+    fused = pos_chunks[0]
+    for ch in pos_chunks[1:]:
+        fused = backend.fuse(fused, ch)
+    return backend._solid_volume(fused)
+
+
 class _FreeCADBackend:
     name = "freecad"
 
@@ -413,22 +492,13 @@ class _FreeCADBackend:
         self.FreeCAD = fc_mod
         self.Part = part_mod
         self.Import = import_mod
+        self.bop_warning_count = 0
 
-    def _global_shape(self, obj: Any) -> Any:
-        sh = obj.Shape.copy()
-        if hasattr(obj, "getGlobalPlacement") and hasattr(obj, "Placement"):
-            try:
-                gpl = obj.getGlobalPlacement()
-                lpl = obj.Placement
-                delta = gpl.multiply(lpl.inverse())
-                if not delta.isIdentity():
-                    sh.transformShape(delta.toMatrix(), True)
-            except Exception as exc:
-                raise OCCTKernelError(f"Failed to compute global placement for '{obj.Label}': {exc}") from exc
-        if sh.isNull() or not sh.Solids:
-            raise OCCTKernelError(f"Loaded part '{obj.Label}' contains no valid solid")
+    def _validate_solid(self, sh: Any, label: str) -> Any:
+        if sh is None or sh.isNull() or not sh.Solids:
+            raise OCCTKernelError(f"Loaded part '{label}' contains no valid solid")
         if hasattr(sh, "isValid") and not sh.isValid():
-            raise OCCTKernelError(f"Loaded part '{obj.Label}' has invalid B-Rep topology")
+            raise OCCTKernelError(f"Loaded part '{label}' has invalid B-Rep topology")
         return sh
 
     def load_step(self, step_path: Path) -> dict[str, Any]:
@@ -437,15 +507,65 @@ class _FreeCADBackend:
         try:
             self.Import.insert(str(step_path), doc.Name)
             raw_items: list[tuple[str, Any]] = []
-            for obj in doc.Objects:
-                if obj.TypeId in ("App::Part", "App::DocumentObjectGroup", "App::Origin", "App::Line", "App::Plane"):
-                    continue
-                if not hasattr(obj, "Shape") or obj.Shape.isNull() or not obj.Shape.Solids:
-                    continue
-                if getattr(obj, "TypeId", "") == "Part::Compound" and getattr(obj, "Links", []):
-                    continue
-                label = (obj.Label or obj.Name).strip()
-                raw_items.append((label, self._global_shape(obj)))
+
+            def resolve_leaf(root: Any, obj: Any, sub_prefix: str, label: str) -> None:
+                try:
+                    if sub_prefix and hasattr(self.Part, "getShape"):
+                        sh = self.Part.getShape(root, sub_prefix)
+                    elif sub_prefix and hasattr(root, "getSubObject"):
+                        pl = root.getSubObject(sub_prefix, retType=3)
+                        sh = obj.Shape.copy()
+                        if pl is not None and not pl.isIdentity():
+                            sh.transformShape(pl.toMatrix(), True)
+                    else:
+                        sh = obj.Shape.copy()
+                except Exception as exc:
+                    raise OCCTKernelError(f"Failed resolving world shape for '{label}': {exc}") from exc
+                if sh.isNull() or not sh.Solids:
+                    return
+                raw_items.append((label, self._validate_solid(sh, label)))
+
+            def walk(root: Any, obj: Any, sub_prefix: str, visited: set[str]) -> None:
+                tid = getattr(obj, "TypeId", "")
+                if tid in ("App::Origin", "App::Line", "App::Plane", "App::Point"):
+                    return
+                if tid in ("App::Part", "App::DocumentObjectGroup"):
+                    for ch in getattr(obj, "Group", None) or []:
+                        walk(root, ch, f"{sub_prefix}{ch.Name}.", visited)
+                    return
+                if tid == "App::LinkGroup":
+                    for ch in getattr(obj, "ElementList", None) or []:
+                        walk(root, ch, f"{sub_prefix}{ch.Name}.", visited)
+                    return
+                if tid == "App::Link":
+                    elms = getattr(obj, "ElementList", None) or []
+                    if elms:
+                        for idx, ch in enumerate(elms):
+                            walk(root, ch, f"{sub_prefix}{idx}.", visited)
+                        return
+                    linked = getattr(obj, "LinkedObject", None)
+                    if linked is None:
+                        return
+                    if linked.Name in visited:
+                        return
+                    ltid = getattr(linked, "TypeId", "")
+                    if ltid in ("App::Part", "App::DocumentObjectGroup", "App::LinkGroup", "App::Link"):
+                        walk(root, linked, sub_prefix, visited | {linked.Name})
+                    else:
+                        lbl = (obj.Label or linked.Label or obj.Name).strip()
+                        resolve_leaf(root, linked, sub_prefix, lbl)
+                    return
+                if tid == "Part::Compound" and (getattr(obj, "Links", None) or []):
+                    for ch in obj.Links:
+                        walk(root, ch, f"{sub_prefix}{ch.Name}.", visited)
+                    return
+                if hasattr(obj, "Shape") and not obj.Shape.isNull() and obj.Shape.Solids:
+                    lbl = (obj.Label or obj.Name).strip()
+                    resolve_leaf(root, obj, sub_prefix, lbl)
+
+            roots = [o for o in doc.Objects if not getattr(o, "InList", [])]
+            for r in roots:
+                walk(r, r, "", {r.Name})
             return _allocate_unique_labels(raw_items)
         finally:
             self.FreeCAD.closeDocument(doc.Name)
@@ -453,13 +573,24 @@ class _FreeCADBackend:
     def load_single_step_shape(self, step_path: Path) -> Any:
         sh = self.Part.Shape()
         sh.read(str(step_path))
-        if sh.isNull() or not sh.Solids:
-            raise OCCTKernelError(f"STEP file contains no solid bodies: {step_path}")
-        if hasattr(sh, "isValid") and not sh.isValid():
-            raise OCCTKernelError(f"STEP file contains invalid B-Rep topology: {step_path}")
-        return sh
+        return self._validate_solid(sh, step_path.name)
+
+    def max_tolerance(self, shape: Any) -> float:
+        try:
+            tol = float(shape.getTolerance(1))
+            if math.isfinite(tol) and tol >= 0.0:
+                return tol
+        except Exception:
+            pass
+        return 1e-7
 
     def bbox(self, shape: Any) -> tuple[float, float, float, float, float, float]:
+        if hasattr(shape, "optimalBoundingBox"):
+            try:
+                bb = shape.optimalBoundingBox(False, True)
+                return (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)
+            except Exception:
+                pass
         bb = shape.BoundBox
         return (bb.XMin, bb.YMin, bb.ZMin, bb.XMax, bb.YMax, bb.ZMax)
 
@@ -468,29 +599,32 @@ class _FreeCADBackend:
         cp.translate(self.FreeCAD.Vector(dx, dy, dz))
         return cp
 
-    def common_volume(self, a: Any, b: Any) -> float:
+    def _solid_volume(self, shape: Any) -> float:
+        if shape.isNull() or not shape.Solids:
+            return 0.0
+        vol = float(shape.Volume)
+        if not math.isfinite(vol) or vol < -1e-9:
+            raise OCCTKernelError(f"OCCT returned non-finite/negative volume: {vol}")
+        return max(0.0, vol)
+
+    def _common_solid_and_volume(self, a: Any, b: Any) -> tuple[Any | None, float]:
         try:
             inter = a.common(b)
         except Exception as exc:
             raise OCCTKernelError(f"OCCT Boolean common() failed: {exc}") from exc
         if inter.isNull() or not inter.Solids:
-            return 0.0
-        vol = float(inter.Volume)
-        if not math.isfinite(vol) or vol < -1e-9:
-            raise OCCTKernelError(f"OCCT Boolean common() returned non-finite/negative volume: {vol}")
-        return max(0.0, vol)
+            return None, 0.0
+        if hasattr(inter, "isValid") and not inter.isValid():
+            raise OCCTKernelError("OCCT Boolean common() produced invalid B-Rep solid")
+        return inter, self._solid_volume(inter)
 
-    def common_shape(self, a: Any, b: Any) -> Any | None:
-        try:
-            inter = a.common(b)
-        except Exception as exc:
-            raise OCCTKernelError(f"OCCT Boolean common() failed during slab clip: {exc}") from exc
-        if inter.isNull() or not inter.Solids:
-            return None
-        vol = float(inter.Volume)
-        if not math.isfinite(vol):
-            raise OCCTKernelError("OCCT slab clip produced non-finite volume")
-        return inter if vol > 1e-12 else None
+    def common_volume(self, a: Any, b: Any) -> float:
+        _, vol = self._common_solid_and_volume(a, b)
+        return vol
+
+    def common_shape(self, a: Any, b: Any, min_vol: float = 1e-12) -> Any | None:
+        inter, vol = self._common_solid_and_volume(a, b)
+        return inter if (inter is not None and vol > min_vol) else None
 
     def min_distance(self, a: Any, b: Any) -> tuple[float, tuple[float, float, float], tuple[float, float, float]]:
         try:
@@ -503,40 +637,41 @@ class _FreeCADBackend:
         return float(dist), (float(p1.x), float(p1.y), float(p1.z)), (float(p2.x), float(p2.y), float(p2.z))
 
     def exact_swept_common_volume(
-        self, shape: Any, obs: Any, axis: tuple[float, float, float], ds: float, vol_tol: float
+        self,
+        shape: Any,
+        obs: Any,
+        axis: tuple[float, float, float],
+        ds: float,
+        vol_tol: float,
+        obs_bb: tuple[float, float, float, float, float, float] | None = None,
+        pad: float = 1e-4,
     ) -> float | None:
-        """Exact swept intersection volume over [0, ds] along unit axis for certifiable B-Rep faces.
-
-        Supports:
-          - Full single-face Sphere solids -> exact swept capsule (Sphere U Cylinder U Sphere).
-          - Arbitrary solids (convex or concave) whose faces are exclusively Planes and/or
-            Cylinders with axis parallel to sweep direction -> exact union of planar face prisms.
-        Returns None (fail-closed -> INCONCLUSIVE) for any other curved face (tilted cylinder,
-        cone, torus, BSpline) so no uncertified geometry can ever falsely pass.
-        """
+        """Exact swept intersection volume over [0, ds] along unit axis for certifiable B-Rep faces."""
         faces = list(shape.Faces)
         if not faces:
             return None
+        obb = self.bbox(obs) if obs_bb is None else obs_bb
 
-        # Standalone full sphere -> exact swept capsule
-        if len(faces) == 1 and type(faces[0].Surface).__name__ == "Sphere":
-            surf = faces[0].Surface
-            c = surf.Center
-            r = float(surf.Radius)
-            c0 = (float(c.x), float(c.y), float(c.z))
-            c1 = (c0[0] + axis[0] * ds, c0[1] + axis[1] * ds, c0[2] + axis[2] * ds)
-            parts = [
-                self.make_sphere(r, c0),
-                self.make_sphere(r, c1),
-                self.make_cylinder(c0, axis, r, ds),
-            ]
-            max_ov = 0.0
-            for part in parts:
-                ov = self.common_volume(part, obs)
-                if ov > vol_tol:
-                    return ov
-                max_ov = max(max_ov, ov)
-            return max_ov
+        # Single- or multi-face full sphere (e.g. two fused hemispheres) -> exact swept capsule
+        if len(shape.Solids) == 1 and all(type(f.Surface).__name__ == "Sphere" for f in faces):
+            s0 = faces[0].Surface
+            c0 = (float(s0.Center.x), float(s0.Center.y), float(s0.Center.z))
+            r0 = float(s0.Radius)
+            tol_c = max(1e-5, 2.0 * self.max_tolerance(shape))
+            if r0 > 0.0 and all(
+                math.hypot(float(f.Surface.Center.x) - c0[0], float(f.Surface.Center.y) - c0[1], float(f.Surface.Center.z) - c0[2]) <= tol_c
+                and abs(float(f.Surface.Radius) - r0) <= tol_c
+                for f in faces[1:]
+            ):
+                expected_vol = (4.0 / 3.0) * math.pi * (r0 ** 3)
+                actual_vol = self._solid_volume(shape)
+                if abs(actual_vol - expected_vol) <= max(vol_tol, 1e-4 * expected_vol):
+                    c1 = (c0[0] + axis[0] * ds, c0[1] + axis[1] * ds, c0[2] + axis[2] * ds)
+                    pieces = [self.make_sphere(r0, c0), self.make_sphere(r0, c1)]
+                    if ds > 1e-7:
+                        pieces.append(self.make_cylinder(c0, axis, r0, ds))
+                    return _evaluate_swept_pieces_exact(self, pieces, obs, obb, vol_tol, pad)
+            return None
 
         # Verify ALL faces are planar or strictly axial cylinders before certifying!
         prisms_to_check = []
@@ -547,21 +682,18 @@ class _FreeCADBackend:
                 fa = f.Surface.Axis
                 f_ax = _unit_vec3((float(fa.x), float(fa.y), float(fa.z)), "face_normal")
                 if abs(_dot3(f_ax, axis)) <= 1e-9:
-                    continue  # Face parallel to sweep direction sweeps zero volume
+                    continue
                 prisms_to_check.append(f)
             elif sname == "Cylinder":
                 ca = f.Surface.Axis
                 c_ax = _unit_vec3((float(ca.x), float(ca.y), float(ca.z)), "cyl_axis")
                 if abs(_dot3(c_ax, axis)) >= 1.0 - 1e-7:
-                    continue  # Axial cylindrical wall slides strictly along itself
-                return None  # Non-axial cylinder cannot be certified by planar prisms
+                    continue
+                return None
             else:
-                return None  # Cone, torus, BSpline, etc. -> fail closed INCONCLUSIVE
+                return None
 
-        max_ov = self.common_volume(shape, obs)
-        if max_ov > vol_tol:
-            return max_ov
-        obs_bb = self.bbox(obs)
+        pieces = [shape]
         for f in prisms_to_check:
             try:
                 prism = f.extrude(fc_vec)
@@ -569,13 +701,8 @@ class _FreeCADBackend:
                 return None
             if prism.isNull() or not prism.Solids or not prism.isValid():
                 return None
-            if not _aabb_overlap(self.bbox(prism), obs_bb):
-                continue
-            ov = self.common_volume(prism, obs)
-            if ov > vol_tol:
-                return ov
-            max_ov = max(max_ov, ov)
-        return max_ov
+            pieces.append(prism)
+        return _evaluate_swept_pieces_exact(self, pieces, obs, obb, vol_tol, pad)
 
     def make_box(self, dx: float, dy: float, dz: float, origin: tuple[float, float, float] = (0, 0, 0)) -> Any:
         return self.Part.makeBox(dx, dy, dz, self.FreeCAD.Vector(*origin))
@@ -584,10 +711,22 @@ class _FreeCADBackend:
         return self.Part.makeSphere(radius, self.FreeCAD.Vector(*center))
 
     def fuse(self, a: Any, b: Any) -> Any:
-        return a.fuse(b)
+        try:
+            res = a.fuse(b)
+        except Exception as exc:
+            raise OCCTKernelError(f"OCCT Fuse failed: {exc}") from exc
+        if res.isNull() or (res.Solids and hasattr(res, "isValid") and not res.isValid()):
+            raise OCCTKernelError("OCCT Fuse produced invalid B-Rep solid")
+        return res
 
     def cut(self, a: Any, b: Any) -> Any:
-        return a.cut(b)
+        try:
+            res = a.cut(b)
+        except Exception as exc:
+            raise OCCTKernelError(f"OCCT Cut failed: {exc}") from exc
+        if res.isNull() or (res.Solids and hasattr(res, "isValid") and not res.isValid()):
+            raise OCCTKernelError("OCCT Cut produced invalid B-Rep solid")
+        return res
 
     def make_cylinder(
         self, origin: tuple[float, float, float], axis: tuple[float, float, float], radius: float, length: float
@@ -640,7 +779,7 @@ class _FreeCADBackend:
         solid = None
         for r_out, st_deg, sw_deg in arcs:
             sec = self._make_annular_sector(pivot, axis, ref_dir, inner_r, r_out, thickness, st_deg, sw_deg)
-            solid = sec if solid is None else solid.fuse(sec)
+            solid = sec if solid is None else self.fuse(solid, sec)
         assert solid is not None
 
         if handle_width > 0.0 and arc_deg < 360.0:
@@ -651,7 +790,7 @@ class _FreeCADBackend:
                 vecs = [self.FreeCAD.Vector(*p) for p in pts] + [self.FreeCAD.Vector(*pts[0])]
                 cap_face = self.Part.Face(self.Part.makePolygon(vecs))
                 cap_solid = cap_face.extrude(self.FreeCAD.Vector(*extr))
-                solid = solid.fuse(cap_solid)
+                solid = self.fuse(solid, cap_solid)
         return solid
 
     def make_slab(
@@ -707,7 +846,14 @@ class _OCPBackend:
         def _imp(sub: str):
             return importlib.import_module(f"{occt_root}.{sub}")
 
+        def _opt_imp(sub: str):
+            try:
+                return importlib.import_module(f"{occt_root}.{sub}")
+            except Exception:
+                return None
+
         self.occt_root = occt_root
+        self.bop_warning_count = 0
         self._Bnd_Box = _imp("Bnd").Bnd_Box
         b_algo = _imp("BRepAlgoAPI")
         self._Common = b_algo.BRepAlgoAPI_Common
@@ -720,6 +866,9 @@ class _OCPBackend:
         self._Transform = b_bldr.BRepBuilderAPI_Transform
         self._Analyzer = _imp("BRepCheck").BRepCheck_Analyzer
         self._BRepAdaptor_Surface = _imp("BRepAdaptor").BRepAdaptor_Surface
+        self._BRep_Tool = getattr(_opt_imp("BRep"), "BRep_Tool", None)
+        sa = _opt_imp("ShapeAnalysis")
+        self._ShapeTol = getattr(sa, "ShapeAnalysis_ShapeTolerance", None) if sa else None
         ga = _imp("GeomAbs")
         self._GeomAbs_Plane = ga.GeomAbs_Plane
         self._GeomAbs_Cylinder = ga.GeomAbs_Cylinder
@@ -727,6 +876,8 @@ class _OCPBackend:
         td = _imp("TopoDS")
         self._to_face = td.TopoDS.Face_s if hasattr(td, "TopoDS") else td.Face
         self._Dist = _imp("BRepExtrema").BRepExtrema_DistShapeShape
+        ext_mod = _opt_imp("Extrema")
+        self._ExtFlag_MIN = getattr(ext_mod, "Extrema_ExtFlag_MIN", None) if ext_mod else None
         self._BRepGProp = _imp("BRepGProp").BRepGProp
         b_prim = _imp("BRepPrimAPI")
         self._MakeBox = b_prim.BRepPrimAPI_MakeBox
@@ -743,22 +894,67 @@ class _OCPBackend:
         self._gp_Vec = gp_mod.gp_Vec
         self._GProps = _imp("GProp").GProp_GProps
         self._STEPReader = _imp("STEPControl").STEPControl_Reader
+        iface = _opt_imp("Interface")
+        self._Interface_Static = getattr(iface, "Interface_Static", None) if iface else None
+        ifs = _opt_imp("IFSelect")
+        self._IFSelect_RetDone = getattr(ifs, "IFSelect_RetDone", 1) if ifs else 1
         ta = _imp("TopAbs")
         self._TopAbs_SOLID = ta.TopAbs_SOLID
         self._TopAbs_FACE = ta.TopAbs_FACE
+        self._TopAbs_EDGE = ta.TopAbs_EDGE
+        self._TopAbs_VERTEX = ta.TopAbs_VERTEX
         self._Explorer = _imp("TopExp").TopExp_Explorer
+        self._imp_opt = _opt_imp
 
-    def _volume(self, shape: Any) -> float:
+    def _lock_mm_units(self, reader: Any = None, doc: Any = None) -> None:
+        """Enforce millimeter units across OCCT 7.5 and OCCT 7.6+ STEP / XCAF readers."""
+        if self._Interface_Static is not None:
+            setter = getattr(self._Interface_Static, "SetCVal_s", None) or getattr(self._Interface_Static, "SetCVal", None)
+            if setter is not None:
+                setter("xstep.cascade.unit", "MM")
+        if reader is not None:
+            inner = reader.ChangeReader() if hasattr(reader, "ChangeReader") else reader
+            if hasattr(inner, "SetSystemLengthUnit"):
+                inner.SetSystemLengthUnit(1.0)
+        if doc is not None:
+            xd = self._imp_opt("XCAFDoc")
+            um = self._imp_opt("UnitsMethods")
+            if xd is not None:
+                dt = getattr(xd, "XCAFDoc_DocumentTool", None)
+                set_lu = getattr(dt, "SetLengthUnit_s", None) or getattr(dt, "SetLengthUnit", None)
+                if set_lu is not None:
+                    mm_enum = (
+                        getattr(um, "UnitsMethods_LengthUnit_Millimeter", None)
+                        or getattr(um, "UnitsMethods_LengthUnit_Millimetre", None)
+                        if um is not None
+                        else None
+                    )
+                    if mm_enum is not None:
+                        set_lu(doc, 1.0, mm_enum)
+                    else:
+                        set_lu(doc, 0.001)
+
+    def _solid_volume(self, shape: Any) -> float:
+        if not self._has_solids(shape):
+            return 0.0
         props = self._GProps()
         self._BRepGProp.VolumeProperties_s(shape, props)
         vol = float(props.Mass())
-        if not math.isfinite(vol):
-            raise OCCTKernelError("OCCT VolumeProperties returned non-finite mass")
-        return vol
+        if not math.isfinite(vol) or vol < -1e-9:
+            raise OCCTKernelError(f"OCCT VolumeProperties returned invalid mass: {vol}")
+        return max(0.0, vol)
 
     def _has_solids(self, shape: Any) -> bool:
         exp = self._Explorer(shape, self._TopAbs_SOLID)
         return bool(exp.More())
+
+    def _count_solids(self, shape: Any) -> int:
+        n = 0
+        exp = self._Explorer(shape, self._TopAbs_SOLID)
+        while exp.More():
+            n += 1
+            exp.Next()
+        return n
 
     def _validate_solid(self, shape: Any, label: str) -> Any:
         if not self._has_solids(shape):
@@ -767,9 +963,121 @@ class _OCPBackend:
             raise OCCTKernelError(f"Loaded part '{label}' has invalid B-Rep topology")
         return shape
 
+    def max_tolerance(self, shape: Any) -> float:
+        if self._BRep_Tool is not None:
+            fn = getattr(self._BRep_Tool, "MaxTolerance_s", None) or getattr(self._BRep_Tool, "MaxTolerance", None)
+            if fn is not None:
+                try:
+                    tols = [float(fn(shape, t)) for t in (self._TopAbs_VERTEX, self._TopAbs_EDGE, self._TopAbs_FACE)]
+                    mx = max(t for t in tols if math.isfinite(t) and t >= 0.0)
+                    return mx
+                except Exception:
+                    pass
+        if self._ShapeTol is not None:
+            try:
+                st = self._ShapeTol()
+                val = float(st.Tolerance(shape, 1))
+                if math.isfinite(val) and val >= 0.0:
+                    return val
+            except Exception:
+                pass
+        return 1e-7
+
+    def _load_step_xcaf(self, step_path: Path) -> dict[str, Any] | None:
+        """Canonical direct STEPCAFControl_Reader + XCAFDoc_ShapeTool loader (preserves names, placements & mm units)."""
+        scc = self._imp_opt("STEPCAFControl")
+        xd = self._imp_opt("XCAFDoc")
+        tds = self._imp_opt("TDocStd")
+        tc = self._imp_opt("TCollection")
+        tdata = self._imp_opt("TDataStd")
+        tdf = self._imp_opt("TDF")
+        tl = self._imp_opt("TopLoc")
+        nc = self._imp_opt("NCollection")
+        if not all((scc, xd, tds, tc, tdata, tdf, tl)):
+            return None
+
+        seq_cls = getattr(tdf, "TDF_LabelSequence", None) or (
+            getattr(nc, "NCollection_Sequence__TDF_Label", None) if nc else None
+        )
+        if seq_cls is None:
+            return None
+
+        self._lock_mm_units()
+        doc = tds.TDocStd_Document(tc.TCollection_ExtendedString("MDTV-XCAF"))
+        self._lock_mm_units(doc=doc)
+        reader = scc.STEPCAFControl_Reader()
+        if hasattr(reader, "SetNameMode"):
+            reader.SetNameMode(True)
+        self._lock_mm_units(reader=reader)
+        status = reader.ReadFile(str(step_path))
+        if status != self._IFSelect_RetDone and status != 1:
+            raise OCCTKernelError(f"OCCT STEPCAFControl_Reader failed to read {step_path}")
+        self._lock_mm_units(reader=reader)
+        if not reader.Transfer(doc):
+            raise OCCTKernelError(f"OCCT STEPCAFControl_Reader Transfer failed for {step_path}")
+
+        dt = xd.XCAFDoc_DocumentTool
+        stool_fn = getattr(dt, "ShapeTool_s", None) or getattr(dt, "ShapeTool")
+        stool = stool_fn(doc.Main())
+        st_cls = xd.XCAFDoc_ShapeTool
+
+        def _call(name: str, *args: Any) -> Any:
+            fn = getattr(st_cls, f"{name}_s", None) or getattr(stool, name)
+            return fn(*args)
+
+        name_cls = tdata.TDataStd_Name
+        name_guid = (getattr(name_cls, "GetID_s", None) or getattr(name_cls, "GetID"))()
+
+        def get_name(lbl: Any) -> str:
+            try:
+                ok, att = lbl.FindAttribute(name_guid)
+                if ok and att is not None:
+                    return str(att.Get().ToExtString()).strip()
+            except TypeError:
+                att = name_cls()
+                if lbl.FindAttribute(name_guid, att):
+                    return str(att.Get().ToExtString()).strip()
+            return ""
+
+        raw_items: list[tuple[str, Any]] = []
+
+        def walk(lbl: Any, acc_loc: Any, inst_name: str = "") -> None:
+            if _call("IsReference", lbl):
+                loc = _call("GetLocation", lbl)
+                ref = tdf.TDF_Label()
+                if _call("GetReferredShape", lbl, ref):
+                    nm = get_name(lbl) or inst_name
+                    walk(ref, acc_loc.Multiplied(loc), nm)
+                return
+            if _call("IsAssembly", lbl):
+                comps = seq_cls()
+                _call("GetComponents", lbl, comps)
+                for i in range(1, comps.Length() + 1):
+                    walk(comps.Value(i), acc_loc, "")
+                return
+            sh = _call("GetShape", lbl)
+            if sh is None or not self._has_solids(sh):
+                return
+            if not acc_loc.IsIdentity():
+                sh = sh.Moved(acc_loc)
+            nm = inst_name or get_name(lbl) or "solid"
+            raw_items.append((nm, self._validate_solid(sh, nm)))
+
+        free_seq = seq_cls()
+        stool.GetFreeShapes(free_seq)
+        for i in range(1, free_seq.Length() + 1):
+            walk(free_seq.Value(i), tl.TopLoc_Location(), "")
+        return _allocate_unique_labels(raw_items) if raw_items else None
+
     def load_step(self, step_path: Path) -> dict[str, Any]:
-        # Prefer build123d to preserve STEP product names AND world-space assembly placements!
+        # 1. Canonical direct XCAF loader (preserves names, nested placements & locked mm units)
+        xcaf_shapes = self._load_step_xcaf(step_path)
+        if xcaf_shapes:
+            return xcaf_shapes
+
+        # 2. Optional build123d fallback (safe parent-solid check: never emit TopAbs_COMPOUND with children)
         try:
+            self._lock_mm_units()
             from build123d import import_step
 
             asm = import_step(str(step_path))
@@ -777,20 +1085,23 @@ class _OCPBackend:
 
             def walk(node: Any) -> None:
                 children = list(getattr(node, "children", None) or [])
+                wrapped = getattr(node, "wrapped", None)
                 if children:
+                    if wrapped is not None and wrapped.ShapeType() == self._TopAbs_SOLID:
+                        gloc = getattr(node, "global_location", None)
+                        lloc = getattr(node, "location", None)
+                        wsh = node.moved(gloc * lloc.inverse()).wrapped if (gloc and lloc) else wrapped
+                        lbl = (getattr(node, "label", "") or "solid").strip()
+                        raw_items.append((lbl, self._validate_solid(wsh, lbl)))
                     for ch in children:
                         walk(ch)
                     return
-                wrapped = getattr(node, "wrapped", None)
                 if wrapped is None or not self._has_solids(wrapped):
                     return
-                # Apply cumulative parent assembly location (B03 fix!)
                 gloc = getattr(node, "global_location", None)
                 lloc = getattr(node, "location", None)
                 if gloc is not None and lloc is not None:
-                    delta = gloc * lloc.inverse()
-                    world_node = node.moved(delta)
-                    wrapped = world_node.wrapped
+                    wrapped = node.moved(gloc * lloc.inverse()).wrapped
                 lbl = (getattr(node, "label", "") or "solid").strip()
                 raw_items.append((lbl, self._validate_solid(wrapped, lbl)))
 
@@ -804,9 +1115,14 @@ class _OCPBackend:
         except Exception as exc:
             raise OCCTKernelError(f"build123d STEP import failed: {exc}") from exc
 
+        # 3. Minimal STEPControl_Reader fallback (locked to mm)
+        self._lock_mm_units()
         reader = self._STEPReader()
-        if reader.ReadFile(str(step_path)) != 1:
+        self._lock_mm_units(reader=reader)
+        status = reader.ReadFile(str(step_path))
+        if status != self._IFSelect_RetDone and status != 1:
             raise OCCTKernelError(f"OCP STEPControl_Reader failed to read {step_path}")
+        self._lock_mm_units(reader=reader)
         reader.TransferRoots()
         root = reader.OneShape()
         exp = self._Explorer(root, self._TopAbs_SOLID)
@@ -820,15 +1136,23 @@ class _OCPBackend:
         return _allocate_unique_labels(raw_items)
 
     def load_single_step_shape(self, step_path: Path) -> Any:
+        self._lock_mm_units()
         reader = self._STEPReader()
-        if reader.ReadFile(str(step_path)) != 1:
+        self._lock_mm_units(reader=reader)
+        status = reader.ReadFile(str(step_path))
+        if status != self._IFSelect_RetDone and status != 1:
             raise OCCTKernelError(f"OCP STEPControl_Reader failed to read {step_path}")
+        self._lock_mm_units(reader=reader)
         reader.TransferRoots()
         return self._validate_solid(reader.OneShape(), step_path.name)
 
     def bbox(self, shape: Any) -> tuple[float, float, float, float, float, float]:
         box = self._Bnd_Box()
-        self._BRepBndLib.Add_s(shape, box)
+        opt = getattr(self._BRepBndLib, "AddOptimal_s", None) or getattr(self._BRepBndLib, "AddOptimal", None)
+        if opt is not None:
+            opt(shape, box, False, True)
+        else:
+            self._BRepBndLib.Add_s(shape, box)
         if box.IsVoid():
             raise OCCTKernelError("OCCT Bnd_Box is void")
         try:
@@ -849,38 +1173,44 @@ class _OCPBackend:
             raise OCCTKernelError("OCCT BRepBuilderAPI_Transform failed")
         return res.Shape()
 
-    def common_volume(self, a: Any, b: Any) -> float:
+    def _run_bop(self, op_cls: Any, a: Any, b: Any, name: str) -> Any:
         try:
-            inter = self._Common(a, b)
-            inter.Build()
+            op = op_cls(a, b)
+            if hasattr(op, "SetNonDestructive"):
+                op.SetNonDestructive(True)
+            op.Build()
         except Exception as exc:
-            raise OCCTKernelError(f"OCCT BRepAlgoAPI_Common raised: {exc}") from exc
-        if not inter.IsDone():
-            raise OCCTKernelError("OCCT BRepAlgoAPI_Common failed (IsDone=False)")
-        sh = inter.Shape()
-        if not self._has_solids(sh):
-            return 0.0
-        vol = self._volume(sh)
-        if vol < -1e-9:
-            raise OCCTKernelError(f"OCCT BRepAlgoAPI_Common produced negative volume: {vol}")
-        return max(0.0, vol)
+            raise OCCTKernelError(f"OCCT {name} raised: {exc}") from exc
+        if not op.IsDone() or (hasattr(op, "HasErrors") and op.HasErrors()):
+            raise OCCTKernelError(f"OCCT {name} failed (IsDone={op.IsDone()})")
+        if hasattr(op, "HasWarnings") and op.HasWarnings():
+            self.bop_warning_count += 1
+        sh = op.Shape()
+        if self._has_solids(sh) and not self._Analyzer(sh).IsValid():
+            raise OCCTKernelError(f"OCCT {name} produced invalid B-Rep solid")
+        return sh
 
-    def common_shape(self, a: Any, b: Any) -> Any | None:
-        try:
-            inter = self._Common(a, b)
-            inter.Build()
-        except Exception as exc:
-            raise OCCTKernelError(f"OCCT slab clip raised: {exc}") from exc
-        if not inter.IsDone():
-            raise OCCTKernelError("OCCT slab clip BRepAlgoAPI_Common failed (IsDone=False)")
-        sh = inter.Shape()
+    def _common_solid_and_volume(self, a: Any, b: Any) -> tuple[Any | None, float]:
+        sh = self._run_bop(self._Common, a, b, "BRepAlgoAPI_Common")
         if not self._has_solids(sh):
-            return None
-        return sh if self._volume(sh) > 1e-12 else None
+            return None, 0.0
+        return sh, self._solid_volume(sh)
+
+    def common_volume(self, a: Any, b: Any) -> float:
+        _, vol = self._common_solid_and_volume(a, b)
+        return vol
+
+    def common_shape(self, a: Any, b: Any, min_vol: float = 1e-12) -> Any | None:
+        sh, vol = self._common_solid_and_volume(a, b)
+        return sh if (sh is not None and vol > min_vol) else None
 
     def min_distance(self, a: Any, b: Any) -> tuple[float, tuple[float, float, float], tuple[float, float, float]]:
         try:
-            d = self._Dist(a, b)
+            d = self._Dist()
+            d.LoadS1(a)
+            d.LoadS2(b)
+            if self._ExtFlag_MIN is not None and hasattr(d, "SetFlag"):
+                d.SetFlag(self._ExtFlag_MIN)
             d.Perform()
         except Exception as exc:
             raise OCCTKernelError(f"OCCT BRepExtrema_DistShapeShape raised: {exc}") from exc
@@ -893,7 +1223,14 @@ class _OCPBackend:
         return val, (p1.X(), p1.Y(), p1.Z()), (p2.X(), p2.Y(), p2.Z())
 
     def exact_swept_common_volume(
-        self, shape: Any, obs: Any, axis: tuple[float, float, float], ds: float, vol_tol: float
+        self,
+        shape: Any,
+        obs: Any,
+        axis: tuple[float, float, float],
+        ds: float,
+        vol_tol: float,
+        obs_bb: tuple[float, float, float, float, float, float] | None = None,
+        pad: float = 1e-4,
     ) -> float | None:
         faces = []
         exp = self._Explorer(shape, self._TopAbs_FACE)
@@ -902,30 +1239,37 @@ class _OCPBackend:
             exp.Next()
         if not faces:
             return None
+        obb = self.bbox(obs) if obs_bb is None else obs_bb
 
-        if len(faces) == 1:
-            ad = self._BRepAdaptor_Surface(faces[0])
-            if ad.GetType() == self._GeomAbs_Sphere:
-                sp = ad.Sphere()
-                c = sp.Location()
-                r = float(sp.Radius())
-                c0 = (float(c.X()), float(c.Y()), float(c.Z()))
-                c1 = (c0[0] + axis[0] * ds, c0[1] + axis[1] * ds, c0[2] + axis[2] * ds)
-                max_ov = 0.0
-                for part in (
-                    self.make_sphere(r, c0),
-                    self.make_sphere(r, c1),
-                    self.make_cylinder(c0, axis, r, ds),
-                ):
-                    ov = self.common_volume(part, obs)
-                    if ov > vol_tol:
-                        return ov
-                    max_ov = max(max_ov, ov)
-                return max_ov
+        # Single- or multi-face full sphere -> exact swept capsule
+        ads = [self._BRepAdaptor_Surface(f) for f in faces]
+        if self._count_solids(shape) == 1 and all(ad.GetType() == self._GeomAbs_Sphere for ad in ads):
+            sp0 = ads[0].Sphere()
+            loc0 = sp0.Location()
+            c0 = (float(loc0.X()), float(loc0.Y()), float(loc0.Z()))
+            r0 = float(sp0.Radius())
+            tol_c = max(1e-5, 2.0 * self.max_tolerance(shape))
+            if r0 > 0.0 and all(
+                math.hypot(
+                    float(ad.Sphere().Location().X()) - c0[0],
+                    float(ad.Sphere().Location().Y()) - c0[1],
+                    float(ad.Sphere().Location().Z()) - c0[2],
+                ) <= tol_c
+                and abs(float(ad.Sphere().Radius()) - r0) <= tol_c
+                for ad in ads[1:]
+            ):
+                expected_vol = (4.0 / 3.0) * math.pi * (r0 ** 3)
+                actual_vol = self._solid_volume(shape)
+                if abs(actual_vol - expected_vol) <= max(vol_tol, 1e-4 * expected_vol):
+                    c1 = (c0[0] + axis[0] * ds, c0[1] + axis[1] * ds, c0[2] + axis[2] * ds)
+                    pieces = [self.make_sphere(r0, c0), self.make_sphere(r0, c1)]
+                    if ds > 1e-7:
+                        pieces.append(self.make_cylinder(c0, axis, r0, ds))
+                    return _evaluate_swept_pieces_exact(self, pieces, obs, obb, vol_tol, pad)
+            return None
 
         prisms_to_check = []
-        for f in faces:
-            ad = self._BRepAdaptor_Surface(f)
+        for f, ad in zip(faces, ads):
             gt = ad.GetType()
             if gt == self._GeomAbs_Plane:
                 d = ad.Plane().Axis().Direction()
@@ -942,10 +1286,7 @@ class _OCPBackend:
             else:
                 return None
 
-        max_ov = self.common_volume(shape, obs)
-        if max_ov > vol_tol:
-            return max_ov
-        obs_bb = self.bbox(obs)
+        pieces = [shape]
         vec = self._gp_Vec(axis[0] * ds, axis[1] * ds, axis[2] * ds)
         for f in prisms_to_check:
             try:
@@ -958,13 +1299,8 @@ class _OCPBackend:
                 return None
             if not self._has_solids(prism) or not self._Analyzer(prism).IsValid():
                 return None
-            if not _aabb_overlap(self.bbox(prism), obs_bb):
-                continue
-            ov = self.common_volume(prism, obs)
-            if ov > vol_tol:
-                return ov
-            max_ov = max(max_ov, ov)
-        return max_ov
+            pieces.append(prism)
+        return _evaluate_swept_pieces_exact(self, pieces, obs, obb, vol_tol, pad)
 
     def make_box(self, dx: float, dy: float, dz: float, origin: tuple[float, float, float] = (0, 0, 0)) -> Any:
         return self._MakeBox(self._gp_Pnt(*origin), dx, dy, dz).Shape()
@@ -973,18 +1309,10 @@ class _OCPBackend:
         return self._MakeSphere(self._gp_Pnt(*center), radius).Shape()
 
     def fuse(self, a: Any, b: Any) -> Any:
-        op = self._Fuse(a, b)
-        op.Build()
-        if not op.IsDone():
-            raise OCCTKernelError("OCCT Fuse failed")
-        return op.Shape()
+        return self._run_bop(self._Fuse, a, b, "BRepAlgoAPI_Fuse")
 
     def cut(self, a: Any, b: Any) -> Any:
-        op = self._Cut(a, b)
-        op.Build()
-        if not op.IsDone():
-            raise OCCTKernelError("OCCT Cut failed")
-        return op.Shape()
+        return self._run_bop(self._Cut, a, b, "BRepAlgoAPI_Cut")
 
     def make_cylinder(
         self, origin: tuple[float, float, float], axis: tuple[float, float, float], radius: float, length: float
@@ -1130,6 +1458,7 @@ def audit_assembly(
     min_substep = float(plan.get("min_substep_mm", DEFAULT_MIN_SUBSTEP_MM))
     kernel_tol = float(plan.get("kernel_tol_mm", DEFAULT_KERNEL_TOL_MM))
     allow_static_only = bool(plan.get("allow_static_only", False))
+    sliver_vol = min(1e-12, 0.01 * vol_tol)
 
     missing_parts: set[str] = set()
     for pname in plan.get("ground_parts", []):
@@ -1168,6 +1497,11 @@ def audit_assembly(
         )
 
     bboxes = {name: backend.bbox(sh) for name, sh in shapes.items()}
+    shape_tols = {name: (backend.max_tolerance(sh) if hasattr(backend, "max_tolerance") else 1e-7) for name, sh in shapes.items()}
+
+    def pair_pad(na: str, nb: str) -> float:
+        return max(1e-4, kernel_tol + shape_tols[na] + shape_tols[nb])
+
     allowed_pairs: dict[frozenset[str], dict[str, Any]] = {}
     for ai in plan.get("allowed_interferences", []):
         allowed_pairs[frozenset(ai["parts"])] = {
@@ -1187,7 +1521,7 @@ def audit_assembly(
     for i in range(len(part_names)):
         for j in range(i + 1, len(part_names)):
             na, nb = part_names[i], part_names[j]
-            if not _aabb_overlap(bboxes[na], bboxes[nb]):
+            if not _aabb_overlap(bboxes[na], bboxes[nb], pair_pad(na, nb)):
                 continue
             vol = backend.common_volume(shapes[na], shapes[nb])
             if vol > vol_tol:
@@ -1204,14 +1538,14 @@ def audit_assembly(
 
     # ------------------------------------------------------------------
     # 2. Ordered linear trajectory sweep T_i(s) on FULL [0, distance_mm]
-    #    - Pre-seeds ground_parts omitted from assembly_steps as installed obstacles (B02)
-    #    - Certifies intervals via Lipschitz OR exact swept face-prisms/sphere-capsule (B01)
-    #    - Never bypasses uncertifiable intervals (INCONCLUSIVE exit 1)
+    #    - Pre-seeds ground_parts omitted from assembly_steps
+    #    - Swept-AABB broad-phase culling (whole-step & sub-interval)
+    #    - Per-obstacle eval budgets (no starvation across obstacles)
+    #    - Tolerance-scaled Lipschitz + exact fused swept-volume certification
     # ------------------------------------------------------------------
     ground_parts = list(plan.get("ground_parts", []))
     steps_cfg = plan.get("assembly_steps", [])
     scheduled_set = {st["part"] for st in steps_cfg}
-    # B02: any ground_part omitted from assembly_steps is ALREADY installed before step 0!
     installed: list[str] = [gp for gp in ground_parts if gp not in scheduled_set]
     unscheduled_non_ground = sorted(
         p for p in part_names if steps_cfg and p not in scheduled_set and p not in ground_parts
@@ -1240,10 +1574,14 @@ def audit_assembly(
         ax = _unit_vec3(_vec3(st["approach_vector"], "approach_vector"), "approach_vector")
         step_mm = float(st.get("step_mm", 2.0))
         base_shape = shapes[pname]
+        base_bb = bboxes[pname]
 
+        # Whole-step swept-AABB broad-phase culling
+        full_swept_bb = _swept_aabb(base_bb, ax, 0.0, dist_total)
         obstacles = [
             obs for obs in installed
             if not (frozenset((pname, obs)) in allowed_pairs and allowed_pairs[frozenset((pname, obs))]["allow_during_sweep"])
+            and _aabb_overlap(full_swept_bb, bboxes[obs], pair_pad(pname, obs))
         ]
 
         n_steps = max(1, int(math.ceil(dist_total / step_mm)))
@@ -1251,16 +1589,18 @@ def audit_assembly(
 
         cache_dists: dict[float, dict[str, float]] = {}
         cache_shapes: dict[float, tuple[Any, tuple[float, float, float, float, float, float]]] = {}
+        obs_evals: dict[str, int] = {obs: 0 for obs in obstacles}
         step_collisions: list[dict[str, Any]] = []
         unresolved: list[dict[str, Any]] = []
 
         def get_moved(s_val: float) -> tuple[Any, tuple[float, float, float, float, float, float]]:
             if s_val not in cache_shapes:
-                moved = base_shape if s_val == 0.0 else backend.translate(
-                    base_shape, ax[0] * s_val, ax[1] * s_val, ax[2] * s_val
-                )
-                m_bb = bboxes[pname] if s_val == 0.0 else backend.bbox(moved)
-                cache_shapes[s_val] = (moved, m_bb)
+                if s_val == 0.0:
+                    cache_shapes[s_val] = (base_shape, base_bb)
+                else:
+                    dx, dy, dz = ax[0] * s_val, ax[1] * s_val, ax[2] * s_val
+                    moved = backend.translate(base_shape, dx, dy, dz)
+                    cache_shapes[s_val] = (moved, _translate_bb(base_bb, dx, dy, dz))
             return cache_shapes[s_val]
 
         def eval_at(s_val: float, target_obs: list[str]) -> tuple[dict[str, float], list[dict[str, Any]]]:
@@ -1270,7 +1610,8 @@ def audit_assembly(
             if missing:
                 moved, m_bb = get_moved(s_val)
                 for obs in missing:
-                    if _aabb_overlap(m_bb, bboxes[obs]):
+                    obs_evals[obs] = obs_evals.get(obs, 0) + 1
+                    if _aabb_overlap(m_bb, bboxes[obs], pair_pad(pname, obs)):
                         vol = backend.common_volume(moved, shapes[obs])
                         if vol > vol_tol:
                             hits.append({"obstacle": obs, "s_mm": s_val, "overlap_volume_mm3": vol})
@@ -1280,60 +1621,74 @@ def audit_assembly(
                     dists[obs] = d_val
             return dists, hits
 
-        for s_val in stations:
-            _, hits = eval_at(s_val, obstacles)
-            if s_val > 0.0 or hits:
-                step_collisions.extend(hits)
+        if obstacles:
+            for s_val in stations:
+                _, hits = eval_at(s_val, obstacles)
+                if s_val > 0.0 or hits:
+                    step_collisions.extend(hits)
 
-        if not step_collisions:
+        if obstacles and not step_collisions:
             queue = collections.deque(
                 (stations[k], stations[k + 1], list(obstacles)) for k in range(len(stations) - 1)
             )
             while queue and not step_collisions:
                 s_lo, s_hi, active_obs = queue.popleft()
                 ds = s_hi - s_lo
+                sub_swept_bb = _swept_aabb(base_bb, ax, s_lo, s_hi)
                 d_lo_map = cache_dists[s_lo]
                 d_hi_map = cache_dists[s_hi]
 
-                uncertified_obs = [
-                    obs for obs in active_obs if not (d_lo_map[obs] + d_hi_map[obs] > ds + 1e-7)
-                ]
+                uncertified_obs = []
+                for obs in active_obs:
+                    # Exact sub-interval swept-AABB culling
+                    if not _aabb_overlap(sub_swept_bb, bboxes[obs], pair_pad(pname, obs)):
+                        continue
+                    lip_margin = 2.0 * (kernel_tol + shape_tols[pname] + shape_tols[obs]) + 1e-7
+                    if d_lo_map[obs] + d_hi_map[obs] > ds + lip_margin:
+                        continue
+                    uncertified_obs.append(obs)
                 if not uncertified_obs:
                     continue
 
-                if ds > min_substep and len(cache_dists) < MAX_SWEEP_EVALS:
+                # Split per-obstacle by individual eval budget (no obstacle starves another!)
+                to_subdivide = [o for o in uncertified_obs if ds > min_substep and obs_evals[o] < MAX_SWEEP_EVALS]
+                to_certify = [o for o in uncertified_obs if o not in to_subdivide]
+
+                if to_subdivide:
                     s_mid = 0.5 * (s_lo + s_hi)
-                    _, hits = eval_at(s_mid, uncertified_obs)
+                    _, hits = eval_at(s_mid, to_subdivide)
                     if hits:
                         step_collisions.extend(hits)
-                    else:
-                        queue.append((s_lo, s_mid, uncertified_obs))
-                        queue.append((s_mid, s_hi, uncertified_obs))
-                    continue
+                        break
+                    queue.append((s_lo, s_mid, to_subdivide))
+                    queue.append((s_mid, s_hi, to_subdivide))
 
-                # Exact swept-volume certification on [s_lo, s_hi] (ZERO tunneling, ZERO uncertified exceptions!)
-                moved_lo, _ = get_moved(s_lo)
-                still_unresolved = []
-                for obs in uncertified_obs:
-                    ov = backend.exact_swept_common_volume(moved_lo, shapes[obs], ax, ds, vol_tol)
-                    if ov is None:
-                        still_unresolved.append(obs)
-                    elif ov > vol_tol:
-                        step_collisions.append({
-                            "obstacle": obs,
-                            "s_mm": 0.5 * (s_lo + s_hi),
+                if to_certify and not step_collisions:
+                    moved_lo, _ = get_moved(s_lo)
+                    still_unresolved = []
+                    for obs in to_certify:
+                        ov = backend.exact_swept_common_volume(
+                            moved_lo, shapes[obs], ax, ds, vol_tol,
+                            obs_bb=bboxes[obs], pad=pair_pad(pname, obs),
+                        )
+                        if ov is None:
+                            still_unresolved.append(obs)
+                        elif ov > vol_tol:
+                            step_collisions.append({
+                                "obstacle": obs,
+                                "s_mm": 0.5 * (s_lo + s_hi),
+                                "s_range_mm": [s_lo, s_hi],
+                                "overlap_volume_mm3": ov,
+                            })
+                    if still_unresolved and not step_collisions:
+                        unresolved.append({
                             "s_range_mm": [s_lo, s_hi],
-                            "overlap_volume_mm3": ov,
+                            "obstacles": still_unresolved,
+                            "reason": (
+                                f"Interval [{s_lo:.6g}, {s_hi:.6g}] mm could not be Lipschitz-certified "
+                                f"or exact-swept-certified (non-planar curved face at min_substep={min_substep})."
+                            ),
                         })
-                if still_unresolved and not step_collisions:
-                    unresolved.append({
-                        "s_range_mm": [s_lo, s_hi],
-                        "obstacles": still_unresolved,
-                        "reason": (
-                            f"Interval [{s_lo:.6g}, {s_hi:.6g}] mm could not be Lipschitz-certified "
-                            f"or exact-swept-certified (non-planar curved face at min_substep={min_substep})."
-                        ),
-                    })
 
         if step_collisions:
             st_status = "FAIL"
@@ -1355,7 +1710,7 @@ def audit_assembly(
         installed.append(pname)
 
     # ------------------------------------------------------------------
-    # 3. 3D Tool-envelope clearance (exact finite-width swept handle!)
+    # 3. 3D Tool-envelope clearance (exact finite-width swept handle)
     # ------------------------------------------------------------------
     order_list = [st["part"] for st in steps_cfg]
     tool_results = []
@@ -1395,11 +1750,12 @@ def audit_assembly(
         ignore = set(tc.get("ignore_parts", []))
 
         t_bb = backend.bbox(tool_shape)
+        t_tol = backend.max_tolerance(tool_shape) if hasattr(backend, "max_tolerance") else 1e-7
         t_hits = []
         for pname in present:
             if pname in ignore:
                 continue
-            if not _aabb_overlap(t_bb, bboxes[pname]):
+            if not _aabb_overlap(t_bb, bboxes[pname], max(1e-4, kernel_tol + t_tol + shape_tols[pname])):
                 continue
             vol = backend.common_volume(tool_shape, shapes[pname])
             if vol > vol_tol:
@@ -1464,9 +1820,10 @@ def audit_assembly(
                 first_engage_mm = None
                 if d_val <= tol:
                     for delta in probes:
-                        moved = backend.translate(shapes[pname], d_ax[0] * delta, d_ax[1] * delta, d_ax[2] * delta)
-                        m_bb = backend.bbox(moved)
-                        if _aabb_overlap(m_bb, bboxes[sup]):
+                        dx, dy, dz = d_ax[0] * delta, d_ax[1] * delta, d_ax[2] * delta
+                        m_bb = _translate_bb(bboxes[pname], dx, dy, dz)
+                        if _aabb_overlap(m_bb, bboxes[sup], pair_pad(pname, sup)):
+                            moved = backend.translate(shapes[pname], dx, dy, dz)
                             if backend.common_volume(moved, shapes[sup]) > vol_tol:
                                 engaged = True
                                 first_engage_mm = delta
@@ -1482,7 +1839,6 @@ def audit_assembly(
                     valid_supporters.append(sup)
                     adj[sup].append(pname)
 
-            # Use None (strict RFC 8259 JSON, never inf!) when only self-support was declared
             min_d = min((v["min_distance_mm"] for v in sup_details.values()), default=None)
             drop_blocked = bool(valid_supporters)
             if not valid_supporters and not reasons:
@@ -1544,11 +1900,12 @@ def audit_assembly(
         checks_not_configured.append("support_checks")
 
     # ------------------------------------------------------------------
-    # 5. Full-axis clearance profile gap(z) (step-invariant 3D window + per-station profile)
+    # 5. Full-axis clearance profile gap(z) (emits stations + conservative threshold + AABB prefilter)
     # ------------------------------------------------------------------
     profile_results = []
     profile_statuses: list[str] = []
     axis_map = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
+    eps_fp = 1e-12
 
     if plan.get("clearance_profiles"):
         checks_evaluated.append("clearance_profiles")
@@ -1575,11 +1932,20 @@ def audit_assembly(
         center = (0.5 * (xmin + xmax), 0.5 * (ymin + ymax), 0.5 * (zmin_b + zmax_b))
         half_ext = max(xmax - xmin, ymax - ymin, zmax_b - zmin_b) + 20.0
 
+        def clip_group(group: list[str], slab: Any, slab_bb: tuple[float, float, float, float, float, float]) -> list[tuple[str, Any]]:
+            out = []
+            for n in group:
+                if not _aabb_overlap(bboxes[n], slab_bb, max(1e-4, kernel_tol + shape_tols[n])):
+                    continue
+                sh = backend.common_shape(shapes[n], slab, min_vol=sliver_vol)
+                if sh is not None:
+                    out.append((n, sh))
+            return out
+
         full_slab = backend.make_slab(ax, z_min, z_max, half_ext, center)
-        win_a = [(n, backend.common_shape(shapes[n], full_slab)) for n in cp["group_a"]]
-        win_b = [(n, backend.common_shape(shapes[n], full_slab)) for n in cp["group_b"]]
-        win_a = [(n, s) for n, s in win_a if s is not None]
-        win_b = [(n, s) for n, s in win_b if s is not None]
+        full_slab_bb = backend.bbox(full_slab)
+        win_a = clip_group(cp["group_a"], full_slab, full_slab_bb)
+        win_b = clip_group(cp["group_b"], full_slab, full_slab_bb)
 
         global_min_gap = float("inf")
         global_min_info: dict[str, Any] | None = None
@@ -1622,10 +1988,9 @@ def audit_assembly(
             if z_next <= z_cur + 1e-9:
                 continue
             slab = backend.make_slab(ax, z_cur, z_next, half_ext, center)
-            slabs_a = [(n, backend.common_shape(shapes[n], slab)) for n in cp["group_a"]]
-            slabs_b = [(n, backend.common_shape(shapes[n], slab)) for n in cp["group_b"]]
-            slabs_a = [(n, s) for n, s in slabs_a if s is not None]
-            slabs_b = [(n, s) for n, s in slabs_b if s is not None]
+            slab_bb = backend.bbox(slab)
+            slabs_a = clip_group(cp["group_a"], slab, slab_bb)
+            slabs_b = clip_group(cp["group_b"], slab, slab_bb)
             if slabs_a and slabs_b:
                 st_min = float("inf")
                 st_pair = None
@@ -1666,17 +2031,17 @@ def audit_assembly(
         if global_min_info is None:
             p_status = "INCONCLUSIVE"
             p_reason = "No geometry found in [z_min, z_max] for both group_a and group_b."
-        elif has_collision or global_min_gap < req_gap - kernel_tol:
+        elif has_collision or global_min_gap < req_gap - eps_fp:
             p_status = "FAIL"
             p_reason = (
                 f"Minimum gap {global_min_gap:.6f} mm at z={global_min_info['z_range_mm']} "
                 f"(pair {global_min_info['closest_pair']}) < required {req_gap:.6f} mm."
             )
-        elif global_min_gap < req_gap - 1e-9:
+        elif kernel_tol > 0.0 and req_gap > 0.0 and global_min_gap < req_gap + kernel_tol:
             p_status = "WARN"
             p_reason = (
-                f"Minimum gap {global_min_gap:.8f} mm lies within kernel uncertainty band "
-                f"({kernel_tol:g} mm) of required {req_gap:.8f} mm."
+                f"Minimum gap {global_min_gap:.8f} mm lies within conservative kernel uncertainty band "
+                f"[req_gap, req_gap + {kernel_tol:g} mm) above required {req_gap:.8f} mm."
             )
         else:
             p_status = "PASS"
@@ -1691,6 +2056,7 @@ def audit_assembly(
             "kernel_tol_mm": kernel_tol,
             "worst_station": global_min_info,
             "stations_evaluated": len(stations_out),
+            "stations": stations_out,
             "reason": p_reason,
         })
 
@@ -1701,10 +2067,12 @@ def audit_assembly(
 
     overall = _worst_status(section_statuses)
     return {
-        "check": "cad_dfa_audit",
+        "schema_version": SCHEMA_VERSION,
+        "check": CHECK_NAME,
         "backend": backend.name,
         "status": overall,
         "partial_audit": partial_audit,
+        "bop_warning_count": int(getattr(backend, "bop_warning_count", 0)),
         "checks_evaluated": checks_evaluated,
         "checks_not_configured": checks_not_configured,
         "unscheduled_parts": unscheduled_non_ground,
@@ -1782,7 +2150,7 @@ def _self_test() -> int:
         )
         assert rw["tool_checks"][0]["status"] == "FAIL", (arc, rw["tool_checks"])
 
-    # 3. Grounded support check: 0.05 mm seated PASSES, floating lateral-proximity FAILS
+    # 3. Grounded support check: 0.05 mm seated PASSES
     t1 = backend.make_box(10, 10, 0.05, (0, 0, 0))
     t2 = backend.make_box(10, 10, 0.05, (0, 0, 0.05))
     assert audit_assembly(
@@ -1795,76 +2163,90 @@ def _self_test() -> int:
     return 0
 
 
+def _emit_error(
+    as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR", backend_name: str | None = None
+) -> int:
+    if as_json:
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "check": CHECK_NAME,
+            "status": status,
+            "error_code": error_code,
+            "error": msg,
+        }
+        if backend_name is not None:
+            payload["backend"] = backend_name
+        print(json.dumps(payload, indent=2, allow_nan=False))
+    else:
+        print(f"{status} [{error_code}]: {msg}", file=sys.stderr)
+    return EXIT_CODES[status]
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
     if not args_list:
         return _self_test()
 
     want_json = "--json" in args_list
-    p = argparse.ArgumentParser(description="Deterministic 3D CAD DfA, tool-envelope, support-graph & gap(z) audit.")
+    p = _SilentArgParser(description="Deterministic 3D CAD DfA, tool-envelope, support-graph & gap(z) audit.")
     p.add_argument("--step", type=Path, default=None, help="Multi-body STEP assembly file")
-    p.add_argument("--plan", type=Path, required=True, help="assembly_plan.json file")
+    p.add_argument("--plan", required=True, help="assembly_plan.json file (or '-' for stdin)")
     p.add_argument("--backend", default="auto", choices=("auto", "freecad", "ocp"))
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
     except SystemExit as exc:
-        if exc.code == 0:
-            return 0
-        if want_json:
-            print(json.dumps({"status": "FAIL", "error": "Invalid CLI arguments"}, indent=2, allow_nan=False))
-        return 2
+        return 0 if exc.code == 0 else _emit_error(want_json, "INVALID_ARGS", "Invalid CLI arguments")
+    except _CLIUsageError as exc:
+        return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
     try:
-        plan = _loads_exact(ns.plan.read_text(encoding="utf-8"))
-        validate_assembly_plan(plan)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        if ns.json:
-            print(json.dumps({"status": "FAIL", "error": str(exc)}, indent=2, allow_nan=False))
+        if ns.plan == "-":
+            plan_text = sys.stdin.read()
+            plan_dir = Path.cwd()
         else:
-            print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+            plan_path = Path(ns.plan)
+            plan_text = plan_path.read_text(encoding="utf-8")
+            plan_dir = plan_path.resolve().parent
+        plan = _loads_exact(plan_text)
+        validate_assembly_plan(plan)
+    except FileNotFoundError as exc:
+        return _emit_error(ns.json, "MISSING_FILE", str(exc))
+    except OSError as exc:
+        return _emit_error(ns.json, "IO_ERROR", str(exc))
+    except _JSONFormatError as exc:
+        return _emit_error(ns.json, "INVALID_JSON", str(exc))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
 
     if ns.step is None and not plan.get("part_files"):
-        msg = "Provide --step <assembly.step> or 'part_files' inside assembly_plan.json"
-        if ns.json:
-            print(json.dumps({"status": "FAIL", "error": msg}, indent=2, allow_nan=False))
-        else:
-            print(f"ERROR: {msg}", file=sys.stderr)
-        return 2
+        return _emit_error(ns.json, "INVALID_ARGS", "Provide --step <assembly.step> or 'part_files' inside assembly_plan.json")
+    if ns.step is not None and not ns.step.is_file():
+        return _emit_error(ns.json, "MISSING_FILE", f"STEP file does not exist: {ns.step}")
 
     backend = load_occt_backend(ns.backend)
     if backend is None:
-        payload = {
-            "check": "cad_dfa_audit",
-            "status": "INCONCLUSIVE",
-            "error": (
+        return _emit_error(
+            ns.json,
+            "OCCT_UNAVAILABLE",
+            (
                 "No OCCT Python kernel found (tried FreeCAD Part and OCP/nanocct/build123d). "
                 "Install FreeCAD or build123d/OCP to run 3D STEP geometric audits."
             ),
-        }
-        if ns.json:
-            print(json.dumps(payload, indent=2, allow_nan=False))
-        else:
-            print(f"INCONCLUSIVE: {payload['error']}", file=sys.stderr)
-        return EXIT_CODES["INCONCLUSIVE"]
+            status="INCONCLUSIVE",
+        )
 
     try:
-        shapes = load_shapes_for_plan(ns.step, plan, ns.plan.resolve().parent, backend)
+        shapes = load_shapes_for_plan(ns.step, plan, plan_dir, backend)
         payload = audit_assembly(shapes, plan, backend)
     except OCCTKernelError as exc:
-        payload = {"check": "cad_dfa_audit", "backend": backend.name, "status": "INCONCLUSIVE", "error": str(exc)}
-        if ns.json:
-            print(json.dumps(payload, indent=2, allow_nan=False))
-        else:
-            print(f"INCONCLUSIVE (OCCT kernel error): {exc}", file=sys.stderr)
-        return EXIT_CODES["INCONCLUSIVE"]
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        if ns.json:
-            print(json.dumps({"status": "FAIL", "error": str(exc)}, indent=2, allow_nan=False))
-        else:
-            print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+        return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
+    except FileNotFoundError as exc:
+        return _emit_error(ns.json, "MISSING_FILE", str(exc))
+    except OSError as exc:
+        return _emit_error(ns.json, "IO_ERROR", str(exc))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
 
     if ns.json:
         print(json.dumps(payload, indent=2, allow_nan=False))

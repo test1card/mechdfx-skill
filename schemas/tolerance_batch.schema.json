@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/test1card/mechdfx-skill/schemas/tolerance_batch.schema.json",
+  "title": "mechdfx Tolerance, Bearing, Blind-Tap, O-Ring & Bolt-Torque Batch Input",
+  "description": "Strict input contract for scripts/tolerance_bearing_check.py (--input).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["checks"],
+  "properties": {
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "bearing_wall" },
+              "t_min_mm": { "type": ["number", "null"] },
+              "nominal_wall_mm": { "type": ["number", "null"] },
+              "wall_tol_minus_mm": { "type": "number", "minimum": 0 },
+              "d_inner_mm": { "type": ["number", "null"] },
+              "d_outer_mm": { "type": ["number", "null"] },
+              "chamfer_in_max_mm": { "type": "number", "minimum": 0 },
+              "chamfer_out_max_mm": { "type": "number", "minimum": 0 },
+              "min_required_wall_mm": { "type": "number", "minimum": 0 },
+              "force_n": { "type": ["number", "null"] },
+              "bearing_mode": {
+                "enum": ["annular", "projected_cylinder", "projected_sphere", "projected_rect"]
+              },
+              "d_proj_mm": { "type": ["number", "null"] },
+              "d_seat_outer_mm": { "type": ["number", "null"] },
+              "d_seat_inner_mm": { "type": "number", "minimum": 0 },
+              "width_mm": { "type": ["number", "null"] },
+              "length_mm": { "type": ["number", "null"] },
+              "allowable_bearing_mpa": { "type": ["number", "null"] },
+              "edge_dist_mm": { "type": ["number", "null"] },
+              "clear_dist_lc_mm": { "type": ["number", "null"] },
+              "f_u_mpa": { "type": ["number", "null"] },
+              "tearout_safety_factor": { "type": "number", "minimum": 1 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "part_thickness_min_mm", "drill_depth_max_mm", "nominal_dia_mm"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "blind_tap" },
+              "part_thickness_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "drill_depth_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "nominal_dia_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "tap_drill_dia_mm": { "type": ["number", "null"] },
+              "include_drill_point": { "type": "boolean" },
+              "point_angle_deg": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
+              "min_remaining_wall_mm": { "type": ["number", "null"] },
+              "thread_engagement_min_mm": { "type": ["number", "null"] },
+              "min_engagement_factor": { "type": "number", "exclusiveMinimum": 0 },
+              "pitch_mm": { "type": ["number", "null"] },
+              "thread_runout_mm": { "type": ["number", "null"] },
+              "min_runout_pitches": { "type": ["number", "null"] },
+              "tap_chamfer_form": {
+                "oneOf": [
+                  { "enum": ["A", "B", "C", "D", "E", "F", "a", "b", "c", "d", "e", "f"] },
+                  { "type": "null" }
+                ]
+              },
+              "chip_clearance_mm": { "type": "number", "minimum": 0 },
+              "sealed_or_vacuum": { "type": "boolean" },
+              "vented": { "type": "boolean" },
+              "wall_only": { "type": "boolean" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type", "cs_nom_mm", "cs_tol_mm",
+              "groove_depth_min_mm", "groove_depth_max_mm",
+              "groove_width_min_mm", "groove_width_max_mm"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "oring_groove" },
+              "cs_nom_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "cs_tol_mm": { "type": "number", "minimum": 0 },
+              "groove_depth_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "groove_depth_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "groove_width_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "groove_width_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "extrusion_gap_max_mm": { "type": "number", "minimum": 0 },
+              "groove_corner_radius_max_mm": { "type": "number", "minimum": 0 },
+              "corner_count": { "enum": [2, 4] },
+              "top_edge_radius_max_mm": { "type": "number", "minimum": 0 },
+              "draft_deg": { "type": "number", "minimum": 0, "exclusiveMaximum": 45 },
+              "gland_type": { "enum": ["face", "piston", "rod", "dovetail"] },
+              "id_stretch_pct": { "type": "number", "exclusiveMinimum": -100 },
+              "thermal_vol_change_pct": { "type": "number", "exclusiveMinimum": -100 },
+              "fluid_swell_pct": { "type": "number", "minimum": 0 },
+              "pressure_mpa": { "type": ["number", "null"] },
+              "has_backup_ring": { "type": "boolean" },
+              "max_allowable_extrusion_gap_mm": { "type": ["number", "null"] },
+              "min_compression_pct": { "type": "number", "exclusiveMinimum": 0 },
+              "max_compression_pct": { "type": "number", "exclusiveMinimum": 0 },
+              "max_fill_pct": { "type": "number", "exclusiveMinimum": 0, "maximum": 100 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "nominal_dia_mm", "tool_min_nm", "tool_max_nm"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "bolt_torque" },
+              "nominal_dia_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "tool_min_nm": { "type": "number", "minimum": 0 },
+              "tool_max_nm": { "type": "number", "exclusiveMinimum": 0 },
+              "torque_nm": { "type": ["number", "null"] },
+              "target_preload_n": { "type": ["number", "null"] },
+              "nut_factor_k": { "type": "number", "exclusiveMinimum": 0 },
+              "k_min": { "type": ["number", "null"] },
+              "k_max": { "type": ["number", "null"] },
+              "tool_usable_min_pct": { "type": "number", "minimum": 0, "maximum": 100 },
+              "tool_error_pct": { "type": ["number", "null"] },
+              "prevailing_torque_min_nm": { "type": "number", "minimum": 0 },
+              "prevailing_torque_max_nm": { "type": "number", "minimum": 0 },
+              "preload_loss_n": { "type": "number", "minimum": 0 },
+              "stress_area_mm2": { "type": ["number", "null"] },
+              "proof_strength_mpa": { "type": ["number", "null"] },
+              "yield_strength_mpa": { "type": ["number", "null"] },
+              "max_proof_utilization": { "type": "number", "exclusiveMinimum": 0 },
+              "min_required_preload_n": { "type": ["number", "null"] },
+              "tool_range_only": { "type": "boolean" },
+              "mu_thread_min": { "type": ["number", "null"] },
+              "mu_thread_max": { "type": ["number", "null"] },
+              "mu_head_min": { "type": ["number", "null"] },
+              "mu_head_max": { "type": ["number", "null"] },
+              "pitch_mm": { "type": ["number", "null"] },
+              "d2_mm": { "type": ["number", "null"] },
+              "d_km_mm": { "type": ["number", "null"] },
+              "d0_mm": { "type": ["number", "null"] }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

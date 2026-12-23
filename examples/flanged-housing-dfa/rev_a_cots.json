@@ -13,6 +13,7 @@
       "id": "SENS-T1",
       "part_number": "RTD-STD-100",
       "verified": true,
+      "source_type": "primary_datasheet",
       "datasheet_source": "Generic RTD Datasheet Rev 2, Table 1",
       "rated": {
         "T_min_K": 253.15,

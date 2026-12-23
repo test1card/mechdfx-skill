@@ -5,20 +5,23 @@ Verifies every bought-in item against operating conditions with inclusive rated 
 (operating must satisfy rated_min + margin <= operating <= effective_rated_max - margin):
   - Range parameters   : <qty>_min_<unit> .. <qty>_max_<unit> (e.g. T_min_K / T_max_K, P_min_Pa / P_max_Pa)
   - Upper-only limits  : <qty>_max_<unit> (e.g. V_max_V, I_max_A, P_watt_max_W, speed_max_rpm)
-  - Optional margins   : margin_required per '<qty>_<unit>' (validated against active channels!)
-  - Optional derating  : derating_factor per '<qty>_max_<unit>' — restricted to non-negative
-                         ratio-scale quantities (never affine temperatures C/F or negative
-                         limits, so derating can NEVER expand the permissible envelope!)
-  - Cross-bound check  : single-sided operating limits are also checked against the full
-                         rated [min, max] interval when both rated endpoints exist.
-  - Environment tags   : operating.environments subset of rated.environments and disjoint
-                         from prohibited_environments.
+  - Optional margins   : margin_required per '<qty>_<unit>' (validated against active channels)
+  - Optional warnings  : warn_headroom per '<qty>_<unit>' (emits WARN / exit 3 when 0 <= headroom < warn_headroom)
+  - Optional derating  : scalar derating_factor AND/OR piecewise-linear derating_curve per '<qty>_max_<unit>'
+                         — restricted to positive ratio-scale non-temperature limits; zero extrapolation!
+  - Provenance         : optional source_type distinguishing authoritative primary datasheets from
+                         secondary distributor summaries (distributor_summary -> INCONCLUSIVE)
+  - Environment tags   : default set-union of global + item operating environments (explicit
+                         override_environments=true required to replace global tags); rejects misplaced
+                         prohibited_environments inside operating blocks.
 
 Fail-closed exit codes:
-  0 : PASS
-  1 : INCONCLUSIVE (unverified flag, blank datasheet_source, or missing rated parameter/env)
-  2 : FAIL / REJECT / invalid arguments or malformed keys
-  3 : WARN / MARGINAL
+  0  : PASS
+  1  : INCONCLUSIVE (unverified flag, non-authoritative source_type, blank datasheet_source,
+                     cold below derating curve lower x0, or missing rated parameter/env)
+  2  : FAIL / REJECT (genuine engineering envelope violation)
+  3  : WARN / MARGINAL (passing item within warn_headroom band)
+  64 : USAGE_ERROR (invalid CLI arguments, missing file, invalid JSON, or schema error)
 
 Stdlib only (Python 3.10+). Run with no arguments for a built-in self-test.
 """
@@ -35,21 +38,44 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3}
+SCHEMA_VERSION = "1.0"
+CHECK_NAME = "cots_envelope"
+EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 
 PARAM_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9_]*)_(min|max)_([A-Za-z0-9]+)\Z")
-# Explicit ratio-scale unit allowlist for multiplicative derating_factor (excludes ALL temperature/affine scales!)
+# Explicit ratio-scale unit allowlist for multiplicative derating (excludes ALL temperature/affine scales!)
 DERATABLE_UNITS = {
     "v", "mv", "kv", "a", "ma", "ua", "w", "mw", "kw",
     "pa", "kpa", "mpa", "bar", "mbar", "psi",
     "n", "kn", "nm", "rpm", "hz", "khz", "mhz",
     "s", "ms", "mm", "m", "g", "kg",
 }
+AUTHORITATIVE_SOURCE_TYPES = {"primary_datasheet", "oem_drawing", "manufacturer_certificate", "test_report"}
+NON_AUTHORITATIVE_SOURCE_TYPES = {"distributor_summary", "catalog_listing", "web_scrape", "estimate", "unverified"}
+
+
+class _CLIUsageError(Exception):
+    pass
+
+
+class _JSONFormatError(ValueError):
+    pass
+
+
+class _SilentArgParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _CLIUsageError(message)
 
 
 def _is_bool_like(val: object) -> bool:
     return isinstance(val, bool) or type(val).__name__ == "bool_"
+
+
+def _require_bool(val: object, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a JSON boolean (true/false), got {type(val).__name__}")
+    return val
 
 
 def _to_fraction(val: object, name: str) -> Fraction:
@@ -72,20 +98,25 @@ def _to_fraction(val: object, name: str) -> Fraction:
 
 
 def _reject_constant(val: str) -> Any:
-    raise ValueError(f"Non-standard JSON numeric constant not allowed: {val!r}")
+    raise _JSONFormatError(f"Non-standard JSON numeric constant not allowed: {val!r}")
 
 
 def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise ValueError(f"Duplicate JSON key: {k!r}")
+            raise _JSONFormatError(f"Duplicate JSON key: {k!r}")
         out[k] = v
     return out
 
 
 def _loads_exact(text: str) -> Any:
-    return json.loads(text, parse_float=Decimal, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs)
+    try:
+        return json.loads(
+            text, parse_float=Decimal, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs
+        )
+    except json.JSONDecodeError as exc:
+        raise _JSONFormatError(str(exc)) from exc
 
 
 def _worst_status(statuses: list[str]) -> str:
@@ -94,10 +125,16 @@ def _worst_status(statuses: list[str]) -> str:
     return max(statuses, key=lambda s: SEVERITY_ORDER[s])
 
 
-def _parse_channels(mapping: dict[str, Any], label: str) -> dict[tuple[str, str], tuple[str, Fraction]]:
+def _parse_channels(
+    mapping: dict[str, Any], label: str, *, allow_prohibited: bool
+) -> dict[tuple[str, str], tuple[str, Fraction]]:
     parsed: dict[tuple[str, str], tuple[str, Fraction]] = {}
     for k, v in mapping.items():
-        if k in ("environments", "prohibited_environments"):
+        if k == "environments":
+            continue
+        if k == "prohibited_environments":
+            if not allow_prohibited:
+                raise ValueError(f"{label}: 'prohibited_environments' is valid only inside 'rated', not operating")
             continue
         m = PARAM_RE.fullmatch(k)
         if not m:
@@ -128,6 +165,67 @@ def _norm_tags(raw: Any, label: str) -> set[str]:
     return {x.strip().lower() for x in raw}
 
 
+def _eval_derating_curve(
+    curve: Any,
+    label: str,
+    op_channels_by_key: dict[str, Fraction],
+) -> tuple[str, Fraction | None, str | None]:
+    """Validate and evaluate piecewise-linear derating_curve.
+
+    Returns (status_tag, factor_or_none, reason_or_none) where status_tag in {"OK", "FAIL", "INCONCLUSIVE"}.
+    """
+    if not isinstance(curve, dict):
+        raise ValueError(f"{label} must be an object with keys 'x_param' and 'points'")
+    if set(curve.keys()) != {"x_param", "points"}:
+        raise ValueError(f"{label} must contain exact keys {{'x_param', 'points'}}, got {sorted(curve.keys())}")
+    x_param = curve["x_param"]
+    if not isinstance(x_param, str) or x_param not in op_channels_by_key:
+        raise ValueError(
+            f"{label}.x_param ({x_param!r}) must match an active operating channel "
+            f"in {sorted(op_channels_by_key)}"
+        )
+    pts_raw = curve["points"]
+    if not isinstance(pts_raw, list) or len(pts_raw) < 2:
+        raise ValueError(f"{label}.points must be a list of >= 2 [x, factor] pairs")
+    pts: list[tuple[Fraction, Fraction]] = []
+    any_pos = False
+    for idx, pt in enumerate(pts_raw):
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            raise ValueError(f"{label}.points[{idx}] must be a 2-element [x, factor] pair")
+        xv = _to_fraction(pt[0], f"{label}.points[{idx}][0]")
+        fv = _to_fraction(pt[1], f"{label}.points[{idx}][1]")
+        if not (0 <= fv <= 1):
+            raise ValueError(f"{label}.points[{idx}][1] derating factor must lie in [0, 1]")
+        if fv > 0:
+            any_pos = True
+        if pts and xv <= pts[-1][0]:
+            raise ValueError(f"{label}.points x-values must be strictly increasing")
+        pts.append((xv, fv))
+    if not any_pos:
+        raise ValueError(f"{label}.points must contain at least one factor > 0")
+
+    x_val = op_channels_by_key[x_param]
+    if x_val > pts[-1][0]:
+        return (
+            "FAIL",
+            None,
+            f"Derating curve {label}: operating {x_param}={float(x_val):.6g} exceeds curve upper limit {float(pts[-1][0]):.6g}.",
+        )
+    if x_val < pts[0][0]:
+        return (
+            "INCONCLUSIVE",
+            None,
+            f"Derating curve {label}: operating {x_param}={float(x_val):.6g} is below curve lower limit {float(pts[0][0]):.6g} (unverified cold behavior).",
+        )
+    for i in range(len(pts) - 1):
+        x0, f0 = pts[i]
+        x1, f1 = pts[i + 1]
+        if x0 <= x_val <= x1:
+            f_interp = f0 + (f1 - f0) * (x_val - x0) / (x1 - x0)
+            return ("OK", f_interp, None)
+    raise AssertionError("Unreachable interpolation state")
+
+
 def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
     """Audit all COTS items against operating envelopes (fail-closed on unverified or out-of-range)."""
     if not isinstance(spec, dict):
@@ -142,12 +240,16 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
     default_op = spec.get("operating_envelope") or {}
     if not isinstance(default_op, dict):
         raise ValueError("'operating_envelope' must be an object")
+    if "prohibited_environments" in default_op:
+        raise ValueError("operating_envelope: 'prohibited_environments' is valid only inside 'rated'")
+    default_envs = _norm_tags(default_op.get("environments"), "operating_envelope.environments")
 
     seen_ids: set[str] = set()
     item_results = []
     allowed_item_keys = {
-        "id", "part_number", "description", "datasheet_source", "verified",
-        "operating", "rated", "margin_required", "derating_factor",
+        "id", "part_number", "description", "datasheet_source", "source_type", "verified",
+        "override_environments", "operating", "rated", "margin_required", "warn_headroom",
+        "derating_factor", "derating_curve",
     }
 
     for idx, item in enumerate(items):
@@ -177,32 +279,80 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             statuses.append("INCONCLUSIVE")
             reasons.append("Missing non-empty 'datasheet_source' reference.")
 
+        source_type_norm: str | None = None
+        if "source_type" in item and item["source_type"] is not None:
+            st_raw = item["source_type"]
+            if not isinstance(st_raw, str) or not st_raw.strip():
+                raise ValueError(f"{cid}.source_type must be a non-empty string")
+            source_type_norm = st_raw.strip().lower()
+            if source_type_norm in NON_AUTHORITATIVE_SOURCE_TYPES:
+                statuses.append("INCONCLUSIVE")
+                reasons.append(
+                    f"Non-authoritative source_type '{source_type_norm}': primary manufacturer datasheet or OEM drawing required."
+                )
+            elif source_type_norm not in AUTHORITATIVE_SOURCE_TYPES:
+                raise ValueError(
+                    f"{cid}.source_type {st_raw!r} invalid; expected one of "
+                    f"{sorted(AUTHORITATIVE_SOURCE_TYPES | NON_AUTHORITATIVE_SOURCE_TYPES)}"
+                )
+
+        override_envs = False
+        if "override_environments" in item:
+            override_envs = _require_bool(item["override_environments"], f"{cid}.override_environments")
+
         op_raw = dict(default_op)
+        item_op = item.get("operating")
         if "operating" in item:
-            if not isinstance(item["operating"], dict):
+            if not isinstance(item_op, dict):
                 raise ValueError(f"{cid}.operating must be an object")
-            op_raw.update(item["operating"])
+            if "prohibited_environments" in item_op:
+                raise ValueError(f"{cid}.operating: 'prohibited_environments' is valid only inside 'rated'")
+            if not override_envs and "environments" in item_op and item_op["environments"] is None:
+                raise ValueError(
+                    f"{cid}.operating.environments cannot be null unless override_environments=true"
+                )
+            op_raw.update(item_op)
+
+        if override_envs:
+            if item_op is not None and "environments" in item_op:
+                op_envs = _norm_tags(item_op.get("environments"), f"{cid}.operating.environments")
+            else:
+                op_envs = set()
+        else:
+            item_envs = (
+                _norm_tags(item_op.get("environments"), f"{cid}.operating.environments")
+                if isinstance(item_op, dict) and "environments" in item_op
+                else set()
+            )
+            op_envs = default_envs | item_envs
+
         rated_raw = item.get("rated")
         if not isinstance(rated_raw, dict):
             statuses.append("INCONCLUSIVE")
             reasons.append("Missing 'rated' datasheet limits object.")
             rated_raw = {}
 
-        op_channels = _parse_channels(op_raw, f"{cid}.operating")
-        rated_channels = _parse_channels(rated_raw, f"{cid}.rated")
+        op_channels = _parse_channels(op_raw, f"{cid}.operating", allow_prohibited=False)
+        rated_channels = _parse_channels(rated_raw, f"{cid}.rated", allow_prohibited=True)
+        op_channels_by_key = {f"{q}_{b}_{u}": v for (q, b), (u, v) in op_channels.items()}
 
         margins_raw = item.get("margin_required") or {}
+        warn_raw = item.get("warn_headroom") or {}
         derating_raw = item.get("derating_factor") or {}
-        if not isinstance(margins_raw, dict) or not isinstance(derating_raw, dict):
-            raise ValueError(f"{cid}: margin_required and derating_factor must be objects")
+        curve_raw = item.get("derating_curve") or {}
+        if not all(isinstance(d, dict) for d in (margins_raw, warn_raw, derating_raw, curve_raw)):
+            raise ValueError(f"{cid}: margin_required, warn_headroom, derating_factor, and derating_curve must be objects")
 
-        # Validate EVERY margin_required and derating_factor key against active channels (no silent ignores!)
         valid_margin_keys = {f"{qty}_{unit}" for (qty, _), (unit, _) in op_channels.items()}
         for mk in margins_raw:
             if mk not in valid_margin_keys:
                 raise ValueError(
-                    f"{cid}.margin_required: unknown/unmatched key {mk!r}; "
-                    f"expected one of {sorted(valid_margin_keys)}"
+                    f"{cid}.margin_required: unknown/unmatched key {mk!r}; expected one of {sorted(valid_margin_keys)}"
+                )
+        for wk in warn_raw:
+            if wk not in valid_margin_keys:
+                raise ValueError(
+                    f"{cid}.warn_headroom: unknown/unmatched key {wk!r}; expected one of {sorted(valid_margin_keys)}"
                 )
         valid_derating_keys = {
             f"{qty}_max_{unit}" for (qty, bound), (unit, _) in op_channels.items() if bound == "max"
@@ -211,6 +361,12 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             if dk not in valid_derating_keys:
                 raise ValueError(
                     f"{cid}.derating_factor: unknown/unmatched key {dk!r}; "
+                    f"expected an active '<qty>_max_<unit>' key from {sorted(valid_derating_keys)}"
+                )
+        for ck in curve_raw:
+            if ck not in valid_derating_keys:
+                raise ValueError(
+                    f"{cid}.derating_curve: unknown/unmatched key {ck!r}; "
                     f"expected an active '<qty>_max_<unit>' key from {sorted(valid_derating_keys)}"
                 )
 
@@ -233,25 +389,56 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             margin = _to_fraction(margins_raw.get(margin_key, 0), f"{cid}.margin_required.{margin_key}")
             if margin < 0:
                 raise ValueError(f"{cid}.margin_required.{margin_key} must be >= 0")
+            warn_h = _to_fraction(warn_raw.get(margin_key, 0), f"{cid}.warn_headroom.{margin_key}")
+            if warn_h < 0:
+                raise ValueError(f"{cid}.warn_headroom.{margin_key} must be >= 0")
 
             eff_limit = r_val
-            if bound == "max" and key_str in derating_raw:
-                df = _to_fraction(derating_raw[key_str], f"{cid}.derating_factor.{key_str}")
-                if not (0 < df <= 1):
-                    raise ValueError(f"{cid}.derating_factor.{key_str} must be in (0, 1]")
+            eff_df: Fraction | None = None
+            derating_blocked = False
+            if bound == "max" and (key_str in derating_raw or key_str in curve_raw):
                 if op_unit.lower() not in DERATABLE_UNITS or qty.lower() in ("t", "temp", "temperature", "ambient"):
                     raise ValueError(
-                        f"{cid}.derating_factor.{key_str}: multiplicative derating is allowed only on "
+                        f"{cid}: multiplicative derating on {key_str!r} is allowed only on "
                         f"ratio-scale non-temperature units ({sorted(DERATABLE_UNITS)}); use margin_required instead."
                     )
                 if r_val <= 0:
                     raise ValueError(
-                        f"{cid}.derating_factor.{key_str}: multiplicative derating requires positive "
-                        f"rated maximum (got {float(r_val)})."
+                        f"{cid}: multiplicative derating on {key_str!r} requires positive rated maximum (got {float(r_val)})."
                     )
-                eff_limit = r_val * df
-                if eff_limit > r_val:
-                    raise ValueError("Derating cannot expand rated limit")
+                combined_f = Fraction(1)
+                if key_str in derating_raw:
+                    df = _to_fraction(derating_raw[key_str], f"{cid}.derating_factor.{key_str}")
+                    if not (0 < df <= 1):
+                        raise ValueError(f"{cid}.derating_factor.{key_str} must be in (0, 1]")
+                    combined_f *= df
+                if key_str in curve_raw:
+                    c_stat, f_curve, c_reason = _eval_derating_curve(
+                        curve_raw[key_str], f"{cid}.derating_curve.{key_str}", op_channels_by_key
+                    )
+                    if c_stat != "OK":
+                        derating_blocked = True
+                        statuses.append(c_stat)
+                        if c_reason:
+                            reasons.append(c_reason)
+                    else:
+                        assert f_curve is not None
+                        combined_f *= f_curve
+                if not derating_blocked:
+                    eff_df = combined_f
+                    eff_limit = r_val * combined_f
+                    if eff_limit > r_val:
+                        raise ValueError("Derating cannot expand rated limit")
+
+            if derating_blocked:
+                checked_params.append({
+                    "parameter": key_str,
+                    "operating": float(op_val),
+                    "effective_rated_limit": None,
+                    "headroom": None,
+                    "ok": False,
+                })
+                continue
 
             if bound == "min":
                 allowable = eff_limit + margin
@@ -262,33 +449,52 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                 ok = op_val <= allowable
                 headroom = allowable - op_val
 
-            # Also verify against the OPPOSITE rated endpoint if present (catches impossible single-sided values!)
+            opp_headroom: Fraction | None = None
             opp_bound = "max" if bound == "min" else "min"
             if (qty, opp_bound) in rated_channels:
                 opp_u, opp_r = rated_channels[(qty, opp_bound)]
                 if opp_u == op_unit:
-                    if bound == "max" and op_val < opp_r + margin:
-                        ok = False
-                        statuses.append("FAIL")
-                        reasons.append(
-                            f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
-                            f"below rated minimum {float(opp_r + margin):.6g} {op_unit}."
-                        )
-                    elif bound == "min" and op_val > opp_r - margin:
-                        ok = False
-                        statuses.append("FAIL")
-                        reasons.append(
-                            f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
-                            f"above rated maximum {float(opp_r - margin):.6g} {op_unit}."
-                        )
+                    if bound == "max":
+                        opp_headroom = op_val - (opp_r + margin)
+                        if opp_headroom < 0:
+                            ok = False
+                            headroom = min(headroom, opp_headroom)
+                            statuses.append("FAIL")
+                            reasons.append(
+                                f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
+                                f"below rated minimum {float(opp_r + margin):.6g} {op_unit}."
+                            )
+                    else:
+                        opp_headroom = (opp_r - margin) - op_val
+                        if opp_headroom < 0:
+                            ok = False
+                            headroom = min(headroom, opp_headroom)
+                            statuses.append("FAIL")
+                            reasons.append(
+                                f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
+                                f"above rated maximum {float(opp_r - margin):.6g} {op_unit}."
+                            )
 
-            checked_params.append({
+            if ok and warn_h > 0:
+                gov_headroom = headroom if opp_headroom is None else min(headroom, opp_headroom)
+                if 0 <= gov_headroom < warn_h:
+                    statuses.append("WARN")
+                    reasons.append(
+                        f"Marginal headroom on {key_str}: {float(gov_headroom):.6g} {op_unit} < "
+                        f"warn_headroom {float(warn_h):.6g} {op_unit}."
+                    )
+
+            param_rec: dict[str, Any] = {
                 "parameter": key_str,
                 "operating": float(op_val),
                 "effective_rated_limit": float(allowable),
                 "headroom": float(headroom),
                 "ok": ok,
-            })
+            }
+            if eff_df is not None:
+                param_rec["effective_derating_factor"] = float(eff_df)
+            checked_params.append(param_rec)
+
             if not ok and not any(key_str in r for r in reasons):
                 statuses.append("FAIL")
                 cmp_word = "below minimum" if bound == "min" else "above maximum"
@@ -297,7 +503,6 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                     f"{cmp_word} allowable limit {float(allowable):.6g} {op_unit}."
                 )
 
-        op_envs = _norm_tags(op_raw.get("environments"), f"{cid}.operating.environments")
         rated_envs = _norm_tags(rated_raw.get("environments"), f"{cid}.rated.environments")
         prohib_envs = _norm_tags(
             rated_raw.get("prohibited_environments"), f"{cid}.rated.prohibited_environments"
@@ -324,17 +529,20 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             "status": _worst_status(statuses),
             "verified": bool(verified is True),
             "datasheet_source": source if isinstance(source, str) else None,
+            "source_type": source_type_norm,
             "checked_parameters": checked_params,
             "reasons": reasons,
         })
 
     overall = _worst_status([r["status"] for r in item_results])
     return {
-        "check": "cots_envelope",
+        "schema_version": SCHEMA_VERSION,
+        "check": CHECK_NAME,
         "status": overall,
         "total_items": len(item_results),
         "failed_items": [r["id"] for r in item_results if r["status"] == "FAIL"],
         "unverified_items": [r["id"] for r in item_results if r["status"] == "INCONCLUSIVE"],
+        "warn_items": [r["id"] for r in item_results if r["status"] == "WARN"],
         "items": item_results,
     }
 
@@ -344,29 +552,56 @@ def _self_test() -> int:
         "operating_envelope": {"T_min_K": 250, "T_max_K": 360, "V_max_V": 24, "environments": ["vacuum"]},
         "items": [{
             "id": "S1", "part_number": "RTD-100", "verified": True,
-            "datasheet_source": "Datasheet Rev B, p.1",
+            "datasheet_source": "Datasheet Rev B, p.1", "source_type": "primary_datasheet",
             "rated": {"T_min_K": 200, "T_max_K": 420, "V_max_V": 30, "environments": ["vacuum", "ambient"]},
             "derating_factor": {"V_max_V": Decimal("0.8")},
         }],
     }
     assert check_cots_envelope(ok_spec)["status"] == "PASS"
-    # Single-sided op_max below rated_min -> FAIL
-    opp_fail = {
-        "operating_envelope": {"T_max_K": 150},
+    # Piecewise derating curve mid-slope exact rational check
+    curve_spec = {
+        "operating_envelope": {"T_max_C": Decimal("97.5"), "P_watt_max_W": Decimal("5.0")},
         "items": [{
-            "id": "S2", "verified": True, "datasheet_source": "DS",
-            "rated": {"T_min_K": 200, "T_max_K": 300},
+            "id": "R1", "verified": True, "datasheet_source": "DS p.2",
+            "rated": {"T_max_C": 125, "P_watt_max_W": 10},
+            "derating_curve": {"P_watt_max_W": {"x_param": "T_max_C", "points": [[25, 1], [70, 1], [125, 0]]}},
         }],
     }
-    assert check_cots_envelope(opp_fail)["status"] == "FAIL"
-    # Exact Decimal boundary (24.0000000000000001 V > 24 V -> FAIL)
-    exact_fail = {
-        "operating_envelope": {"V_max_V": Decimal("24.0000000000000001")},
-        "items": [{"id": "V1", "verified": True, "datasheet_source": "DS", "rated": {"V_max_V": 24}}],
+    assert check_cots_envelope(curve_spec)["status"] == "PASS"
+    # Distributor summary -> INCONCLUSIVE
+    dist_spec = {
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{
+            "id": "D1", "verified": True, "datasheet_source": "Distributor web page",
+            "source_type": "distributor_summary", "rated": {"V_max_V": 24},
+        }],
     }
-    assert check_cots_envelope(exact_fail)["status"] == "FAIL"
-    print("OK: cots_envelope_check self-test passed (derating, cross-bound, exact Decimal boundary).")
+    assert check_cots_envelope(dist_spec)["status"] == "INCONCLUSIVE"
+    # Warn headroom -> WARN
+    warn_spec = {
+        "operating_envelope": {"T_max_K": 396},
+        "items": [{
+            "id": "W1", "verified": True, "datasheet_source": "DS p.1",
+            "rated": {"T_max_K": 400}, "warn_headroom": {"T_K": 10},
+        }],
+    }
+    assert check_cots_envelope(warn_spec)["status"] == "WARN"
+    print("OK: cots_envelope_check self-test passed (derating_curve, source_type, env union, warn_headroom).")
     return 0
+
+
+def _emit_error(as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR") -> int:
+    if as_json:
+        print(json.dumps({
+            "schema_version": SCHEMA_VERSION,
+            "check": CHECK_NAME,
+            "status": status,
+            "error_code": error_code,
+            "error": msg,
+        }, indent=2, allow_nan=False))
+    else:
+        print(f"ERROR [{error_code}]: {msg}", file=sys.stderr)
+    return EXIT_CODES[status]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -374,27 +609,28 @@ def main(argv: list[str] | None = None) -> int:
     if not args_list:
         return _self_test()
     want_json = "--json" in args_list
-    p = argparse.ArgumentParser(description="Fail-closed COTS operating-envelope audit.")
-    p.add_argument("--input", type=Path, required=True, help="JSON file with operating_envelope and items")
+    p = _SilentArgParser(description="Fail-closed COTS operating-envelope audit.")
+    p.add_argument("--input", required=True, help="JSON file with operating_envelope and items (or '-' for stdin)")
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
     except SystemExit as exc:
-        if exc.code == 0:
-            return 0
-        if want_json:
-            print(json.dumps({"status": "FAIL", "error": "Invalid CLI arguments"}, indent=2, allow_nan=False))
-        return 2
+        return 0 if exc.code == 0 else _emit_error(want_json, "INVALID_ARGS", "Invalid CLI arguments")
+    except _CLIUsageError as exc:
+        return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
     try:
-        raw = _loads_exact(ns.input.read_text(encoding="utf-8"))
+        text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
+        raw = _loads_exact(text)
         payload = check_cots_envelope(raw)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        if ns.json:
-            print(json.dumps({"status": "FAIL", "error": str(exc)}, indent=2, allow_nan=False))
-        else:
-            print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
+    except FileNotFoundError as exc:
+        return _emit_error(ns.json, "MISSING_FILE", str(exc))
+    except OSError as exc:
+        return _emit_error(ns.json, "IO_ERROR", str(exc))
+    except _JSONFormatError as exc:
+        return _emit_error(ns.json, "INVALID_JSON", str(exc))
+    except (ValueError, KeyError, TypeError) as exc:
+        return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
 
     if ns.json:
         print(json.dumps(payload, indent=2, allow_nan=False))

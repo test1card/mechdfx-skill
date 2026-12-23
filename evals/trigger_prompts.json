@@ -1,0 +1,159 @@
+{
+  "_about": "Balanced implicit-trigger and near-miss negative routing evaluation suite (22 cases: 11 should_trigger=true covering all 7 gates without naming the skill, 11 should_trigger=false covering FEMis FEA/CFD boundaries, PCB layout, software, and non-engineering tasks).",
+  "cases": [
+    {
+      "id": "trig-pos-01-step-sweep",
+      "prompt": "Check whether the inner cartridge in housing_rev3.step can actually be inserted from the top without hitting the retaining lip before we send it to the CNC shop.",
+      "should_trigger": true,
+      "category": "gate1_dfa_kinematics",
+      "rationale": "Implicit 3D STEP ordered assembly trajectory audit (Gate 1)."
+    },
+    {
+      "id": "trig-pos-02-dowel-binding",
+      "prompt": "Our two-pin aluminum fixture plate keeps seizing when technicians lower it onto the baseplate; help redesign the locating pins and lead-in chamfers.",
+      "should_trigger": true,
+      "category": "gate1_dfa_kinematics",
+      "rationale": "3-2-1 overconstraint, diamond pin, and peg-in-hole wedging (Gate 1)."
+    },
+    {
+      "id": "trig-pos-03-wrench-access",
+      "prompt": "Can a mechanic swing an open-end wrench or reach an M8 socket head bolt recessed next to this stiffening rib in our bracket_asm.stp model?",
+      "should_trigger": true,
+      "category": "gate2_tool_access",
+      "rationale": "3D tool envelope and wrench swing arc audit on a STEP file (Gate 2)."
+    },
+    {
+      "id": "trig-pos-04-bolt-torque-blind-tap",
+      "prompt": "Verify our M6 blind tapped holes in a 15 mm aluminum manifold wall and check whether 4.5 N*m on a 5-50 N*m click wrench gives enough preload without stripping.",
+      "should_trigger": true,
+      "category": "gate2_fasteners",
+      "rationale": "Blind-tap runout/wall and calibrated torque wrench + preload check (Gate 2)."
+    },
+    {
+      "id": "trig-pos-05-overhead-ergo-cog",
+      "prompt": "A technician has to hold an 8 kg stainless cover overhead while starting six bolts, and we also want to verify the stand will not tip over when the front door opens.",
+      "should_trigger": true,
+      "category": "gate3_ergonomics",
+      "rationale": "Third-hand overhead retention and bench CoG tilt stability (Gate 3)."
+    },
+    {
+      "id": "trig-pos-06-bearing-land-oring",
+      "prompt": "Audit this bearing retaining shoulder after worst-case chamfers and check if our AS568 face O-ring groove will overfill at 80 C or lose squeeze.",
+      "should_trigger": true,
+      "category": "gate4_stackup_seals",
+      "rationale": "Worst-case bearing land and O-ring squeeze/fill stack-up (Gate 4)."
+    },
+    {
+      "id": "trig-pos-07-dfm-metrology-tur",
+      "prompt": "Review this machined enclosure drawing for deep pocket corner radii, aluminium weld callouts, and whether a +/-0.02 mm bore can be inspected with a digital caliper.",
+      "should_trigger": true,
+      "category": "gate5_dfm_inspection",
+      "rationale": "DFM pocket L/D, weld standard selection, and metrology TUR/guard band (Gate 5)."
+    },
+    {
+      "id": "trig-pos-08-oem-gate0",
+      "prompt": "We modeled the motor mounting flange from a vendor 3D STEP download before the actual actuator arrived; is the adapter plate safe to release for machining?",
+      "should_trigger": true,
+      "category": "gate5_gate0_oem",
+      "rationale": "Gate 0 OEM delivered-unit interface hold before CNC machining (Gate 5)."
+    },
+    {
+      "id": "trig-pos-09-cots-envelope",
+      "prompt": "Cross-check our bought-in pressure transducer, relay, and PTFE cable datasheets against the -40 C to +85 C test chamber envelope and thermal derating curves.",
+      "should_trigger": true,
+      "category": "gate6_cots_envelope",
+      "rationale": "Fail-closed COTS operating envelope and derating verification (Gate 6)."
+    },
+    {
+      "id": "trig-pos-10-safety-modes-routing",
+      "prompt": "Check our heated fluid bench interlock table and E-stop stop category so the low-flow trip stops the heater without deadlocking cold startup.",
+      "should_trigger": true,
+      "category": "gate6_safety_states",
+      "rationale": "Mode safety state-machine and IEC 60204-1 stop category audit (Gate 6)."
+    },
+    {
+      "id": "trig-pos-11-ssot-bom-eco",
+      "prompt": "Reconcile our exported CAD mass table, purchasing BOM CSV, drawing balloons, and schematic designators before ECO sign-off and verify if changed parts need new P/Ns.",
+      "should_trigger": true,
+      "category": "gate7_ssot_governance",
+      "rationale": "CAD-BOM-drawing-schematic 1:1 SSOT and FFF ECO governance (Gate 7)."
+    },
+    {
+      "id": "trig-neg-01-fea-gci",
+      "prompt": "Run a three-mesh Grid Convergence Index (GCI) study in Ansys MAPDL to quantify discretization error on our steady-state nonlinear contact stress model.",
+      "should_trigger": false,
+      "category": "femis_fea_boundary",
+      "rationale": "Pure FEA numerical verification and GCI belongs to FEMis, not mechdfx."
+    },
+    {
+      "id": "trig-neg-02-cfd-turbulence",
+      "prompt": "My OpenFOAM buoyantSimpleFoam simulation diverges at y+ = 45 with k-omega SST; help tune under-relaxation factors and wall functions.",
+      "should_trigger": false,
+      "category": "femis_cfd_boundary",
+      "rationale": "CFD solver convergence and turbulence modeling belong to FEMis."
+    },
+    {
+      "id": "trig-neg-03-modal-solver",
+      "prompt": "Set up a prestressed harmonic response analysis in CalculiX to compute the first six natural frequencies and Rayleigh damping ratios of a cantilever beam.",
+      "should_trigger": false,
+      "category": "femis_fea_boundary",
+      "rationale": "Modal/harmonic FEA solver setup belongs to FEMis."
+    },
+    {
+      "id": "trig-neg-04-thermal-radiation-fem",
+      "prompt": "Debug why my Elmer FEM radiosity view-factor matrix fails energy balance by 4% in a transient radiation-conduction solve.",
+      "should_trigger": false,
+      "category": "femis_thermal_boundary",
+      "rationale": "FEM solver energy-balance debugging belongs to FEMis."
+    },
+    {
+      "id": "trig-neg-05-pcb-impedance",
+      "prompt": "Route a 4-layer KiCad PCB with 90-ohm differential USB-C pairs, length matching, and ground-plane return vias under an STM32.",
+      "should_trigger": false,
+      "category": "electronics_pcb",
+      "rationale": "PCB signal-integrity layout is outside mechanical DfX scope."
+    },
+    {
+      "id": "trig-neg-06-firmware-pid",
+      "prompt": "Write an embedded C++ PID temperature controller with anti-windup and DMA ring-buffer UART telemetry for a microcontroller.",
+      "should_trigger": false,
+      "category": "embedded_software",
+      "rationale": "Embedded firmware development is outside mechanical DfX scope."
+    },
+    {
+      "id": "trig-neg-07-web-frontend",
+      "prompt": "Refactor this React TypeScript dashboard table to virtualize 10,000 rows and fix CSS grid overflow on mobile viewports.",
+      "should_trigger": false,
+      "category": "web_software",
+      "rationale": "Pure frontend web software engineering."
+    },
+    {
+      "id": "trig-neg-08-sql-migration",
+      "prompt": "Write a zero-downtime PostgreSQL schema migration to partition our orders table by month and backfill the composite index.",
+      "should_trigger": false,
+      "category": "database_backend",
+      "rationale": "Backend database administration."
+    },
+    {
+      "id": "trig-neg-09-vendor-negotiation",
+      "prompt": "Draft an email to our machine shop requesting net-60 payment terms, volume discount tiers, and a revised delivery schedule.",
+      "should_trigger": false,
+      "category": "commercial_procurement",
+      "rationale": "Commercial purchasing correspondence with no mechanical engineering audit."
+    },
+    {
+      "id": "trig-neg-10-ml-training",
+      "prompt": "Tune learning-rate warmup and gradient clipping for a PyTorch vision transformer training loop experiencing NaN loss in bf16.",
+      "should_trigger": false,
+      "category": "ml_engineering",
+      "rationale": "Machine-learning training debugging."
+    },
+    {
+      "id": "trig-neg-11-literature-bib",
+      "prompt": "Audit the BibTeX citations in my LaTeX manuscript against CrossRef DOIs to check for hallucinated page numbers and author lists.",
+      "should_trigger": false,
+      "category": "academic_citations",
+      "rationale": "Bibliography/citation verification is unrelated to mechanical DfX."
+    }
+  ]
+}

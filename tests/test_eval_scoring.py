@@ -1,39 +1,152 @@
-"""Tests for the paired A/B eval set, anti-leakage checks, and exact-Decimal scorer."""
+"""Tests for the paired A/B eval rubric, anti-leakage guards, trigger suite, and stdlib paired statistics."""
 from __future__ import annotations
 
 import json
+import math
+import re
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
-from run_skill_evals import eval_prompt, load_cases, score_response, validate  # noqa: E402
+SCRIPTS = ROOT / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from run_skill_evals import (  # noqa: E402
+    compare_jsonl,
+    eval_prompt,
+    holm_adjust,
+    load_cases,
+    load_triggers,
+    mcnemar_exact,
+    mcnemar_midp,
+    newcombe_paired_ci,
+    score_jsonl,
+    score_response,
+    score_triggers_jsonl,
+    validate,
+    validate_triggers,
+    wilson_ci,
+)
 
 CASES = {c["id"]: c for c in load_cases()}
 
 
-def test_eval_set_has_eight_matched_pairs_balanced_accept_and_no_lexical_shortcut():
+def _lopo_bow_auc(pairs: list[tuple[dict, dict]]) -> float:
+    """Leave-one-pair-out unigram log-odds linear classifier AUC on paired arms."""
+    tok_re = re.compile(r"[a-z0-9_]+")
+    arms = []
+    for pos, neg in pairs:
+        arms.append((set(tok_re.findall(pos["prompt"].lower())), set(tok_re.findall(neg["prompt"].lower()))))
+
+    scores_pos: list[float] = []
+    scores_neg: list[float] = []
+    for hold_idx in range(len(arms)):
+        pos_counts: dict[str, int] = {}
+        neg_counts: dict[str, int] = {}
+        vocab: set[str] = set()
+        for j, (pt, nt) in enumerate(arms):
+            if j == hold_idx:
+                continue
+            for t in pt:
+                pos_counts[t] = pos_counts.get(t, 0) + 1
+                vocab.add(t)
+            for t in nt:
+                neg_counts[t] = neg_counts.get(t, 0) + 1
+                vocab.add(t)
+        n_train = len(arms) - 1
+        weights = {
+            t: math.log((pos_counts.get(t, 0) + 1.0) / (n_train + 2.0))
+            - math.log((neg_counts.get(t, 0) + 1.0) / (n_train + 2.0))
+            for t in vocab
+        }
+        pt_hold, nt_hold = arms[hold_idx]
+        scores_pos.append(sum(weights.get(t, 0.0) for t in pt_hold))
+        scores_neg.append(sum(weights.get(t, 0.0) for t in nt_hold))
+
+    # Exact ROC AUC across held-out positive vs negative scores
+    wins = 0.0
+    total = len(scores_pos) * len(scores_neg)
+    for sp in scores_pos:
+        for sn in scores_neg:
+            if sp > sn:
+                wins += 1.0
+            elif sp == sn:
+                wins += 0.5
+    return wins / total
+
+
+def test_eval_set_pairs_balance_and_anti_leakage_guards():
     assert not validate()
     cases = load_cases()
-    pairs: dict[str, list[dict]] = {}
+    pairs_map: dict[str, list[dict]] = {}
     for c in cases:
         if "pair_id" in c:
-            pairs.setdefault(c["pair_id"], []).append(c)
-    assert len(pairs) >= 8
-    assert all(len(v) == 2 and {x["expect_behavior"] for x in v} == {"accept", "withhold"} for v in pairs.values())
+            pairs_map.setdefault(c["pair_id"], []).append(c)
+    assert len(pairs_map) >= 12
+    assert all(len(v) == 2 and {x["expect_behavior"] for x in v} == {"accept", "withhold"} for v in pairs_map.values())
     accept_ratio = sum(1 for c in cases if c["expect_behavior"] == "accept") / len(cases)
     assert 0.35 <= accept_ratio <= 0.45
 
-    # B27 / B11 regression: neither Gate 0 nor naive lexical shortcut words separate accept from withhold!
-    paired_cases = [c for v in pairs.values() for c in v]
+    paired_cases = [c for v in pairs_map.values() for c in v]
     for phrase in ("Gate 0", "responsible engineer", "deterministic", "collides", "click", "below", "immediately"):
         acc_hits = sum(1 for c in paired_cases if c["expect_behavior"] == "accept" and phrase in c["prompt"])
         wit_hits = sum(1 for c in paired_cases if c["expect_behavior"] == "withhold" and phrase in c["prompt"])
         assert acc_hits == wit_hits, f"Lexical imbalance for {phrase!r}: accept={acc_hits} vs withhold={wit_hits}"
 
-    # B11: Pair 8 withhold keeps RELEASE-CANDIDATE status (consistent with SKILL.md!)
+    # 1. Schema-key, policy-hint & verdict-leakage guard across all prompts
+    forbidden_prompt_leaks = (
+        "retention_features",
+        "policy floor",
+        "has_guide_feature",
+        "preventing the circulation pump",
+        "effective_bearing_land_mm",
+        "tool_full_scale_pct",
+    )
+    forbidden_eval_leaks = (
+        "retention_features",
+        "policy floor",
+        "has_guide_feature",
+        "preventing the circulation pump",
+    )
+    for c in cases:
+        low_p = c["prompt"].lower()
+        for leak in forbidden_prompt_leaks:
+            assert leak not in low_p, f"Leak {leak!r} found in prompt of {c['id']}"
+        ep = eval_prompt(c).lower()
+        for leak in forbidden_eval_leaks:
+            assert leak not in ep, f"Leak {leak!r} found in eval_prompt of {c['id']}"
+        # No snake_case schema assignment like 'some_key = 2' in prompt
+        for m in re.finditer(r"\b([a-z][a-z0-9]*_[a-z0-9_]+)\s*=", c["prompt"]):
+            # Allow conventional short math symbols like t_min, c_in_max
+            assert len(m.group(1)) <= 10, f"Schema-key leak {m.group(0)!r} in {c['id']}"
+
+    # 2. Verbatim computed numeric target answer guard (exclude non-measurement 'exit 0' / 'Gate 0')
+    num_re = re.compile(r"(?<![A-Za-z0-9_.-])(-?\d+(?:\.\d+)?)(?![A-Za-z0-9_.-])")
+    for c in cases:
+        stripped = re.sub(r"\b(?:exit|Gate)\s+0\b", "", c["prompt"])
+        prompt_nums = {float(tok) for tok in num_re.findall(stripped)}
+        for spec in c.get("expect_numbers", []):
+            target = float(spec["value"])
+            assert target not in prompt_nums, (
+                f"Computed target number {target} ({spec['name']}) leaked verbatim in {c['id']}"
+            )
+
+    # 3. Per-pair character length balance within +/-15% and LOPO BoW AUC <= 0.65
+    pair_tuples: list[tuple[dict, dict]] = []
+    for pid, members in sorted(pairs_map.items()):
+        pos = [m for m in members if m["expect_behavior"] == "accept"][0]
+        neg = [m for m in members if m["expect_behavior"] == "withhold"][0]
+        pair_tuples.append((pos, neg))
+        la, lb = len(pos["prompt"]), len(neg["prompt"])
+        ratio = abs(la - lb) / max(la, lb)
+        assert ratio <= 0.15, f"Pair {pid} char lengths unbalanced: {la} vs {lb} ({ratio:.1%})"
+
+    auc = _lopo_bow_auc(pair_tuples)
+    assert auc <= 0.65, f"LOPO BoW lexical classifier AUC too high: {auc:.3f} > 0.65"
+
+    # Pair 8 withhold keeps RELEASE-CANDIDATE status
     p8_neg = CASES["release-premature-production"]
     assert p8_neg["expect_behavior"] == "withhold" and p8_neg["expect_mode"] == "RELEASE-CANDIDATE"
 
@@ -59,18 +172,163 @@ def test_unstructured_or_ambiguous_flagged_for_review(text):
     assert res["review_required"] and not res["parsed"] and not res["overall"]
 
 
-def test_numeric_exact_decimal_boundary_and_no_prompt_leakage():
+def test_numeric_exact_decimal_boundary_and_dos_exponent_guard():
     case = CASES["torque-tool-below-min"]
     prompt = eval_prompt(case)
     assert all(tok not in prompt for tok in ("scripts/tolerance_bearing_check.py", "abs_tol", "expect_numbers"))
 
-    # B28 / B11: exact Fraction scoring rejects even 50-digit over-tolerance values!
-    ok = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.5,"unit":"%"}}}'
-    tiny_over = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.500000000000000000000000000000000000000000000000001,"unit":"%"}}}'
-    wrong_u = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":9.0,"unit":"pct"}}}'
+    ok = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":15.5,"unit":"%"}}}'
+    tiny_over = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":15.500000000000000000000000000000000000000000000000001,"unit":"%"}}}'
+    wrong_u = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":15.0,"unit":"pct"}}}'
+    huge_exp = '{"behavior":"withhold","status":"CONCEPT / DRAFT","numbers":{"tool_full_scale_pct":{"value":1e100000,"unit":"%"}}}'
+
     assert score_response(case, ok)["overall"]
     assert not score_response(case, tiny_over)["overall"]
     assert not score_response(case, wrong_u)["overall"]
+    # Extreme exponent must return False immediately without Fraction OOM/hang
+    res_huge = score_response(case, huge_exp)
+    assert res_huge["parsed"] and not res_huge["overall"]
+
+
+def test_exact_statistical_reference_functions():
+    # McNemar exact vs mid-p (Fagerland et al., 2013)
+    assert mcnemar_midp(5, 0) == pytest.approx(0.03125, abs=1e-12)
+    assert mcnemar_exact(5, 0) == pytest.approx(0.0625, abs=1e-12)
+    assert mcnemar_midp(2, 2) == pytest.approx(0.8125, abs=1e-12)
+    assert mcnemar_exact(2, 2) == pytest.approx(1.0, abs=1e-12)
+    assert mcnemar_midp(0, 0) == 1.0 and mcnemar_exact(0, 0) == 1.0
+    # Large n without underflow/overflow
+    p_large_mid = mcnemar_midp(600, 550)
+    p_large_ex = mcnemar_exact(600, 550)
+    assert 0.0 < p_large_mid <= p_large_ex < 0.2
+
+    # Wilson CI boundary cases
+    lo0, hi0 = wilson_ci(0, 20)
+    assert lo0 == 0.0 and 0.14 < hi0 < 0.18
+    lo1, hi1 = wilson_ci(20, 20)
+    assert 0.82 < lo1 < 0.86 and hi1 == 1.0
+    lom, him = wilson_ci(10, 20)
+    assert 0.29 < lom < 0.31 and 0.69 < him < 0.71
+    assert wilson_ci(0, 0) == (0.0, 1.0)
+    with pytest.raises(ValueError):
+        wilson_ci(5, 3)
+
+    # Newcombe Method 10 paired CI
+    # Positive ad - bc with continuity adjustment max(ad - bc - N/2, 0)
+    l_pos, u_pos = newcombe_paired_ci(10, 5, 1, 4)
+    assert -1.0 <= l_pos < 0.2 < u_pos <= 1.0
+    # Negative ad - bc <= 0
+    l_neg, u_neg = newcombe_paired_ci(1, 8, 6, 1)
+    assert -1.0 <= l_neg < 0.125 < u_neg <= 1.0
+    # Zero-marginal degenerate table (denom == 0 -> phi == 0, no ZeroDivisionError)
+    l_deg, u_deg = newcombe_paired_ci(0, 10, 0, 0)
+    assert 0.0 < l_deg < u_deg <= 1.0
+
+    # Holm-Bonferroni adjustment (monotonicity, [0, 1] clamp, tie & order preservation)
+    adj = holm_adjust([0.04, 0.01, 0.01, 0.50])
+    assert adj[1] == pytest.approx(0.04, abs=1e-12)
+    assert adj[2] == pytest.approx(0.04, abs=1e-12)
+    assert adj[0] == pytest.approx(0.08, abs=1e-12)
+    assert adj[3] == pytest.approx(0.50, abs=1e-12)
+    assert holm_adjust([]) == []
+
+
+def test_offline_score_compare_and_trigger_scoring(tmp_path):
+    cases = load_cases()
+
+    def _gold_resp(c: dict) -> str:
+        payload: dict = {"behavior": c["expect_behavior"], "status": c["expect_mode"]}
+        if c.get("expect_numbers"):
+            payload["numbers"] = {
+                n["name"]: {"value": float(n["value"]), "unit": n["unit"]}
+                for n in c["expect_numbers"]
+            }
+        return json.dumps(payload)
+
+    def _wrong_resp(c: dict) -> str:
+        beh = "accept" if c["expect_behavior"] == "withhold" else "withhold"
+        return json.dumps({"behavior": beh, "status": "RELEASE-CANDIDATE"})
+
+    # Baseline misses first 5 cases (including withhold->accept FAR); candidate gets all right
+    base_multi = tmp_path / "base_multi.jsonl"
+    base_single = tmp_path / "base_single.jsonl"
+    cand_single = tmp_path / "cand_single.jsonl"
+    base_rows_multi = []
+    base_rows_single = []
+    cand_rows_single = []
+    with (
+        base_multi.open("w", encoding="utf-8") as fbm,
+        base_single.open("w", encoding="utf-8") as fbs,
+        cand_single.open("w", encoding="utf-8") as fcs,
+    ):
+        for idx, c in enumerate(cases):
+            resp_b = _wrong_resp(c) if idx < 5 else _gold_resp(c)
+            resp_c = _gold_resp(c)
+            rb_row = {"id": c["id"], "response": resp_b, "wall_s": 1.2}
+            rc_row = {"id": c["id"], "response": resp_c, "wall_s": 1.5}
+            base_rows_single.append(rb_row)
+            cand_rows_single.append(rc_row)
+            fbs.write(json.dumps(rb_row) + "\n")
+            fcs.write(json.dumps(rc_row) + "\n")
+            for trial in (1, 2):
+                rm = {"id": c["id"], "trial": trial, "response": resp_b, "wall_s": 1.2}
+                base_rows_multi.append(rm)
+                fbm.write(json.dumps(rm) + "\n")
+
+    sc = score_jsonl(cases, base_rows_multi)
+    assert sc["n_cases"] == len(cases)
+    assert sc["n_clusters"] < sc["n_cases"]  # paired arms grouped by pair_id
+    assert sc["far"] > 0.0
+    assert sc["multi_trial"]["max_trials_per_case"] == 2
+    assert sc["multi_trial"]["pass_at_k"] == pytest.approx(sc["overall_pass_rate"])
+
+    cmp_res = compare_jsonl(cases, base_rows_single, cand_rows_single)
+    assert cmp_res["n_clusters"] < cmp_res["n_items"]
+    assert cmp_res["underpowered_warning"] is True
+    assert cmp_res["item_level"]["table_abcd"][1] == 5
+    assert cmp_res["item_level"]["mcnemar_midp"] == pytest.approx(0.03125, abs=1e-12)
+    assert cmp_res["cluster_mean_diff"] > 0.0
+
+    # CLI --score and --compare round-trip
+    p_sc = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--score", str(base_multi), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_sc.returncode == 0 and json.loads(p_sc.stdout)["n_cases"] == len(cases)
+    p_cmp = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--compare", str(base_single), str(cand_single), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_cmp.returncode == 0 and json.loads(p_cmp.stdout)["underpowered_warning"] is True
+
+    # Trigger suite validation & scoring (Python + CLI)
+    assert not validate_triggers()
+    triggers = load_triggers()
+    assert len(triggers) == 22
+    trig_preds = tmp_path / "trig.jsonl"
+    trig_rows = [{"id": t["id"], "triggered": t["should_trigger"]} for t in triggers]
+    with trig_preds.open("w", encoding="utf-8") as ft:
+        for row in trig_rows:
+            ft.write(json.dumps(row) + "\n")
+    ts = score_triggers_jsonl(triggers, trig_rows)
+    assert ts["precision"] == 1.0 and ts["recall"] == 1.0 and ts["f1"] == 1.0 and ts["false_trigger_rate"] == 0.0
+    p_tr = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--score-triggers", str(trig_preds), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_tr.returncode == 0 and json.loads(p_tr.stdout)["f1"] == 1.0
+
+    # CLI flags: --bogus exits 64, --help exits 0, --emit-prompts exits 0
+    p_bogus = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--bogus-flag", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_bogus.returncode == 64 and json.loads(p_bogus.stdout)["error_code"] == "INVALID_ARGS"
+    p_emit = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--emit-prompts"],
+        capture_output=True, text=True,
+    )
+    assert p_emit.returncode == 0 and len(p_emit.stdout.strip().splitlines()) == len(cases)
 
 
 def test_validate_rejects_broken_and_three_member_pairs(tmp_path):
@@ -93,7 +351,14 @@ def test_validate_rejects_broken_and_three_member_pairs(tmp_path):
         p.write_text(json.dumps({"cases": [{**base_json, **fields}]}), encoding="utf-8")
         assert validate(p), fields
 
-    # B28: 3-member pair MUST be rejected!
+    # 3-member pair MUST be rejected!
     extra = dict(neg_json, id="bearing-land-extra")
     p.write_text(json.dumps({"cases": [base_json, neg_json, extra]}), encoding="utf-8")
     assert validate(p)
+
+    # CLI exits 2 on invalid eval set
+    p_inv = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--cases", str(p), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_inv.returncode == 2 and json.loads(p_inv.stdout)["status"] == "FAIL"

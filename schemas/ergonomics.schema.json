@@ -1,0 +1,127 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/test1card/mechdfx-skill/schemas/ergonomics.schema.json",
+  "title": "mechdfx Ergonomics, Handling, Bench CoG Stability & Disassembly Input",
+  "description": "Strict input contract for scripts/ergonomics_check.py (--input).",
+  "type": "object",
+  "additionalProperties": false,
+  "minProperties": 1,
+  "properties": {
+    "handling": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mass_kg"],
+        "properties": {
+          "part_id": { "type": "string", "minLength": 1 },
+          "mass_kg": { "type": "number", "exclusiveMinimum": 0 },
+          "install_orientation": { "enum": ["top_down", "horizontal", "overhead", "inverted"] },
+          "precision_positioning": { "type": "boolean" },
+          "simultaneous_items": { "type": "integer", "minimum": 1 },
+          "has_guide_feature": { "type": "boolean" },
+          "has_lifting_provision": { "type": "boolean" },
+          "lifting_provision_type": {
+            "oneOf": [
+              { "enum": ["swivel_hoist_ring", "eyebolt_fixed", "two_person_handle", "fixture_or_stand"] },
+              { "type": "null" }
+            ]
+          },
+          "lifting_wll_kg": { "type": ["number", "null"] },
+          "lifting_point_count": { "type": ["integer", "null"], "minimum": 1 },
+          "sling_angle_deg": { "type": "number", "minimum": 0, "exclusiveMaximum": 90 },
+          "min_wll_factor": { "type": "number", "minimum": 1 },
+          "two_person_max_kg": { "type": ["number", "null"] },
+          "one_handed": { "type": "boolean" },
+          "awkward_posture": { "type": "boolean" },
+          "delicate_limit_kg": { "type": "number", "exclusiveMinimum": 0 },
+          "routine_carry_limit_kg": { "type": "number", "exclusiveMinimum": 0 },
+          "max_single_lift_kg": { "type": "number", "exclusiveMinimum": 0 },
+          "third_hand_mass_limit_kg": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "cog_stability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["support_polygon_mm", "states"],
+      "properties": {
+        "support_polygon_mm": { "$ref": "#/$defs/polygon2d" },
+        "min_margin_mm": { "type": "number", "minimum": 0 },
+        "min_tip_sf": { "type": "number", "minimum": 1 },
+        "min_tilt_angle_deg": { "type": "number", "minimum": 0, "exclusiveMaximum": 90 },
+        "support_plane_z_mm": { "type": "number" },
+        "warn_margin_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+        "states": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["components"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "support_polygon_mm": { "$ref": "#/$defs/polygon2d" },
+              "support_plane_z_mm": { "type": "number" },
+              "horizontal_load_n": { "type": "number", "minimum": 0 },
+              "load_height_mm": { "type": ["number", "null"] },
+              "components": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["mass_kg", "cog_mm"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "mass_kg": { "type": "number", "minimum": 0 },
+                    "cog_mm": {
+                      "type": "array",
+                      "minItems": 3,
+                      "maxItems": 3,
+                      "items": { "type": "number" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "disassembly": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["estimated_breakaway_force_n"],
+        "properties": {
+          "joint_id": { "type": "string", "minLength": 1 },
+          "estimated_breakaway_force_n": { "type": "number", "minimum": 0 },
+          "manual_pull_limit_n": { "type": "number", "exclusiveMinimum": 0 },
+          "has_jack_screws": { "type": "boolean" },
+          "has_pry_slots": { "type": "boolean" },
+          "has_puller_threads": { "type": "boolean" },
+          "jack_screw_count": { "type": ["integer", "null"], "minimum": 1 },
+          "jack_screw_capacity_n_each": { "type": ["number", "null"] },
+          "allow_single_jack": { "type": "boolean" },
+          "aid_capacity_n": { "type": ["number", "null"] },
+          "sealing_land_protected": { "type": ["boolean", "null"] },
+          "required_jack_sf": { "type": "number", "minimum": 1 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "polygon2d": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": { "type": "number" }
+      }
+    }
+  }
+}

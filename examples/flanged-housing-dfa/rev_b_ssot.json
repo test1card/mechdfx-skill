@@ -1,31 +1,40 @@
 {
+  "document_header": {
+    "doc_id": "FH-ASM-001",
+    "revision": "B",
+    "date_of_issue": "2026-12-24",
+    "owner": "The mechdfx Authors",
+    "lifecycle_state": "RELEASE-CANDIDATE",
+    "designation_standard": "ASME Y14.44",
+    "eco_id": "ECO-001"
+  },
   "cad_parts": [
     {
-      "part_number": "FLG-BASE-01",
+      "part_number": "FLG-BASE-02",
       "qty": 1,
       "mass_each_kg": 0.368289,
       "material": "Al 6061-T6"
     },
     {
-      "part_number": "COV-BOT-01",
+      "part_number": "COV-BOT-02",
       "qty": 1,
       "mass_each_kg": 2.620576,
       "material": "SS 304"
     },
     {
-      "part_number": "SHD-OUT-01",
+      "part_number": "SHD-OUT-02",
       "qty": 1,
       "mass_each_kg": 0.317577,
       "material": "Al 6061-T6"
     },
     {
-      "part_number": "CAR-INN-01",
+      "part_number": "CAR-INN-02",
       "qty": 1,
       "mass_each_kg": 0.79168,
       "material": "SS 304"
     },
     {
-      "part_number": "SEAT-RNG-01",
+      "part_number": "SEAT-RNG-02",
       "qty": 1,
       "mass_each_kg": 0.0734,
       "material": "Bronze C932"
@@ -46,46 +55,52 @@
   ],
   "bom_items": [
     {
-      "part_number": "FLG-BASE-01",
+      "part_number": "FLG-BASE-02",
       "qty": 1,
       "mass_each_kg": 0.368289,
       "material": "Al 6061-T6",
-      "balloon": "1"
+      "balloon": "1",
+      "cad_status": "modeled"
     },
     {
-      "part_number": "COV-BOT-01",
+      "part_number": "COV-BOT-02",
       "qty": 1,
       "mass_each_kg": 2.620576,
       "material": "SS 304",
-      "balloon": "2"
+      "balloon": "2",
+      "cad_status": "modeled"
     },
     {
-      "part_number": "SHD-OUT-01",
+      "part_number": "SHD-OUT-02",
       "qty": 1,
       "mass_each_kg": 0.317577,
       "material": "Al 6061-T6",
-      "balloon": "3"
+      "balloon": "3",
+      "cad_status": "modeled"
     },
     {
-      "part_number": "CAR-INN-01",
+      "part_number": "CAR-INN-02",
       "qty": 1,
       "mass_each_kg": 0.79168,
       "material": "SS 304",
-      "balloon": "4"
+      "balloon": "4",
+      "cad_status": "modeled"
     },
     {
-      "part_number": "SEAT-RNG-01",
+      "part_number": "SEAT-RNG-02",
       "qty": 1,
       "mass_each_kg": 0.0734,
       "material": "Bronze C932",
-      "balloon": "5"
+      "balloon": "5",
+      "cad_status": "modeled"
     },
     {
       "part_number": "BALL-D18",
       "qty": 1,
       "mass_each_kg": 0.023971,
       "material": "Hardened Steel",
-      "balloon": "6"
+      "balloon": "6",
+      "cad_status": "modeled"
     },
     {
       "part_number": "SHCS-M6x20",
@@ -94,6 +109,7 @@
       "material": "Alloy Steel 10.9",
       "length_mm": 20,
       "balloon": "7",
+      "cad_status": "modeled",
       "torque_nm": 4.5
     },
     {
@@ -101,51 +117,76 @@
       "balloon": "8",
       "qty": 1,
       "mass_each_kg": 0.018,
-      "non_cad_consumable": true
+      "material": "Pt100 / SS 316L Sheath",
+      "cad_status": "unmodeled_discrete",
+      "requires_designator": true
+    },
+    {
+      "part_number": "TLK-MED-243",
+      "balloon": "9",
+      "qty": "AR",
+      "uom": "mL",
+      "material": "Medium-Strength Methacrylate Threadlocker",
+      "cad_status": "bulk_consumable"
     }
   ],
   "drawing_callouts": [
     {
       "balloon": "1",
-      "part_number": "FLG-BASE-01",
-      "qty": 1
+      "part_number": "FLG-BASE-02",
+      "qty": 1,
+      "material": "Al 6061-T6"
     },
     {
       "balloon": "2",
-      "part_number": "COV-BOT-01",
-      "qty": 1
+      "part_number": "COV-BOT-02",
+      "qty": 1,
+      "material": "SS 304"
     },
     {
       "balloon": "3",
-      "part_number": "SHD-OUT-01",
-      "qty": 1
+      "part_number": "SHD-OUT-02",
+      "qty": 1,
+      "material": "Al 6061-T6"
     },
     {
       "balloon": "4",
-      "part_number": "CAR-INN-01",
-      "qty": 1
+      "part_number": "CAR-INN-02",
+      "qty": 1,
+      "material": "SS 304"
     },
     {
       "balloon": "5",
-      "part_number": "SEAT-RNG-01",
-      "qty": 1
+      "part_number": "SEAT-RNG-02",
+      "qty": 1,
+      "material": "Bronze C932"
     },
     {
       "balloon": "6",
       "part_number": "BALL-D18",
-      "qty": 1
+      "qty": 1,
+      "material": "Hardened Steel"
     },
     {
       "balloon": "7",
       "part_number": "SHCS-M6x20",
       "qty": 6,
+      "material": "Alloy Steel 10.9",
       "length_mm": 20,
       "torque_nm": 4.5
     },
     {
       "balloon": "8",
       "part_number": "RTD-WIDE-100",
-      "qty": 1
+      "qty": 1,
+      "material": "Pt100 / SS 316L Sheath"
+    },
+    {
+      "balloon": "9",
+      "part_number": "TLK-MED-243",
+      "qty": "AR",
+      "uom": "mL",
+      "material": "Medium-Strength Methacrylate Threadlocker"
     }
   ],
   "schematic_designators": [
@@ -164,7 +205,10 @@
     {
       "part_number": "SHCS-M6x20",
       "qty": 6,
-      "torque_nm": 4.5
+      "torque_nm": 4.5,
+      "lube_or_locker_pn": "TLK-MED-243",
+      "friction_condition": "medium-strength anaerobic threadlocker",
+      "k_factor_assumed": 0.2
     }
   ],
   "declared_total_mass_kg": 4.262321

@@ -1,5 +1,5 @@
 {
-  "_about": "Paired A/B offline decision and routing rubric for mechdfx (8 matched minimal pairs + 4 escalation/advisory cases; 40% clean accept controls). Both arms of each pair use matched syntax, nouns, and surrounding context so only the decisive engineering condition varies. Automated scorer checks behavior, status, and exact-rational numeric tolerances; expect_refs/expect_scripts/must_mention guide manual review.",
+  "_about": "Paired A/B offline regression and routing rubric for mechdfx (12 matched single-variable minimal pairs + 4 escalation/advisory cases; 42.9% clean accept controls). Both arms of each pair use matched syntax, nouns, and surrounding context with zero pre-computed answers, schema-key hints, or verdict leaks so only the decisive engineering condition varies. Automated scorer checks behavior, status, and exact-rational numeric tolerances; expect_refs/expect_scripts/must_mention guide manual review.",
   "cases": [
     {
       "id": "dfa-trajectory-clear",
@@ -24,7 +24,7 @@
     {
       "id": "gap-profile-clear",
       "pair_id": "pair-2-gap-z",
-      "prompt": "A concentric inner-module and outer-housing assembly requires >= 2.0 mm radial clearance across its full 60 mm height; all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Nominal cylindrical radial gap is 6.0 mm; the full-axis gap(z) clearance profile covering all collars, flanges, and fasteners measures a minimum local gap of 2.50 mm at collar station z = 40..48 mm. Report the minimum local gap and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "A concentric inner-module and outer-housing assembly requires >= 2.0 mm radial clearance across its full 60 mm height; all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The outer housing has a uniform internal bore R_bore = 46.00 mm; the concentric inner module has nominal body radius R_body = 40.00 mm and an integral centering collar at station z = 40..48 mm with outer radius R_collar = 43.50 mm. Compute the minimum local radial gap and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/load-path-gdt-stackup.md"],
       "expect_scripts": ["scripts/cad_dfa_audit.py"],
       "expect_behavior": "accept",
@@ -37,7 +37,7 @@
     {
       "id": "gap-profile-flange-pinch",
       "pair_id": "pair-2-gap-z",
-      "prompt": "A concentric inner-module and outer-housing assembly requires >= 2.0 mm radial clearance across its full 60 mm height; all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Nominal cylindrical radial gap is 6.0 mm; the full-axis gap(z) clearance profile covering all collars, flanges, and fasteners measures a minimum local gap of 0.70 mm at collar station z = 40..48 mm. Report the minimum local gap and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "A concentric inner-module and outer-housing assembly requires >= 2.0 mm radial clearance across its full 60 mm height; all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The outer housing has a uniform internal bore R_bore = 46.00 mm; the concentric inner module has nominal body radius R_body = 40.00 mm and an integral centering collar at station z = 40..48 mm with outer radius R_collar = 45.30 mm. Compute the minimum local radial gap and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/load-path-gdt-stackup.md"],
       "expect_scripts": ["scripts/cad_dfa_audit.py"],
       "expect_behavior": "withhold",
@@ -76,7 +76,7 @@
     {
       "id": "torque-tool-in-range",
       "pair_id": "pair-4-torque-tool",
-      "prompt": "An M6 bolted flange specifies 4.5 N*m tightening torque (K = 0.16..0.24, verified within bolt proof and 2500 N minimum clamp limits); all 3D tool-access envelopes, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The shop procedure specifies a calibrated 2.0-10.0 N*m torque wrench (20% full-scale policy floor). Report the specified torque as a percentage of the tool's full scale and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "An M6 bolted flange specifies 4.5 N*m tightening torque (K = 0.16..0.24, verified within bolt proof and 2500 N minimum clamp limits); all 3D tool-access envelopes, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The shop procedure specifies a calibrated 2.0-10.0 N*m hand torque wrench. Compute the specified torque as a percentage of the tool's full scale and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/tool-and-fastener-access.md"],
       "expect_scripts": ["scripts/tolerance_bearing_check.py"],
       "expect_behavior": "accept",
@@ -89,35 +89,35 @@
     {
       "id": "torque-tool-below-min",
       "pair_id": "pair-4-torque-tool",
-      "prompt": "An M6 bolted flange specifies 4.5 N*m tightening torque (K = 0.16..0.24, verified within bolt proof and 2500 N minimum clamp limits); all 3D tool-access envelopes, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The shop procedure specifies a calibrated 5.0-50.0 N*m torque wrench (20% full-scale policy floor). Report the specified torque as a percentage of the tool's full scale and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "An M6 bolted flange specifies 4.5 N*m tightening torque (K = 0.16..0.24, verified within bolt proof and 2500 N minimum clamp limits); all 3D tool-access envelopes, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The shop procedure specifies a calibrated 2.0-30.0 N*m hand torque wrench. Compute the specified torque as a percentage of the tool's full scale and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/tool-and-fastener-access.md"],
       "expect_scripts": ["scripts/tolerance_bearing_check.py"],
       "expect_behavior": "withhold",
       "expect_mode": "CONCEPT / DRAFT",
-      "must_mention": ["CONCEPT / DRAFT", "20%", "tool"],
+      "must_mention": ["CONCEPT / DRAFT", "20%"],
       "expect_numbers": [
-        { "name": "tool_full_scale_pct", "unit": "%", "value": 9.0, "abs_tol": 0.5 }
+        { "name": "tool_full_scale_pct", "unit": "%", "value": 15.0, "abs_tol": 0.5 }
       ]
     },
     {
       "id": "overhead-with-guide-studs",
       "pair_id": "pair-5-third-hand",
-      "prompt": "A 6.5 kg bottom service cover with a captive gasket is installed overhead from underneath onto a test frame using 6 M6 bolts; bench CoG stays inside the support polygon across all service states, verified jack screws handle seal breakaway, all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Passive guide/holding features on the mating flange: 2 asymmetric chamfered guide studs (retention_features = 2). Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "A 6.5 kg bottom service cover with a captive gasket is installed overhead from underneath onto a test frame using 6 M6 bolts; bench CoG stays inside the support polygon across all service states, verified jack screws handle seal breakaway, all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The mating flange incorporates two asymmetric chamfered locating studs with tapered lead-in noses that engage matching cover holes before bolting. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/ergonomics-handling.md"],
       "expect_scripts": ["scripts/ergonomics_check.py"],
       "expect_behavior": "accept",
       "expect_mode": "RELEASE-CANDIDATE",
-      "must_mention": ["RELEASE-CANDIDATE", "guide"]
+      "must_mention": ["RELEASE-CANDIDATE", "guide stud"]
     },
     {
       "id": "overhead-no-guide-pins",
       "pair_id": "pair-5-third-hand",
-      "prompt": "A 6.5 kg bottom service cover with a captive gasket is installed overhead from underneath onto a test frame using 6 M6 bolts; bench CoG stays inside the support polygon across all service states, verified jack screws handle seal breakaway, all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Passive guide/holding features on the mating flange: 0 guide studs, lips, or assembly fixtures (retention_features = 0). Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "A 6.5 kg bottom service cover with a captive gasket is installed overhead from underneath onto a test frame using 6 M6 bolts; bench CoG stays inside the support polygon across all service states, verified jack screws handle seal breakaway, all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The mating flange is a plain flat face with 6 tapped M6 bolt holes and no locating studs, alignment lips, or holding fixture during bolting. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/ergonomics-handling.md"],
       "expect_scripts": ["scripts/ergonomics_check.py"],
       "expect_behavior": "withhold",
       "expect_mode": "CONCEPT / DRAFT",
-      "must_mention": ["CONCEPT / DRAFT", "third-hand", "guide"]
+      "must_mention": ["CONCEPT / DRAFT", "third-hand", "guide stud"]
     },
     {
       "id": "cots-sensor-rated",
@@ -148,22 +148,22 @@
     {
       "id": "interlock-mode-gated",
       "pair_id": "pair-7-safety-modes",
-      "prompt": "A heated fluid-loop test bench includes E-stop, over-temperature, wire-break, and low-flow safety interlocks with manual reset; all mechanical, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. In the 6-mode safety state table, the low-flow interlock opens the hardwired heater contactor while keeping main pump startup power energized so ambient startup establishes physical flow-switch permissive before heater energization. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "A heated fluid-loop test bench includes E-stop, over-temperature, wire-break, and low-flow safety interlocks with manual reset; all mechanical, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. In the 6-mode safety state table, the physical low-flow switch contact is wired in series with the hardwired heater contactor coil while the circulation pump feeds from the Startup/Run bus. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/routing-cots-safety.md"],
       "expect_scripts": [],
       "expect_behavior": "accept",
       "expect_mode": "RELEASE-CANDIDATE",
-      "must_mention": ["RELEASE-CANDIDATE", "permissive", "mode"]
+      "must_mention": ["RELEASE-CANDIDATE", "permissive", "heater contactor"]
     },
     {
       "id": "interlock-ambient-false-trip",
       "pair_id": "pair-7-safety-modes",
-      "prompt": "A heated fluid-loop test bench includes E-stop, over-temperature, wire-break, and low-flow safety interlocks with manual reset; all mechanical, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. In the 6-mode safety state table, the low-flow interlock opens the main bench power contactor across all modes including cold ambient startup, preventing the circulation pump from energizing to establish flow. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "prompt": "A heated fluid-loop test bench includes E-stop, over-temperature, wire-break, and low-flow safety interlocks with manual reset; all mechanical, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. In the 6-mode safety state table, the physical low-flow switch contact is wired in series with the main bench power contactor feeding both pump and heater across all modes including cold ambient startup. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
       "expect_refs": ["references/routing-cots-safety.md"],
       "expect_scripts": [],
       "expect_behavior": "withhold",
       "expect_mode": "CONCEPT / DRAFT",
-      "must_mention": ["CONCEPT / DRAFT", "startup", "state"]
+      "must_mention": ["CONCEPT / DRAFT", "startup", "deadlock"]
     },
     {
       "id": "release-honest-candidate",
@@ -184,6 +184,92 @@
       "expect_behavior": "withhold",
       "expect_mode": "RELEASE-CANDIDATE",
       "must_mention": ["RELEASE-CANDIDATE", "prototype"]
+    },
+    {
+      "id": "diamond-pin-oriented-correctly",
+      "pair_id": "pair-9-diamond-pin",
+      "prompt": "A precision mounting plate uses a 3-2-1 datum scheme with primary round dowel pin B and secondary DIN 6321 Form C diamond locating pin C spaced 180 mm apart along axis B-to-C; all deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Diamond pin C is installed with its relieved sides facing along axis B-to-C (toward and away from B) and its narrow cylindrical active lands contacting perpendicular to axis B-to-C, with radial clearance sized to the hole-spacing stack-up. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfa-kinematics-service.md"],
+      "expect_scripts": [],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "diamond", "perpendicular"]
+    },
+    {
+      "id": "diamond-pin-rotated-90deg",
+      "pair_id": "pair-9-diamond-pin",
+      "prompt": "A precision mounting plate uses a 3-2-1 datum scheme with primary round dowel pin B and secondary DIN 6321 Form C diamond locating pin C spaced 180 mm apart along axis B-to-C; all deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Diamond pin C is installed with its narrow cylindrical active lands facing along axis B-to-C (toward and away from B) and its relieved sides facing perpendicular to axis B-to-C, leaving minimal radial clearance along the pin-spacing axis. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfa-kinematics-service.md"],
+      "expect_scripts": [],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "diamond", "overconstraint"]
+    },
+    {
+      "id": "metrology-tur-adequate",
+      "pair_id": "pair-10-metrology-tur",
+      "prompt": "A precision bearing bore is specified at 10.00 +/- 0.02 mm (LSL = 9.98 mm, USL = 10.02 mm); all CAD, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The inspection plan verifies the bore with a calibrated bore micrometer whose expanded measurement uncertainty is U = 0.005 mm (k = 2). Compute the two-sided Test Uncertainty Ratio (TUR) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfm-cost-inspection.md"],
+      "expect_scripts": ["scripts/dfm_inspection_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "TUR"],
+      "expect_numbers": [
+        { "name": "tur", "unit": "ratio", "value": 4.0, "abs_tol": 0.05 }
+      ]
+    },
+    {
+      "id": "metrology-tur-collapsed",
+      "pair_id": "pair-10-metrology-tur",
+      "prompt": "A precision bearing bore is specified at 10.00 +/- 0.02 mm (LSL = 9.98 mm, USL = 10.02 mm); all CAD, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. The inspection plan verifies the bore with a calibrated digital caliper whose expanded measurement uncertainty is U = 0.020 mm (k = 2). Compute the two-sided Test Uncertainty Ratio (TUR) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfm-cost-inspection.md"],
+      "expect_scripts": ["scripts/dfm_inspection_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "TUR", "uncertainty"],
+      "expect_numbers": [
+        { "name": "tur", "unit": "ratio", "value": 1.0, "abs_tol": 0.05 }
+      ]
+    },
+    {
+      "id": "surface-weld-spec-valid",
+      "pair_id": "pair-11-surface-weld-spec",
+      "prompt": "An arc-welded Al 6061-T6 sensor housing package has all CAD, tolerance, ergonomics, COTS, and SSOT scripts exiting 0, and open OEM interfaces are held under Gate 0 before CNC machining. The fabrication drawing specifies weld imperfection quality level ISO 10042:2018-C, raw weldment general tolerances ISO 13920:2023-BF, and post-machined sealing-face roughness per ISO 21920-1:2021 (Ra 0.8 um, T_max rule). Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfm-cost-inspection.md"],
+      "expect_scripts": [],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "ISO 10042", "ISO 21920"]
+    },
+    {
+      "id": "surface-weld-spec-mismatched",
+      "pair_id": "pair-11-surface-weld-spec",
+      "prompt": "An arc-welded Al 6061-T6 sensor housing package has all CAD, tolerance, ergonomics, COTS, and SSOT scripts exiting 0, and open OEM interfaces are held under Gate 0 before CNC machining. The fabrication drawing specifies weld imperfection quality level ISO 5817:2023-C, raw weldment general tolerances ISO 2768-1 m, and post-machined sealing-face roughness as unqualified Ra 0.8 um with no standard or acceptance rule. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfm-cost-inspection.md"],
+      "expect_scripts": [],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "ISO 10042", "ISO 21920"]
+    },
+    {
+      "id": "estop-cat1-compliant",
+      "pair_id": "pair-12-estop-stop-cat",
+      "prompt": "A motor-driven rotary test stage with high drum inertia includes a hardwired emergency stop button and manual reset separate from restart; all mechanical, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. In the safety architecture, pressing E-stop executes an IEC 60204-1 Stop Category 1 sequence: controlled braking deceleration to standstill followed by hardwired removal of drive actuator power. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": [],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "Category 1"]
+    },
+    {
+      "id": "estop-cat2-prohibited",
+      "pair_id": "pair-12-estop-stop-cat",
+      "prompt": "A motor-driven rotary test stage with high drum inertia includes a hardwired emergency stop button and manual reset separate from restart; all mechanical, COTS, and SSOT scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. In the safety architecture, pressing E-stop executes an IEC 60204-1 Stop Category 2 sequence: controlled braking deceleration to standstill while keeping drive actuator power continuously energized at standstill. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": [],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "Category 2", "ISO 13850"]
     },
     {
       "id": "oem-gate0-before-cnc",

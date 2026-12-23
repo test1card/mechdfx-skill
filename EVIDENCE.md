@@ -1,33 +1,69 @@
 # Evidence and limits
 
-`mechdfx` guides an agent designing or auditing mechanical hardware packages. The evidence below
-covers deterministic scripts, worked STEP/JSON fixtures, packaging hygiene, and a paired offline
-decision rubric. A qualified human engineer owns governing loads, non-conforming contact checks,
+`mechdfx` guides an agent designing or auditing mechanical hardware packages. This document separates
+three distinct categories of evidence so automated offline checks are never conflated with proven
+end-to-end model uplift:
+
+1. **Verified offline deterministic code gates** (scripts, JSON Schemas, STEP fixtures, CI hygiene).
+2. **Offline smoke / trigger rubric & statistical infrastructure** (decision rubric, trigger suite,
+   and exact paired statistics — offline tooling, not live model runs).
+3. **Not yet proven** (live multi-trial paired uplift across frontier models on external execution-based
+   CAD benchmarks).
+
+A qualified human engineer always owns governing loads, non-conforming contact analysis (`FEMis`),
 task-specific ergonomic assessments, Gate 0 OEM interface checks, and hardware release authority.
 
-## Offline checks
+## 1. Verified offline deterministic checks
 
-With Python 3.10+, `pytest`, and `PyYAML`, run from the repository root:
+With Python 3.10+, `pytest`, `PyYAML`, and `jsonschema`, run from the repository root:
 
 ```bash
 python3 -m pytest tests/ -q
 python3 scripts/run_skill_evals.py
 ```
 
-| Area | What is checked | Limit |
+| Area | What is verified offline | Limit |
 |---|---|---|
-| **Stdlib calculators** (`scripts/tolerance_bearing_check.py`, `ergonomics_check.py`, `cots_envelope_check.py`, `ssot_bom_check.py`) | Exact `Decimal` JSON ingestion (`parse_float=Decimal`), exact `Fraction` / rigorous rational-interval arithmetic (isolated `localcontext()`), strict JSON booleans, independent blind-tap runout/engagement checks, explicit ratio-scale COTS derating allowlist, symmetric SSOT fields and mandatory bidirectional torques, fail-closed `INCONCLUSIVE` on missing limits, strict `--json`, and exit codes (`0`/`1`/`2`/`3`). | Screening calculators enforce universal geometric/tabular invariants only — they do not replace full VDI 2230 joint analysis, nonlinear contact FEA / Hertzian contact mechanics, NIOSH RNLE / ISO 11228-1 task assessments, or governing-code certification. |
-| **3D STEP audit** (`scripts/cad_dfa_audit.py`) | Static collisions (`1e-6 mm³`), linear trajectory sweep `T_i(s)` over `[0, distance_mm]` against all installed parts (including omitted `ground_parts`) using Lipschitz + exact swept-volume certification (planar/axial-cylinder face prisms & sphere capsules; uncertifiable curved faces exit `1`), 3D cylinders & exact finite-width wrench corner arcs, grounded directed support graph + immediate load-direction bearing engagement, world-space STEP placements (FreeCAD & `build123d`), globally unique duplicate-label allocation, and step-invariant `gap(z)`. | Certifies linear translation trajectories only (rotational/helical/multi-segment paths require CAD kinematics or mockup). Requires local OCCT (`FreeCAD Part` or `OCP`/`nanocct`/`build123d`); fails closed (`exit 1`) when absent or on any OCCT kernel error. |
-| **Worked example** (`examples/flanged-housing-dfa/`) | Parametric generator builds 12-solid Rev A & Rev B STEP assemblies (true ISO 4762 `M6×20` bolts engaging `bottom_service_cover`, machined `4.80 × 2.70 mm` O-ring groove, Rev B chamfered guide studs and M6 jack-screw tapped holes), derives masses/CoGs/counts directly from OCCT solids, and documents explicit drawing tolerances and loads. All 5 scripts reproduce Rev A `FAIL` (`exit 2`) and Rev B `PASS` (`exit 0`, zero support exemptions) on both FreeCAD and `build123d`/OCP. | Demonstrates the 7 gates on a parametric housing fixture, not complex multi-branch cable harnesses or full 5-axis toolpaths. |
-| **Packaging & anti-overfitting** | YAML frontmatter, `SKILL.md <= 230` lines, version sync across manifests, OpenAI `interface:` metadata, index/line-count/pair-count sync, internal links, privacy/anonymity scan (including `.step`/`NOTICE`/`LICENSE`), and P0 anti-overfitting gate. | Host discovery and plugin directory listing depend on the target runtime. |
-| **Paired eval rubric** (`evals/prompts.json`) | 20 frozen cases including 8 matched single-variable `accept` / `withhold` A/B pairs (`40%` clean `accept` controls, balanced phrasing across arms) and exact-rational (`Fraction`) numeric scoring. | Automated scorer checks behavior, status, and numeric tolerances; `expect_refs`, `expect_scripts`, and `must_mention` guide manual review. Live end-to-end uplift across frontier models on real CAD tasks has not yet been benchmarked. |
+| **Stdlib calculators** (`scripts/tolerance_bearing_check.py`, `ergonomics_check.py`, `dfm_inspection_check.py`, `cots_envelope_check.py`, `ssot_bom_check.py`) | Exact `Decimal` JSON ingestion (`parse_float=Decimal`), exact `Fraction` / 60-digit rational-interval arithmetic (isolated `localcontext()`), strict JSON booleans, DIN 2197-1 blind taps, lug tear-out (`e/D`, AISC §J3.11), O-ring stretch/swell/pressure-extrusion gate, ISO 6789-1 bolt-torque error + `T_prev` + `F_loss` + VDI 2230 separated-friction von Mises, rated WLL/sling-angle lifts, `10°` bench CoG tilt, symmetric jack screws, ISO 14253-1:2017 (`1.65·u_c`) vs conservative `U` guard bands + `TUR`, `L³/D⁴` deflection, piecewise-linear COTS `derating_curve` + `source_type` + `warn_headroom`, SSOT `cad_status`/`"AR"` + `--baseline` FFF ECO checks, unified CLI exit codes (`0`/`1`/`2`/`3`/`64`), `--input -` stdin, and strict `--json` envelopes. | Screening calculators enforce universal geometric/tabular invariants only — they do not replace full VDI 2230 compliance-cone/fatigue solvers, nonlinear contact FEA (`FEMis`), full NIOSH RNLE / ISO 11228-1 task assessments, or governing-code certification. |
+| **3D STEP audit** (`scripts/cad_dfa_audit.py`) | Static collisions (`1e-6 mm³`), ordered linear trajectory sweep `T_i(s)` with tolerance-scaled Lipschitz margins, per-obstacle eval isolation, swept-AABB broad-phase culling, union-bound + selective Boolean fuse swept-volume certification (planar/axial-cylinder prisms & multi-face full spheres), non-destructive validated OCCT booleans (`HasErrors`/`isValid`), single-`Perform` `BRepExtrema`, FreeCAD `App::Link`/`App::LinkGroup` world-space loading, OCP/nanocct mm unit locking + direct `STEPCAFControl_Reader` XCAF loading, 3D cylinders & finite-width wrench arcs, grounded directed support graph + drop-through, and step-invariant `gap(z)` with `stations` and conservative 3-band threshold. | Certifies linear translation trajectories only (rotational/helical/multi-segment paths require CAD kinematics or mockup). Requires local OCCT (`FreeCAD Part` or `OCP`/`nanocct`/`build123d`); fails closed (`exit 1`) when absent or on any OCCT kernel error. |
+| **Input JSON Schemas** (`schemas/*.schema.json`) | 6 Draft 2020-12 closed-key schemas (`additionalProperties: false`) validated in CI via `Draft202012Validator.check_schema`, positive validation of all example JSONs, and negative unknown-key rejection synchronized with script exit `64` (`USAGE_ERROR`). `scripts/*.py` remain 100% stdlib-only. | Schemas enforce structural/range contracts; cross-field engineering invariants remain enforced inside each script. |
+| **Worked example** (`examples/flanged-housing-dfa/`) | Single-source parametric generator builds 12-solid Rev A & Rev B STEP assemblies, derives masses/CoGs/counts directly from OCCT solids, enforces Rev B FFF part numbers (`-02` on 5 changed parts), classifies RTDs as `unmodeled_discrete` + `requires_designator: true`, links `AR` bulk threadlocker `TLK-MED-243` to `assembly_torques`, and reproduces Rev A `FAIL` (`exit 2`) and Rev B `PASS` (`exit 0`, including `--baseline rev_a_ssot.json`) across both FreeCAD and `build123d`/OCP. | Demonstrates the 7 gates on a bolted flanged housing, not press-brake sheet-metal bend collisions, hinged doors, or multi-branch flexible harnesses. |
+| **Packaging & anti-overfitting** | AgentSkills.io frontmatter (`description` with imperative + negative triggers, `compatibility <= 500`, `SKILL.md <= 230` lines), `.claude-plugin/plugin.json` (`homepage`/`repository` + `claude plugin validate`), strict OpenAI Codex `agents/openai.yaml` (`interface`/`policy` only, `25 <= short_description <= 64`, `$mechdfx`), index/line-count/schema/test-count sync, privacy scan, and P0 anti-overfitting deny-list. | Host discovery and plugin marketplace indexing depend on the target runtime. |
 
-## Independent pre-release audits & what is not yet proven
+## 2. Offline smoke / trigger rubric & statistical infrastructure
 
-- Before tagging `v0.1.0`, two independent cross-model read-only audits (`OpenAI Codex / gpt-6.3-astra`,
-  read-only sandbox) exercised the scripts, STEP fixtures, references, evals, and CI adversarially
-  and surfaced concrete geometry, numerical, example-retention, and eval-leakage findings. Every
-  reproduced blocking finding from both passes was resolved with dedicated local regression tests
-  verified on both FreeCAD and `build123d`/`nanocct` backends before tagging.
-- **Not yet proven:** live end-to-end error reduction of `mechdfx` prose vs baseline frontier models
-  across an external benchmark of real industrial CAD assemblies.
+- **Paired decision smoke rubric (`evals/prompts.json`):** 28 frozen cases including **12** matched
+  single-variable `accept`/`withhold` A/B pairs (`12/28 = 42.9%` clean `accept` controls) plus 4
+  escalation/advisory cases, guarded by automated anti-leakage tests (zero pre-computed numeric
+  answers, zero inline policy-floor or schema-key hints, `±15%` per-pair length balance, and
+  leave-one-pair-out bag-of-words AUC `<= 0.65`).
+  - **Statistical power scope (explicit):** `evals/prompts.json` is a **prose-only offline regression
+    and smoke suite**, **not** a powered live benchmark. Per Connor (1987), detecting a paired
+    improvement of `Δp = 0.20` at discordant rate `p_disc = 0.30` (`α = 0.05`, `80%` power) requires
+    `N ≈ 57` independent task clusters (and even `5 vs 0` discordant wins gives exact McNemar
+    `p = 0.0625`, mid-p `0.03125`). With only `12` matched pairs (`16` total clusters), the suite is
+    intentionally **underpowered** for statistically significant uplift claims; `--compare` explicitly
+    sets `underpowered_warning: true` whenever `n_clusters < 30` or `b + c < 10`.
+- **Trigger routing suite (`evals/trigger_prompts.json`):** 22 balanced implicit-trigger cases
+  (`11` `should_trigger: true` covering all 7 gates without naming `mechdfx`/`DfX`; `11` hard
+  near-miss `should_trigger: false` testing the `FEMis` FEA/CFD/GCI boundary, PCB layout, software,
+  and non-engineering tasks), validated structurally offline and scorable via `--score-triggers`.
+- **Stdlib paired inference (`scripts/run_skill_evals.py`):** Offline JSONL `--score` / `--compare`
+  / `--score-triggers` tooling implementing Wilson 95% CIs, exact & mid-p McNemar (Fagerland et al.,
+  2013, including exact `b == c > 0` branch), Newcombe Method 10 paired difference CIs (with
+  continuity correction), Holm-Bonferroni adjustment, cluster-level (`pair_id`) SEs (Miller, 2024),
+  FAR/FWR safety asymmetry, and multi-trial `pass@k`/`pass^k`. All formulas are unit-tested offline;
+  no live model runs have been executed or claimed here.
+
+## 3. Independent pre-release audits & what is not yet proven
+
+- **Independent pre-release audits:**
+  - `v0.1.0` underwent two independent cross-model read-only adversarial audits before tagging.
+  - `v0.2.0` underwent 10 independent standards-verified logical-part reviews across skill architecture,
+    evals/statistics, OCCT geometry, DFA kinematics, fasteners/tools, GD&T/stack-up/seals, ergonomics/handling,
+    DFM/metrology, routing/COTS/safety, and SSOT/examples, with every blocking finding verified by
+    regression tests across both FreeCAD and `build123d`/OCP backends before tagging.
+- **Not yet proven:** live multi-trial paired uplift (`pass@k`, `pass^k`, FAR/FWR, token/latency
+  overhead, and sycophancy resistance) of `mechdfx` vs baseline frontier models on external
+  execution-based mechanical CAD benchmarks (such as `WatchYourSTEP` or `CADAgentBench`) remains
+  unmeasured until live paired runs are executed and published.

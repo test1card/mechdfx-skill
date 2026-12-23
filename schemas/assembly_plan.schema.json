@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/test1card/mechdfx-skill/schemas/assembly_plan.schema.json",
+  "title": "mechdfx CAD DFA Assembly Audit Plan",
+  "description": "Strict input contract for scripts/cad_dfa_audit.py (--plan).",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "vol_tol_mm3": { "type": "number", "exclusiveMinimum": 0 },
+    "min_substep_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "kernel_tol_mm": { "type": "number", "minimum": 0 },
+    "allow_static_only": { "type": "boolean" },
+    "part_files": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "ground_parts": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "support_exempt_parts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part", "reason"],
+        "properties": {
+          "part": { "type": "string", "minLength": 1 },
+          "reason": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "allowed_interferences": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["parts", "reason"],
+        "properties": {
+          "parts": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "reason": { "type": "string", "minLength": 1 },
+          "allow_during_sweep": { "type": "boolean" }
+        }
+      }
+    },
+    "assembly_steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part"],
+        "properties": {
+          "part": { "type": "string", "minLength": 1 },
+          "approach_vector": { "$ref": "#/$defs/vec3" },
+          "distance_mm": { "type": "number", "minimum": 0 },
+          "step_mm": { "type": "number", "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "tool_checks": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "origin_mm", "axis", "radius_mm", "length_mm"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "cylinder" },
+              "stage_after_part": { "type": ["string", "null"] },
+              "origin_mm": { "$ref": "#/$defs/vec3" },
+              "axis": { "$ref": "#/$defs/vec3" },
+              "radius_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "length_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "ignore_parts": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id", "kind", "pivot_mm", "axis", "ref_dir",
+              "inner_radius_mm", "outer_radius_mm", "thickness_mm", "arc_deg"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "wrench_arc" },
+              "stage_after_part": { "type": ["string", "null"] },
+              "pivot_mm": { "$ref": "#/$defs/vec3" },
+              "axis": { "$ref": "#/$defs/vec3" },
+              "ref_dir": { "$ref": "#/$defs/vec3" },
+              "inner_radius_mm": { "type": "number", "minimum": 0 },
+              "outer_radius_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "thickness_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "start_angle_deg": { "type": "number" },
+              "arc_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 360 },
+              "handle_width_mm": { "type": "number", "minimum": 0 },
+              "ignore_parts": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "support_checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part", "supported_by"],
+        "properties": {
+          "part": { "type": "string", "minLength": 1 },
+          "supported_by": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "contact_tol_mm": { "type": "number", "minimum": 0 },
+          "drop_axis": {
+            "oneOf": [{ "$ref": "#/$defs/vec3" }, { "type": "null" }]
+          },
+          "max_settling_mm": {
+            "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "null" }]
+          }
+        }
+      }
+    },
+    "clearance_profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "group_a", "group_b", "z_min_mm", "z_max_mm", "step_mm", "min_required_gap_mm"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "group_a": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "group_b": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "axis": {
+            "oneOf": [
+              { "enum": ["x", "y", "z", "X", "Y", "Z"] },
+              { "$ref": "#/$defs/vec3" }
+            ]
+          },
+          "z_min_mm": { "type": "number" },
+          "z_max_mm": { "type": "number" },
+          "step_mm": { "type": "number", "exclusiveMinimum": 0 },
+          "min_required_gap_mm": { "type": "number", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": { "type": "number" }
+    }
+  }
+}

@@ -7,6 +7,13 @@ O-ring face groove (4.80 x 2.70 mm), Rev B chamfered asymmetric guide studs, and
 jack-screw tapped holes are physically modeled in the 3D STEP solids. Drawing tolerances and
 load inputs are derived transparently alongside the solid dimensions.
 
+FFF interchangeability discipline (ASME Y14.100-2017 / ASME Y14.35-2025 / ISO 10007:2017):
+- Rev B assigns new part numbers (`-02`) to the 5 parts whose physical form/fit changed while
+  retaining unchanged hardware P/Ns (`BALL-D18`, `SHCS-M6x20`) and STEP solid labels.
+- Unmodeled discrete instrumentation (`RTD-STD-100` / `RTD-WIDE-100`) uses
+  `cad_status: "unmodeled_discrete"` with `requires_designator: true`, distinct from the
+  `bulk_consumable` threadlocker (`TLK-MED-243`, `qty: "AR"`, `uom: "mL"`) linked to `assembly_torques`.
+
 Requires FreeCAD Part/Import (run with system python3 where FreeCAD is installed).
 """
 from __future__ import annotations
@@ -160,12 +167,14 @@ def _build_revision(rev: str) -> tuple[list[tuple[str, Any, str, str]], dict[str
     alignment_ball = Part.makeSphere(9.0, FC.Vector(0, 0, z_ball))
 
     # 7. Six true ISO 4762 M6x20 SHCS bolts (20 mm under-head shank: 12 mm in base + 8 mm in cover!)
+    # FFF rule: non-interchangeable Rev B parts receive new P/Ns (-02); unchanged parts keep original P/Ns.
+    suffix = "02" if is_rev_b else "01"
     parts: list[tuple[str, Any, str, str]] = [
-        ("base_flange", base, "FLG-BASE-01", "Al 6061-T6"),
-        ("bottom_service_cover", cover, "COV-BOT-01", "SS 304"),
-        ("outer_shroud", shroud, "SHD-OUT-01", "Al 6061-T6"),
-        ("cartridge_carrier", carrier, "CAR-INN-01", "SS 304"),
-        ("seat_ring", seat_ring, "SEAT-RNG-01", "Bronze C932"),
+        ("base_flange", base, f"FLG-BASE-{suffix}", "Al 6061-T6"),
+        ("bottom_service_cover", cover, f"COV-BOT-{suffix}", "SS 304"),
+        ("outer_shroud", shroud, f"SHD-OUT-{suffix}", "Al 6061-T6"),
+        ("cartridge_carrier", carrier, f"CAR-INN-{suffix}", "SS 304"),
+        ("seat_ring", seat_ring, f"SEAT-RNG-{suffix}", "Bronze C932"),
         ("alignment_ball", alignment_ball, "BALL-D18", "Hardened Steel"),
     ]
     for idx, ang_deg in enumerate(BOLT_ANGLES_DEG, start=1):
@@ -252,6 +261,8 @@ def _emit_revision_artifacts(rev: str) -> None:
                 "nominal_dia_mm": 6.0,
                 "tap_drill_dia_mm": 5.0,
                 "pitch_mm": 1.0,
+                "tap_chamfer_form": "C",
+                "chip_clearance_mm": 1.0,
                 "thread_engagement_min_mm": 8.0,
                 "min_engagement_factor": 1.0,
                 "sealed_or_vacuum": False,
@@ -330,6 +341,7 @@ def _emit_revision_artifacts(rev: str) -> None:
                 "id": "SENS-T1",
                 "part_number": meta["rtd_pn"],
                 "verified": True,
+                "source_type": "primary_datasheet",
                 "datasheet_source": (
                     "Generic Wide-Range RTD Datasheet Rev 4, Table 1"
                     if is_rev_b
@@ -347,14 +359,19 @@ def _emit_revision_artifacts(rev: str) -> None:
     }
     _write_json(OUT_DIR / f"rev_{rev}_cots.json", cots_data)
 
-    # 4. SSOT reconciliation
+    # 4. SSOT reconciliation (with FFF P/Ns, unmodeled_discrete RTD, bulk AR threadlocker & document_header)
     cad_parts = list(by_pn.values())
     rtd_mass = 0.018
     bom_items = []
     drawing_callouts = []
     for bl_idx, row in enumerate(cad_parts, start=1):
-        b_item = dict(row, balloon=str(bl_idx))
-        d_item: dict[str, Any] = {"balloon": str(bl_idx), "part_number": row["part_number"], "qty": row["qty"]}
+        b_item = dict(row, balloon=str(bl_idx), cad_status="modeled")
+        d_item: dict[str, Any] = {
+            "balloon": str(bl_idx),
+            "part_number": row["part_number"],
+            "qty": row["qty"],
+            "material": row["material"],
+        }
         if row["part_number"] == "SHCS-M6x20":
             b_item["torque_nm"] = 4.5
             d_item["length_mm"] = 20
@@ -365,23 +382,77 @@ def _emit_revision_artifacts(rev: str) -> None:
         drawing_callouts.append(d_item)
 
     rtd_balloon = str(len(cad_parts) + 1)
+    rtd_mat = "Pt100 / SS 316L Sheath"
     bom_items.append({
         "part_number": meta["rtd_pn"],
         "balloon": rtd_balloon,
         "qty": 1,
         "mass_each_kg": rtd_mass,
-        "non_cad_consumable": True,
+        "material": rtd_mat,
+        "cad_status": "unmodeled_discrete",
+        "requires_designator": True,
     })
-    drawing_callouts.append({"balloon": rtd_balloon, "part_number": meta["rtd_pn"], "qty": 1})
+    drawing_callouts.append({
+        "balloon": rtd_balloon,
+        "part_number": meta["rtd_pn"],
+        "qty": 1,
+        "material": rtd_mat,
+    })
 
-    total_mass = round(sum(item["qty"] * item["mass_each_kg"] for item in bom_items), 6)
+    tlk_balloon = str(len(cad_parts) + 2)
+    tlk_mat = "Medium-Strength Methacrylate Threadlocker"
+    bom_items.append({
+        "part_number": "TLK-MED-243",
+        "balloon": tlk_balloon,
+        "qty": "AR",
+        "uom": "mL",
+        "material": tlk_mat,
+        "cad_status": "bulk_consumable",
+    })
+    drawing_callouts.append({
+        "balloon": tlk_balloon,
+        "part_number": "TLK-MED-243",
+        "qty": "AR",
+        "uom": "mL",
+        "material": tlk_mat,
+    })
+
+    total_mass = round(
+        sum(
+            item["qty"] * item["mass_each_kg"]
+            for item in bom_items
+            if item["qty"] != "AR"
+        ),
+        6,
+    )
+    doc_header = {
+        "doc_id": "FH-ASM-001",
+        "revision": "B" if is_rev_b else "A",
+        "date_of_issue": "2026-12-24",
+        "owner": "The mechdfx Authors",
+        "lifecycle_state": "RELEASE-CANDIDATE" if is_rev_b else "CONCEPT / DRAFT",
+        "designation_standard": "ASME Y14.44",
+    }
+    if is_rev_b:
+        doc_header["eco_id"] = "ECO-001"
+
     ssot_data = {
+        "document_header": doc_header,
         "cad_parts": cad_parts,
         "bom_items": bom_items,
         "drawing_callouts": drawing_callouts,
         "schematic_designators": [{"designator": "RT1", "part_number": meta["rtd_pn"]}],
         "bom_designators": [{"designator": "RT1", "part_number": meta["rtd_pn"]}],
-        "assembly_torques": [{"part_number": "SHCS-M6x20", "qty": 6, "torque_nm": 4.5}],
+        "assembly_torques": [
+            {
+                "part_number": "SHCS-M6x20",
+                "qty": 6,
+                "torque_nm": 4.5,
+                "lube_or_locker_pn": "TLK-MED-243",
+                "friction_condition": "medium-strength anaerobic threadlocker",
+                "k_factor_assumed": 0.20,
+            }
+        ],
         "declared_total_mass_kg": total_mass,
     }
     _write_json(OUT_DIR / f"rev_{rev}_ssot.json", ssot_data)

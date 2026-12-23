@@ -1,7 +1,7 @@
 {
-  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, runnable scripts, and paired eval set. CI enforces exact sync with the tree.",
+  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 6 Draft 2020-12 input schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
   "name": "mechdfx",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "skill": "SKILL.md",
   "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
   "governance": {
@@ -11,40 +11,54 @@
   },
   "references_index": "references_index.json",
   "reference_count": 7,
+  "schemas": [
+    "schemas/assembly_plan.schema.json",
+    "schemas/cots_envelope.schema.json",
+    "schemas/dfm_inspection.schema.json",
+    "schemas/ergonomics.schema.json",
+    "schemas/ssot_package.schema.json",
+    "schemas/tolerance_batch.schema.json"
+  ],
   "scripts": [
     {
       "file": "scripts/cad_dfa_audit.py",
-      "summary": "Deterministic 3D OCCT (FreeCAD Part or OCP/build123d) STEP audit: static collisions, linear trajectory sweep T_i(s) with per-obstacle Lipschitz certification, 3D cylinder & finite-width wrench envelopes, grounded support graph + directional drop-through, world-space STEP placements, and step-invariant gap(z)."
+      "summary": "Deterministic 3D OCCT (FreeCAD Part or OCP/nanocct/build123d) STEP audit: static collisions, tolerance-scaled Lipschitz + selective-fuse trajectory sweep T_i(s), 3D cylinder & finite-width wrench envelopes, grounded support graph + drop-through, App::Link/XCAF unit-locked STEP loading, and step-invariant gap(z) with per-station output."
     },
     {
       "file": "scripts/cots_envelope_check.py",
-      "summary": "Fail-closed COTS operating-envelope check with exact Decimal JSON ingestion across [T, P, V, I, W, environments], validated margins/derating, cross-bound checks, and primary datasheet verification."
+      "summary": "Fail-closed COTS operating-envelope check with exact Decimal JSON ingestion, unioned environments + explicit override, source_type provenance, exact-Fraction piecewise-linear derating_curve, and warn_headroom (exit 3)."
+    },
+    {
+      "file": "scripts/dfm_inspection_check.py",
+      "summary": "Exact-rational Gate 5 DFM & metrology validator: ISO 14253-1:2017 (1.65*u_c) vs conservative-U guard banding & TUR, pocket corner clearance & L^3/D^4 cantilever deflection, and sheet-metal bend/flange/hole/PEM rules."
     },
     {
       "file": "scripts/ergonomics_check.py",
-      "summary": "Configurable mass/lift screening, overhead/inverted/horizontal third-hand retention gate, exact 2D convex-hull per-state CoG stability, and breakaway/verified jack-screw force check."
+      "summary": "Configurable mass/lift + rated WLL/sling-angle verification (ASME B30.26 / ISO 3266), overhead/horizontal third-hand gate, exact 2D convex-hull CoG tilt (10 deg) & overturning stability, and symmetric jack-screw / rated aid disassembly check."
     },
     {
       "file": "scripts/run_skill_evals.py",
-      "summary": "Validate the paired A/B eval set (evals/prompts.json) and score neutral structured JSON decisions and exact-Decimal numeric tolerances."
+      "summary": "Validate evals/prompts.json and evals/trigger_prompts.json, emit neutral prompts, and run offline stdlib paired scoring & statistical inference (Wilson CI, exact/mid-p McNemar, Newcombe Method 10, Holm-Bonferroni, cluster SE, FAR/FWR, pass@k/pass^k)."
     },
     {
       "file": "scripts/ssot_bom_check.py",
-      "summary": "1:1 symmetric SSOT reconciliation across CAD metadata, BOM, drawing balloons, schematic designators, mass rollups, lengths, and bidirectional assembly torques."
+      "summary": "1:1 symmetric SSOT reconciliation across CAD, BOM, drawing callouts, schematic designators, tight mass rollups, cad_status/AR consumables, lube_or_locker_pn, document_header, and --baseline FFF ECO delta checks."
     },
     {
       "file": "scripts/tolerance_bearing_check.py",
-      "summary": "Exact-rational worst-case wall/chamfer bearing land, conforming projected bearing stress (F / A_proj), blind-tap remaining wall + runout + venting, O-ring squeeze/fill, and bolt torque T = K*F*d + proof/clamp limits + calibrated tool range."
+      "summary": "Exact-rational worst-case wall/chamfer bearing land, conforming projected bearing + lug tear-out (e/D, AISC 360-22 J3.11), DIN 2197-1 blind-tap wall/runout/venting, O-ring squeeze/fill/stretch/swell/pressure-extrusion gate, and bolt torque (ISO 6789-1 error, T_prev, F_loss, VDI 2230 separated-friction von Mises)."
     }
   ],
   "evals": {
     "file": "evals/prompts.json",
-    "cases": 20,
-    "pairs": 8,
+    "cases": 28,
+    "pairs": 12,
+    "triggers_file": "evals/trigger_prompts.json",
+    "trigger_cases": 22,
     "runner": "scripts/run_skill_evals.py"
   },
   "tests": {
     "file": "tests/test_scripts.py",
-    "checks": 19
+    "checks": 32
   }
 }

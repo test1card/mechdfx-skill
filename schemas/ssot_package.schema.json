@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/test1card/mechdfx-skill/schemas/ssot_package.schema.json",
+  "title": "mechdfx SSOT CAD-BOM-Drawing-Schematic Reconciliation Input",
+  "description": "Strict input contract for scripts/ssot_bom_check.py (--input and --baseline).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cad_parts", "bom_items"],
+  "properties": {
+    "document_header": {
+      "type": ["object", "null"],
+      "additionalProperties": { "type": "string", "minLength": 1 }
+    },
+    "mass_rel_tol": { "type": "number", "minimum": 0 },
+    "mass_abs_tol_kg": { "type": "number", "minimum": 0 },
+    "mass_rollup_rel_tol": { "type": "number", "minimum": 0 },
+    "mass_rollup_abs_tol_kg": { "type": "number", "minimum": 0 },
+    "torque_abs_tol_nm": { "type": "number", "minimum": 0 },
+    "length_abs_tol_mm": { "type": "number", "minimum": 0 },
+    "require_drawing_material": { "type": "boolean" },
+    "declared_total_mass_kg": { "type": ["number", "null"], "minimum": 0 },
+    "cad_parts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part_number", "qty"],
+        "properties": {
+          "part_number": { "type": "string", "minLength": 1 },
+          "qty": { "type": "number", "minimum": 0 },
+          "mass_each_kg": { "type": ["number", "null"], "minimum": 0 },
+          "material": { "type": ["string", "null"] },
+          "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "bom_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part_number", "qty"],
+        "properties": {
+          "part_number": { "type": "string", "minLength": 1 },
+          "balloon": { "type": ["string", "number", "null"] },
+          "qty": {
+            "oneOf": [
+              { "type": "number", "minimum": 0 },
+              { "const": "AR" }
+            ]
+          },
+          "uom": { "type": ["string", "null"] },
+          "mass_each_kg": { "type": ["number", "null"], "minimum": 0 },
+          "material": { "type": ["string", "null"] },
+          "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "torque_nm": { "type": ["number", "null"], "minimum": 0 },
+          "cad_status": { "enum": ["modeled", "unmodeled_discrete", "bulk_consumable"] },
+          "non_cad_consumable": { "type": "boolean" },
+          "requires_designator": { "type": "boolean" },
+          "fff_interchangeable": { "type": "boolean" },
+          "fff_rationale": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "drawing_callouts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["balloon", "part_number", "qty"],
+        "properties": {
+          "balloon": { "type": ["string", "number"] },
+          "part_number": { "type": "string", "minLength": 1 },
+          "qty": {
+            "oneOf": [
+              { "type": "number", "minimum": 0 },
+              { "const": "AR" }
+            ]
+          },
+          "uom": { "type": ["string", "null"] },
+          "material": { "type": ["string", "null"] },
+          "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "torque_nm": { "type": ["number", "null"], "minimum": 0 }
+        }
+      }
+    },
+    "schematic_designators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["designator", "part_number"],
+        "properties": {
+          "designator": { "type": "string", "minLength": 1 },
+          "part_number": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "bom_designators": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["designator", "part_number"],
+        "properties": {
+          "designator": { "type": "string", "minLength": 1 },
+          "part_number": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "assembly_torques": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part_number", "torque_nm"],
+        "properties": {
+          "part_number": { "type": "string", "minLength": 1 },
+          "qty": { "type": ["number", "null"], "minimum": 0 },
+          "torque_nm": { "type": "number", "minimum": 0 },
+          "lube_or_locker_pn": { "type": ["string", "null"] },
+          "friction_condition": { "type": ["string", "null"] },
+          "k_factor_assumed": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+        }
+      }
+    }
+  }
+}

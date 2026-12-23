@@ -1,4 +1,4 @@
-"""Verify the single-source flanged-housing example reproduces Rev A FAIL and Rev B PASS."""
+"""Verify the single-source flanged-housing example reproduces Rev A FAIL and Rev B PASS (incl. ECO baseline)."""
 from __future__ import annotations
 
 import json
@@ -45,15 +45,27 @@ def test_examples_index_and_files_exist():
         assert (EX_DIR / fname).is_file(), f"Missing example file: {fname}"
 
 
-def test_example_cross_artifact_ssot_consistency():
-    # B29: Verify Rev A and Rev B COTS part numbers, ergonomics masses, and BOM masses agree 1:1!
-    for rev, expected_rtd in (("a", "RTD-STD-100"), ("b", "RTD-WIDE-100")):
+def test_example_cross_artifact_ssot_consistency_and_fff_pns():
+    for rev, expected_rtd, suffix in (("a", "RTD-STD-100", "01"), ("b", "RTD-WIDE-100", "02")):
         cots = json.loads((EX_DIR / f"rev_{rev}_cots.json").read_text(encoding="utf-8"))
         ssot = json.loads((EX_DIR / f"rev_{rev}_ssot.json").read_text(encoding="utf-8"))
         erg = json.loads((EX_DIR / f"rev_{rev}_ergonomics.json").read_text(encoding="utf-8"))
 
         assert cots["items"][0]["part_number"] == expected_rtd
-        assert any(b["part_number"] == expected_rtd for b in ssot["bom_items"])
+        assert cots["items"][0]["source_type"] == "primary_datasheet"
+
+        bom_by_pn = {b["part_number"]: b for b in ssot["bom_items"]}
+        assert expected_rtd in bom_by_pn
+        assert bom_by_pn[expected_rtd]["cad_status"] == "unmodeled_discrete"
+        assert bom_by_pn[expected_rtd]["requires_designator"] is True
+        assert bom_by_pn["TLK-MED-243"]["cad_status"] == "bulk_consumable"
+        assert bom_by_pn["TLK-MED-243"]["qty"] == "AR"
+        assert ssot["assembly_torques"][0]["lube_or_locker_pn"] == "TLK-MED-243"
+        assert ssot["document_header"]["designation_standard"] == "ASME Y14.44"
+        for prefix in ("FLG-BASE", "COV-BOT", "SHD-OUT", "CAR-INN", "SEAT-RNG"):
+            assert f"{prefix}-{suffix}" in bom_by_pn
+        assert "BALL-D18" in bom_by_pn and "SHCS-M6x20" in bom_by_pn
+
         cad_mass = sum(p["qty"] * p["mass_each_kg"] for p in ssot["cad_parts"])
         erg_mass = sum(c["mass_kg"] for c in erg["cog_stability"]["states"][0]["components"])
         assert abs(cad_mass - erg_mass) < 1e-4
@@ -75,7 +87,7 @@ def test_rev_a_fails_all_four_stdlib_gates():
     assert rc == 2 and ssot["status"] == "FAIL" and ssot["total_discrepancies"] == 1
 
 
-def test_rev_b_passes_all_four_stdlib_gates():
+def test_rev_b_passes_all_four_stdlib_gates_and_fff_baseline():
     for script, fname in (
         ("tolerance_bearing_check.py", "rev_b_tolerance.json"),
         ("ergonomics_check.py", "rev_b_ergonomics.json"),
@@ -84,6 +96,14 @@ def test_rev_b_passes_all_four_stdlib_gates():
     ):
         rc, payload = _run_json(script, ["--input", str(EX_DIR / fname)])
         assert rc == 0 and payload["status"] == "PASS", (script, payload)
+
+    rc_base, base_payload = _run_json(
+        "ssot_bom_check.py",
+        ["--input", str(EX_DIR / "rev_b_ssot.json"), "--baseline", str(EX_DIR / "rev_a_ssot.json")],
+    )
+    assert rc_base == 0 and base_payload["status"] == "PASS"
+    assert "fff_baseline_delta" in base_payload["checked_sections"]
+    assert base_payload["unquantified_ar_items"] == ["TLK-MED-243"]
 
 
 def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
@@ -103,10 +123,11 @@ def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
     assert ball_a["status"] == "FAIL" and ball_a["drop_blocked"] is False
     assert a["clearance_profiles"][0]["status"] == "FAIL"
     assert abs(a["clearance_profiles"][0]["min_gap_mm"] - 0.7) < 0.05
+    assert len(a["clearance_profiles"][0]["stations"]) == a["clearance_profiles"][0]["stations_evaluated"] > 0
 
     rc_b, b = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", plan])
     assert rc_b == 0 and b["status"] == "PASS"
-    # B05 / B06: explicitly verify ALL 12 solids are grounded (incl. seat_ring, alignment_ball, bottom_service_cover!)
+    assert b["bop_warning_count"] == 0
     assert "seat_ring" in b["support_graph"]["grounded_parts"]
     assert "alignment_ball" in b["support_graph"]["grounded_parts"]
     assert "bottom_service_cover" in b["support_graph"]["grounded_parts"]
@@ -114,11 +135,19 @@ def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
     assert not b["support_graph"]["ungrounded_parts"]
     assert not b["support_graph"]["unverified_parts"]
     assert abs(b["clearance_profiles"][0]["min_gap_mm"] - 2.5) < 0.05
+    assert len(b["clearance_profiles"][0]["stations"]) == b["clearance_profiles"][0]["stations_evaluated"] > 0
 
-    # B06: exact inclusive boundary min_required_gap_mm = 2.5 MUST PASS (no 2.4999999999999956 false fail!)
+    # Conservative 3-band gap(z) boundary: with default kernel_tol=1e-4, gap == req (2.5) -> WARN (3);
+    # with kernel_tol=0.0, exact boundary 2.5 -> PASS (0)!
     plan_25 = json.loads((EX_DIR / "assembly_plan.json").read_text(encoding="utf-8"))
     plan_25["clearance_profiles"][0]["min_required_gap_mm"] = 2.5
     p25 = tmp_path / "plan_25.json"
     p25.write_text(json.dumps(plan_25), encoding="utf-8")
-    rc_25, b25 = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", str(p25)])
-    assert rc_25 == 0 and b25["clearance_profiles"][0]["status"] == "PASS"
+    rc_25_w, b25_w = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", str(p25)])
+    assert rc_25_w == 3 and b25_w["clearance_profiles"][0]["status"] == "WARN"
+
+    plan_25["kernel_tol_mm"] = 0.0
+    p25_zero = tmp_path / "plan_25_zero.json"
+    p25_zero.write_text(json.dumps(plan_25), encoding="utf-8")
+    rc_25_p, b25_p = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", str(p25_zero)])
+    assert rc_25_p == 0 and b25_p["clearance_profiles"][0]["status"] == "PASS"

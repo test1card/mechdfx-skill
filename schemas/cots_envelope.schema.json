@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/test1card/mechdfx-skill/schemas/cots_envelope.schema.json",
+  "title": "mechdfx COTS Operating Envelope Verification Input",
+  "description": "Strict input contract for scripts/cots_envelope_check.py (--input).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["items"],
+  "properties": {
+    "operating_envelope": { "$ref": "#/$defs/operating_block" },
+    "items": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "part_number": { "type": ["string", "null"] },
+          "description": { "type": ["string", "null"] },
+          "datasheet_source": { "type": ["string", "null"] },
+          "source_type": {
+            "oneOf": [
+              {
+                "enum": [
+                  "primary_datasheet", "oem_drawing", "manufacturer_certificate", "test_report",
+                  "distributor_summary", "catalog_listing", "web_scrape", "estimate", "unverified"
+                ]
+              },
+              { "type": "null" }
+            ]
+          },
+          "verified": { "type": "boolean" },
+          "override_environments": { "type": "boolean" },
+          "operating": { "$ref": "#/$defs/operating_block" },
+          "rated": { "$ref": "#/$defs/rated_block" },
+          "margin_required": { "$ref": "#/$defs/qty_unit_map" },
+          "warn_headroom": { "$ref": "#/$defs/qty_unit_map" },
+          "derating_factor": {
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": {
+              "^[A-Za-z][A-Za-z0-9_]*_max_[A-Za-z0-9]+$": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "derating_curve": {
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": {
+              "^[A-Za-z][A-Za-z0-9_]*_max_[A-Za-z0-9]+$": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["x_param", "points"],
+                "properties": {
+                  "x_param": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z][A-Za-z0-9_]*_(min|max)_[A-Za-z0-9]+$"
+                  },
+                  "points": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "array",
+                      "minItems": 2,
+                      "maxItems": 2,
+                      "prefixItems": [
+                        { "type": "number" },
+                        { "type": "number", "minimum": 0, "maximum": 1 }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "operating_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "environments": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "patternProperties": {
+        "^[A-Za-z][A-Za-z0-9_]*_(min|max)_[A-Za-z0-9]+$": { "type": "number" }
+      }
+    },
+    "rated_block": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "environments": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "prohibited_environments": {
+          "type": ["array", "null"],
+          "items": { "type": "string", "minLength": 1 }
+        }
+      },
+      "patternProperties": {
+        "^[A-Za-z][A-Za-z0-9_]*_(min|max)_[A-Za-z0-9]+$": { "type": "number" }
+      }
+    },
+    "qty_unit_map": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[A-Za-z][A-Za-z0-9_]*_[A-Za-z0-9]+$": { "type": "number", "minimum": 0 }
+      }
+    }
+  }
+}
