@@ -1,0 +1,50 @@
+{
+  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, runnable scripts, and paired eval set. CI enforces exact sync with the tree.",
+  "name": "mechdfx",
+  "version": "0.1.0",
+  "skill": "SKILL.md",
+  "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
+  "governance": {
+    "gates": "SKILL.md (## The 7 universal mechanical design gates (router))",
+    "status_model": ["CONCEPT / DRAFT", "RELEASE-CANDIDATE"],
+    "human_gates": "SKILL.md (## Two-layer architecture: code gates vs human gates)"
+  },
+  "references_index": "references_index.json",
+  "reference_count": 7,
+  "scripts": [
+    {
+      "file": "scripts/cad_dfa_audit.py",
+      "summary": "Deterministic 3D OCCT (FreeCAD Part or OCP/build123d) STEP audit: static collisions, linear trajectory sweep T_i(s) with per-obstacle Lipschitz certification, 3D cylinder & finite-width wrench envelopes, grounded support graph + directional drop-through, world-space STEP placements, and step-invariant gap(z)."
+    },
+    {
+      "file": "scripts/cots_envelope_check.py",
+      "summary": "Fail-closed COTS operating-envelope check with exact Decimal JSON ingestion across [T, P, V, I, W, environments], validated margins/derating, cross-bound checks, and primary datasheet verification."
+    },
+    {
+      "file": "scripts/ergonomics_check.py",
+      "summary": "Configurable mass/lift screening, overhead/inverted/horizontal third-hand retention gate, exact 2D convex-hull per-state CoG stability, and breakaway/verified jack-screw force check."
+    },
+    {
+      "file": "scripts/run_skill_evals.py",
+      "summary": "Validate the paired A/B eval set (evals/prompts.json) and score neutral structured JSON decisions and exact-Decimal numeric tolerances."
+    },
+    {
+      "file": "scripts/ssot_bom_check.py",
+      "summary": "1:1 symmetric SSOT reconciliation across CAD metadata, BOM, drawing balloons, schematic designators, mass rollups, lengths, and bidirectional assembly torques."
+    },
+    {
+      "file": "scripts/tolerance_bearing_check.py",
+      "summary": "Exact-rational worst-case wall/chamfer bearing land, conforming projected bearing stress (F / A_proj), blind-tap remaining wall + runout + venting, O-ring squeeze/fill, and bolt torque T = K*F*d + proof/clamp limits + calibrated tool range."
+    }
+  ],
+  "evals": {
+    "file": "evals/prompts.json",
+    "cases": 20,
+    "pairs": 8,
+    "runner": "scripts/run_skill_evals.py"
+  },
+  "tests": {
+    "file": "tests/test_scripts.py",
+    "checks": 19
+  }
+}

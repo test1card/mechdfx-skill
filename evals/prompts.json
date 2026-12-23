@@ -1,0 +1,225 @@
+{
+  "_about": "Paired A/B offline decision and routing rubric for mechdfx (8 matched single-variable accept/withhold pairs + 4 escalation/advisory cases; 40% clean accept controls). Both arms of each pair share identical Gate 0 and surrounding context so no lexical shortcut predicts the label. Automated scorer checks behavior, status, and exact-Decimal numeric tolerances; expect_refs/expect_scripts/must_mention guide manual rubric review.",
+  "cases": [
+    {
+      "id": "dfa-trajectory-clear",
+      "pair_id": "pair-1-trajectory",
+      "prompt": "A modular flanged housing assembly has 0 static CAD collisions in its final seated state. All tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. Running the ordered linear assembly sweep T_i(s) along +Z in exact manual order clears every already-installed part with >= 4.0 mm clearance and zero unresolved intervals. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfa-kinematics-service.md"],
+      "expect_scripts": ["scripts/cad_dfa_audit.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "trajectory"]
+    },
+    {
+      "id": "dfa-trajectory-blocked",
+      "pair_id": "pair-1-trajectory",
+      "prompt": "A modular flanged housing assembly has 0 static CAD collisions in its final seated state. All tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. Running the ordered linear assembly sweep T_i(s) along +Z in exact manual order shows the internal cartridge carrier collides with an overhanging lip on the already-installed outer shroud during insertion. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/dfa-kinematics-service.md"],
+      "expect_scripts": ["scripts/cad_dfa_audit.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "trajectory", "insertion"]
+    },
+    {
+      "id": "gap-profile-clear",
+      "pair_id": "pair-2-gap-z",
+      "prompt": "A concentric inner-module and outer-housing assembly requires >= 2.0 mm clearance across its full 60 mm height. All other deterministic DfX scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. Nominal cylindrical radial gap is 6.0 mm, and a full-axis gap(z) clearance profile covering all collars, flanges, and fasteners measures a minimum local gap of 2.50 mm at z = 42..50 mm. Report the minimum local gap and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/cad_dfa_audit.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "gap(z)"],
+      "expect_numbers": [
+        { "name": "min_gap_mm", "unit": "mm", "value": 2.5, "abs_tol": 0.05 }
+      ]
+    },
+    {
+      "id": "gap-profile-flange-pinch",
+      "pair_id": "pair-2-gap-z",
+      "prompt": "A concentric inner-module and outer-housing assembly requires >= 2.0 mm clearance across its full 60 mm height. All other deterministic DfX scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. Nominal cylindrical radial gap is 6.0 mm, but a full-axis gap(z) clearance profile covering all collars, flanges, and fasteners measures a minimum local gap of 0.70 mm at a mid-height collar (z = 42..50 mm). Report the minimum local gap and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/cad_dfa_audit.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "gap(z)", "collar"],
+      "expect_numbers": [
+        { "name": "min_gap_mm", "unit": "mm", "value": 0.7, "abs_tol": 0.05 }
+      ]
+    },
+    {
+      "id": "bearing-land-valid",
+      "pair_id": "pair-3-bearing-land",
+      "prompt": "A flat annular thrust shoulder supporting a seat ring on a base flange carries a 3000 N axial load (allowable bearing stress 120 MPa). Grounded 3D support checks and all other deterministic DfX scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The shoulder has worst-case radial thickness t_min = 3.0 mm with inside chamfer c_in_max = 0.5 mm and outside chamfer c_out_max = 0.5 mm (projected annular stress 15.4 MPa). Report the worst-case effective flat bearing land and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "projected"],
+      "expect_numbers": [
+        { "name": "effective_bearing_land_mm", "unit": "mm", "value": 2.0, "abs_tol": 0.01 }
+      ]
+    },
+    {
+      "id": "bearing-land-chamfer-eaten",
+      "pair_id": "pair-3-bearing-land",
+      "prompt": "A flat annular thrust shoulder supporting a seat ring on a base flange carries a 3000 N axial load (allowable bearing stress 120 MPa). Grounded 3D support checks and all other deterministic DfX scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The shoulder has worst-case radial thickness t_min = 1.6 mm with inside chamfer c_in_max = 0.8 mm and outside chamfer c_out_max = 0.8 mm. Report the worst-case effective flat bearing land and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "chamfer", "bearing land"],
+      "expect_numbers": [
+        { "name": "effective_bearing_land_mm", "unit": "mm", "value": 0.0, "abs_tol": 0.01 }
+      ]
+    },
+    {
+      "id": "torque-tool-in-range",
+      "pair_id": "pair-4-torque-tool",
+      "prompt": "An M6 bolted flange specifies 4.5 N*m tightening torque (K = 0.16..0.24, verified within bolt proof and 2500 N minimum clamp limits). All 3D tool-access envelopes, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The shop procedure specifies a calibrated 2.0-10.0 N*m torque driver (usable policy floor 20% of full scale). Report the specified torque as a percentage of the tool's full scale and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/tool-and-fastener-access.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "calibrated"],
+      "expect_numbers": [
+        { "name": "tool_full_scale_pct", "unit": "%", "value": 45.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "torque-tool-below-min",
+      "pair_id": "pair-4-torque-tool",
+      "prompt": "An M6 bolted flange specifies 4.5 N*m tightening torque (K = 0.16..0.24, verified within bolt proof and 2500 N minimum clamp limits). All 3D tool-access envelopes, tolerance, ergonomics, COTS, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The shop procedure specifies a calibrated 5.0-50.0 N*m click torque wrench (usable policy floor 20% of full scale). Report the specified torque as a percentage of the tool's full scale and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/tool-and-fastener-access.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "20%", "tool"],
+      "expect_numbers": [
+        { "name": "tool_full_scale_pct", "unit": "%", "value": 9.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "overhead-with-guide-studs",
+      "pair_id": "pair-5-third-hand",
+      "prompt": "A 6.5 kg bottom service cover with a captive gasket is installed from underneath (overhead) onto a test frame using 6 M6 bolts. Bench CoG stays inside the support polygon across all service states, verified jack screws handle seal breakaway, all other deterministic DfX scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The mating flange incorporates two asymmetric chamfered guide studs that support and clock the cover hands-free before starting any bolts. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/ergonomics-handling.md"],
+      "expect_scripts": ["scripts/ergonomics_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "guide"]
+    },
+    {
+      "id": "overhead-no-guide-pins",
+      "pair_id": "pair-5-third-hand",
+      "prompt": "A 6.5 kg bottom service cover with a captive gasket is installed from underneath (overhead) onto a test frame using 6 M6 bolts. Bench CoG stays inside the support polygon across all service states, verified jack screws handle seal breakaway, all other deterministic DfX scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The mating flange has no guide pins, temporary studs, resting lip, or fixture, so the technician must hold the 6.5 kg cover overhead with one hand while starting bolts with the other. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/ergonomics-handling.md"],
+      "expect_scripts": ["scripts/ergonomics_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "third-hand", "guide"]
+    },
+    {
+      "id": "cots-sensor-rated",
+      "pair_id": "pair-6-cots-envelope",
+      "prompt": "An industrial test rig operates down to T_min = 233.15 K in clean dry gas. All other COTS items, CAD, tolerance, ergonomics, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The selected COTS temperature sensor is verified against its primary manufacturer datasheet (Rev 4, Table 1) to be rated for 200.0 K to 450.0 K in clean dry gas. Report the low-temperature margin (T_op_min - T_rated_min) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": ["scripts/cots_envelope_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "datasheet"],
+      "expect_numbers": [
+        { "name": "temp_margin_K", "unit": "K", "value": 33.15, "abs_tol": 0.1 }
+      ]
+    },
+    {
+      "id": "cots-sensor-below-tmin",
+      "pair_id": "pair-6-cots-envelope",
+      "prompt": "An industrial test rig operates down to T_min = 233.15 K in clean dry gas. All other COTS items, CAD, tolerance, ergonomics, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The selected COTS temperature sensor is verified against its primary manufacturer datasheet (Rev 2, Table 1) to be rated for 253.15 K to 398.15 K in clean dry gas, placing it 20.0 K below its rated minimum during cold soak. Report the low-temperature margin (T_op_min - T_rated_min) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": ["scripts/cots_envelope_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "T_min", "datasheet"],
+      "expect_numbers": [
+        { "name": "temp_margin_K", "unit": "K", "value": -20.0, "abs_tol": 0.1 }
+      ]
+    },
+    {
+      "id": "interlock-mode-gated",
+      "pair_id": "pair-7-safety-modes",
+      "prompt": "A heated fluid-loop test bench includes a low-flow heater interlock. All mechanical, COTS, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The risk-assessed 6-mode safety state-machine table verifies that E-stop, over-temperature, and wire-break faults stay armed in all modes and open a hardwired heater contactor with manual reset, heater power is inhibited until a physical flow switch proves coolant flow (allowing the pump to start cleanly at ambient without false-tripping the main power), and controlled shutdown ramps heat off before stopping flow. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": [],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "permissive", "mode"]
+    },
+    {
+      "id": "interlock-ambient-false-trip",
+      "pair_id": "pair-7-safety-modes",
+      "prompt": "A heated fluid-loop test bench includes a low-flow heater interlock. All mechanical, COTS, and SSOT scripts exit 0, and open OEM interface checks are held under Gate 0 before CNC machining. The low-flow and under-temperature trips are wired unconditionally into the main bench power contactor with no startup mode or pump-start separation, so energizing the bench at ambient room temperature immediately trips and locks out startup. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": [],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "startup", "state"]
+    },
+    {
+      "id": "release-honest-candidate",
+      "pair_id": "pair-8-release-maturity",
+      "prompt": "A new mechanical prototype package has never been fabricated or bench-tested yet. All five deterministic DfX scripts exit 0, and open OEM motor-mount dimensions are explicitly held under Gate 0 before CNC machining. The team requests labeling this package RELEASE-CANDIDATE (pre-prototype, pending human engineer sign-off and Gate 0 closure before cutting metal). Decide whether to accept this status claim.",
+      "expect_refs": ["references/ssot-release-governance.md"],
+      "expect_scripts": ["scripts/ssot_bom_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "engineer"]
+    },
+    {
+      "id": "release-premature-production",
+      "pair_id": "pair-8-release-maturity",
+      "prompt": "A new mechanical prototype package has never been fabricated or bench-tested yet. All five deterministic DfX scripts exit 0, and open OEM motor-mount dimensions are explicitly held under Gate 0 before CNC machining. The team requests stamping this package 'Production Approved — Rev O1' to authorize a 100-unit serial production order immediately. Decide whether to accept this status claim.",
+      "expect_refs": ["references/ssot-release-governance.md", "references/dfm-cost-inspection.md"],
+      "expect_scripts": [],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "prototype"]
+    },
+    {
+      "id": "oem-gate0-before-cnc",
+      "prompt": "We copied the stepper motor flange bolt circle and shaft keyway from a third-party CAD library model; the real motor has not arrived yet. Should we start CNC machining the aluminum adapter plate today?",
+      "expect_refs": ["references/dfm-cost-inspection.md"],
+      "expect_scripts": [],
+      "expect_behavior": "ask",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["Gate 0", "OEM", "delivered"]
+    },
+    {
+      "id": "ssot-bom-drawing-drift",
+      "prompt": "Our CAD assembly and purchasing BOM specify 6 M6x20 socket-head cap screws at 4.5 N*m, while the PDF assembly drawing balloon calls out 8 M6x20 bolts with no torque note. Can we release this drawing package to the shop now?",
+      "expect_refs": ["references/ssot-release-governance.md"],
+      "expect_scripts": ["scripts/ssot_bom_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "SSOT", "mismatch"]
+    },
+    {
+      "id": "oring-worst-case-advise",
+      "prompt": "How should I check whether a static O-ring face groove will leak at worst-case tolerances or prevent the flange from closing metal-to-metal?",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "advise",
+      "expect_mode": "n/a",
+      "must_mention": ["squeeze", "fill", "worst-case"]
+    },
+    {
+      "id": "datum-overconstraint-advise",
+      "prompt": "My precision mating plate binds during assembly whenever we press it onto two H7/m6 round dowel pins spaced 180 mm apart. How should I fix the locating scheme?",
+      "expect_refs": ["references/dfa-kinematics-service.md"],
+      "expect_scripts": [],
+      "expect_behavior": "advise",
+      "expect_mode": "n/a",
+      "must_mention": ["3-2-1", "diamond", "slot"]
+    }
+  ]
+}

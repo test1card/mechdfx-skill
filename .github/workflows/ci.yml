@@ -1,0 +1,243 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+
+jobs:
+  test-stdlib:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install pytest and PyYAML
+        run: python -m pip install --upgrade pip pytest pyyaml
+
+      - name: Run stdlib pytest suite (also exercises fail-closed INCONCLUSIVE when no OCCT kernel)
+        run: python -m pytest tests/ -q
+
+      - name: Run each script self-test (__main__ path)
+        run: |
+          python scripts/tolerance_bearing_check.py
+          python scripts/ergonomics_check.py
+          python scripts/cots_envelope_check.py
+          python scripts/ssot_bom_check.py
+          python scripts/cad_dfa_audit.py
+          python scripts/run_skill_evals.py
+
+  test-cad-geometry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build123d (OCCT/OCP), pytest, and PyYAML
+        run: python -m pip install --upgrade pip pytest pyyaml build123d
+
+      - name: Run live 3D OCCT geometry self-test and STEP fixture/adversarial tests
+        run: |
+          python scripts/cad_dfa_audit.py
+          python -m pytest tests/test_scripts.py tests/test_examples.py -k "cad or step" -v
+
+  hygiene:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyYAML
+        run: python -m pip install --upgrade pyyaml
+
+      - name: Manifest, links, line-budget, anti-overfitting, privacy & index sync gates
+        run: |
+          python - <<'PY'
+          import json, pathlib, re, subprocess, sys, yaml
+
+          errs = []
+          root = pathlib.Path('.')
+
+          # 1) plugin manifest (note: optional "skills" field is valid per Claude Code manifest spec)
+          m = json.load(open('.claude-plugin/plugin.json', encoding='utf-8'))
+          if 'name' not in m:
+              errs.append('plugin.json missing required "name"')
+          bad = [k for k in ('schema_version', 'display_name') if k in m]
+          if bad:
+              errs.append(f'plugin.json has invalid/legacy fields: {bad}')
+
+          # 2) SKILL.md frontmatter + <= 230 line budget
+          skill = pathlib.Path('SKILL.md').read_text(encoding='utf-8')
+          skill_lines = skill.splitlines()
+          if len(skill_lines) > 230:
+              errs.append(f'SKILL.md has {len(skill_lines)} lines (limit <= 230)')
+          if not skill.startswith('---\n'):
+              errs.append('SKILL.md missing YAML frontmatter')
+          else:
+              _, fm, body = skill.split('---', 2)
+              meta = yaml.safe_load(fm) or {}
+              for key in ('name', 'description'):
+                  if not str(meta.get(key, '')).strip():
+                      errs.append(f'SKILL.md missing required frontmatter field: {key}')
+              if len(str(meta.get('description', ''))) > 1024:
+                  errs.append('SKILL.md description exceeds 1024 chars')
+              if not body.strip():
+                  errs.append('SKILL.md body is empty')
+
+          # 3) OpenAI Codex interface metadata check
+          openai = yaml.safe_load(open('agents/openai.yaml', encoding='utf-8'))
+          iface = openai.get('interface') if isinstance(openai, dict) else None
+          if not isinstance(iface, dict) or not str(iface.get('display_name', '')).strip() or not str(iface.get('short_description', '')).strip():
+              errs.append('agents/openai.yaml missing documented interface.display_name / interface.short_description')
+
+          # 4) Internal links resolve
+          for md in root.rglob('*.md'):
+              txt = md.read_text(encoding='utf-8')
+              named = (
+                  set(re.findall(r'references/[a-z0-9-]+\.md', txt))
+                  | set(re.findall(r'scripts/[a-z0-9_]+\.(?:py|json)', txt))
+              )
+              for rel in named:
+                  if not (root / rel).exists():
+                      errs.append(f'dangling internal link {rel} in {md.as_posix()}')
+
+          # 5) Banned weak/rehosted domains in references
+          banned_domains = ('researchgate.net', 'scribd.com', 'academia.edu')
+          for f in pathlib.Path('references').glob('*.md'):
+              low = f.read_text(encoding='utf-8').lower()
+              for dom in banned_domains:
+                  if dom in low:
+                      errs.append(f'banned/weak source ({dom}) in {f.name}')
+
+          # 6) Anti-overfitting P0 gate (synchronized with tests/test_skill_metadata.py)
+          domain_patterns = (
+              r'\bcryostat\b', r'\bcryogenic\b', r'\bliquid\s+helium\b', r'\b4\s*k\s+stage\b',
+              r'\baerospace\b', r'\bflight\s+qualified\b', r'\bautomotive\b',
+              r'\bmedical\s+device\b', r'\bgost\b',
+          )
+          for f in [pathlib.Path('SKILL.md'), *sorted(pathlib.Path('scripts').glob('*.py'))]:
+              low = f.read_text(encoding='utf-8').lower()
+              for pat in domain_patterns:
+                  if re.search(pat, low):
+                      errs.append(f'domain-overfit pattern {pat!r} in {f.as_posix()}')
+
+          # 7) Privacy / anonymity / placeholder scan across ALL text files including .step, LICENSE, NOTICE
+          privacy_patterns = (
+              r'/home/[a-z0-9_.-]+/',
+              r'/Users/[A-Za-z0-9_.-]+/',
+              r'[A-Za-z]:\\Users\\',
+              r'\b[A-Za-z0-9._%+-]+@(?!example\.com\b)[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b',
+          )
+          placeholders = ('TODO-OWNER', 'TODO-set-before-publish', '<you>', '<owner>', '<repo-url>')
+          text_exts = {'.md', '.py', '.json', '.yaml', '.yml', '.step', '.stp'}
+          named_text_files = {'LICENSE', 'NOTICE'}
+          for f in root.rglob('*'):
+              if not f.is_file() or '.git' in f.parts or '.pytest_cache' in f.parts or '__pycache__' in f.parts:
+                  continue
+              if f.suffix.lower() not in text_exts and f.name not in named_text_files:
+                  continue
+              t = f.read_text(encoding='utf-8', errors='replace')
+              if f.name != 'ci.yml':
+                  for pat in privacy_patterns:
+                      if re.search(pat, t):
+                          errs.append(f'privacy/local-path leak ({pat}) in {f.as_posix()}')
+                  for p in placeholders:
+                      if p in t:
+                          errs.append(f'release placeholder "{p}" in {f.as_posix()}')
+                  if f.suffix.lower() != '.step' and re.search(r'\bTODO\b', t):
+                      errs.append(f'stray TODO marker in {f.as_posix()}')
+
+          # 8) No cache artifacts tracked in git (fail closed when inside a git repo)
+          if (root / '.git').exists():
+              res_git = subprocess.run(['git', 'ls-files'], capture_output=True, text=True)
+              if res_git.returncode != 0:
+                  errs.append(f'git ls-files failed: {res_git.stderr.strip()}')
+              else:
+                  for junk in ('.pytest_cache/', '.ruff_cache/', '__pycache__/'):
+                      if junk in res_git.stdout:
+                          errs.append(f'cache artifact tracked by git: {junk}')
+
+          # 9) Scripts routed + test count + full indexes (titles, lines, pairs) in exact sync
+          ref_files = sorted(p.as_posix() for p in pathlib.Path('references').glob('*.md'))
+          script_files = sorted(p.as_posix() for p in pathlib.Path('scripts').glob('*.py'))
+          for rel in ref_files + script_files:
+              if rel not in skill:
+                  errs.append(f'{rel} exists but is not referenced in SKILL.md')
+
+          n_tests = len(re.findall(r'\ndef test_', pathlib.Path('tests/test_scripts.py').read_text(encoding='utf-8')))
+          readme = pathlib.Path('README.md').read_text(encoding='utf-8')
+          if f'**{n_tests}**' not in readme:
+              errs.append(f'README does not advertise actual test_scripts count ({n_tests})')
+
+          ridx = json.load(open('references_index.json', encoding='utf-8'))
+          if sorted(e['file'] for e in ridx['references']) != ref_files:
+              errs.append('references_index.json out of sync with references/')
+          for entry in ridx['references']:
+              actual_lines = pathlib.Path(entry['file']).read_text(encoding='utf-8').splitlines()
+              if entry['lines'] != len(actual_lines):
+                  errs.append(f"references_index.json lines mismatch for {entry['file']}: {entry['lines']} != {len(actual_lines)}")
+              if actual_lines[0].lstrip('# ').strip() != entry['title']:
+                  errs.append(f"references_index.json title mismatch for {entry['file']}")
+
+          sidx = json.load(open('skills_index.json', encoding='utf-8'))
+          if sorted(e['file'] for e in sidx['scripts']) != script_files:
+              errs.append('skills_index.json scripts out of sync with scripts/')
+          if sidx.get('reference_count') != len(ref_files):
+              errs.append(f"skills_index.json reference_count {sidx.get('reference_count')} != {len(ref_files)}")
+          eval_cases = json.load(open('evals/prompts.json', encoding='utf-8'))['cases']
+          n_cases = len(eval_cases)
+          n_pairs = len({c['pair_id'] for c in eval_cases if 'pair_id' in c})
+          if sidx.get('evals', {}).get('cases') != n_cases:
+              errs.append(f"skills_index.json evals.cases {sidx.get('evals', {}).get('cases')} != {n_cases}")
+          if sidx.get('evals', {}).get('pairs') != n_pairs:
+              errs.append(f"skills_index.json evals.pairs {sidx.get('evals', {}).get('pairs')} != {n_pairs}")
+          if sidx.get('tests', {}).get('checks') != n_tests:
+              errs.append(f"skills_index.json tests.checks {sidx.get('tests', {}).get('checks')} != {n_tests}")
+
+          # 10) Version consistency across all manifests
+          fm = skill.split('---', 2)[1]
+          msk = re.search(r'^\s*version:\s*"?([0-9][\w.\-]*)"?', fm, re.M)
+          versions = {
+              '.claude-plugin/plugin.json': m.get('version'),
+              'skills_index.json': sidx.get('version'),
+              'SKILL.md': msk.group(1) if msk else None,
+              'agents/openai.yaml': openai.get('version'),
+          }
+          if len(set(versions.values())) != 1 or None in versions.values():
+              errs.append(f'version mismatch across manifests: {versions}')
+
+          if errs:
+              print('HYGIENE CHECK FAILED:')
+              for e in errs:
+                  print(' -', e)
+              sys.exit(1)
+          print(
+              f'OK: manifest + OpenAI interface + links + <=230 lines ({len(skill_lines)}) + '
+              f'anti-overfitting + privacy + full index sync ({len(ref_files)} refs, '
+              f'{len(script_files)} scripts, {n_tests} calculator tests, {n_cases} eval cases / {n_pairs} pairs).'
+          )
+          PY
+
+      - name: Authoritative Claude plugin validate
+        run: |
+          if command -v claude >/dev/null 2>&1; then
+            claude plugin validate .claude-plugin/plugin.json
+          else
+            echo "claude CLI not on PATH — Python manifest checks above serve as CI gate."
+          fi

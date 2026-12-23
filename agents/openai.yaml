@@ -1,0 +1,33 @@
+# mechdfx — presentation / discovery metadata for OpenAI Codex-style hosts.
+# Implements the documented interface mapping alongside version metadata.
+# The authoritative skill definition is SKILL.md (Agent Skill format).
+name: mechdfx
+version: "0.1.0"
+license: Apache-2.0
+entrypoint: SKILL.md
+interface:
+  display_name: "mechdfx — Mechanical Design & DfX"
+  short_description: "Domain-neutral DfX playbook & deterministic Python/OCCT gates (DFA, tool access, ergonomics, stack-up, COTS, SSOT). Companion to FEMis."
+  default_prompt: "Audit this mechanical assembly across the 7 universal DfX gates using mechdfx scripts and separate deterministic passes from Gate 0 human sign-off."
+policy:
+  allow_implicit_invocation: true
+keywords:
+  - mechanical design
+  - CAD
+  - DfX
+  - DFA
+  - DFM
+  - tolerance stack-up
+  - tool clearance
+  - ergonomics
+  - COTS
+  - SSOT
+  - STEP
+use_when: >-
+  Designing, reviewing, or releasing mechanical parts or STEP assemblies; checking ordered
+  assembly trajectories, 3D wrench/socket access, bearing walls after chamfers, O-ring grooves,
+  bolt torque tool ranges, overhead handling/CoG stability, COTS operating envelopes, mode
+  safety interlocks, or CAD-BOM-drawing-schematic consistency.
+pair_with: >-
+  FEMis (for physics, FEA, thermal, and CFD verification) and your CAD CLI/MCP/kernel
+  (FreeCAD, build123d/OCP, or commercial CAD).

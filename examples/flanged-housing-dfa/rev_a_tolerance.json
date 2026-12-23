@@ -1,0 +1,40 @@
+{
+  "checks": [
+    {
+      "id": "seat_ring_to_base_thrust_land",
+      "type": "bearing_wall",
+      "t_min_mm": 1.6,
+      "d_inner_mm": 28.0,
+      "chamfer_in_max_mm": 0.8,
+      "chamfer_out_max_mm": 0.8,
+      "force_n": 3000,
+      "bearing_mode": "annular",
+      "allowable_bearing_mpa": 120
+    },
+    {
+      "id": "flange_oring",
+      "type": "oring_groove",
+      "cs_nom_mm": 3.53,
+      "cs_tol_mm": 0.1,
+      "groove_depth_min_mm": 2.65,
+      "groove_depth_max_mm": 2.75,
+      "groove_width_min_mm": 4.7,
+      "groove_width_max_mm": 4.95,
+      "groove_corner_radius_max_mm": 0.4
+    },
+    {
+      "id": "clamp_bolt_m6",
+      "type": "bolt_torque",
+      "nominal_dia_mm": 6.0,
+      "torque_nm": 4.5,
+      "nut_factor_k": 0.2,
+      "k_min": 0.16,
+      "k_max": 0.24,
+      "tool_min_nm": 5.0,
+      "tool_max_nm": 50.0,
+      "stress_area_mm2": 20.1,
+      "proof_strength_mpa": 830.0,
+      "min_required_preload_n": 2500.0
+    }
+  ]
+}

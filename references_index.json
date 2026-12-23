@@ -1,0 +1,40 @@
+{
+  "_about": "Machine-readable index of references/*.md for agent/human navigation. CI asserts file list, titles, and exact line counts match references/.",
+  "references": [
+    {
+      "file": "references/dfa-kinematics-service.md",
+      "title": "Gate 1 — DFA: Assembly & Serviceability Kinematics",
+      "lines": 77
+    },
+    {
+      "file": "references/dfm-cost-inspection.md",
+      "title": "Gate 5 — DFM, Cost & Inspection (DFM / DFT / DFQ / DFC / DFSC)",
+      "lines": 69
+    },
+    {
+      "file": "references/ergonomics-handling.md",
+      "title": "Gate 3 — Ergonomics, Weight & \"Third-Hand\" Handling",
+      "lines": 84
+    },
+    {
+      "file": "references/load-path-gdt-stackup.md",
+      "title": "Gate 4 — Load Path, Support Graph & Worst-Case Tolerance Stack-Up",
+      "lines": 93
+    },
+    {
+      "file": "references/routing-cots-safety.md",
+      "title": "Gate 6 — Routing, COTS Operating Envelopes & Safety State Machine",
+      "lines": 76
+    },
+    {
+      "file": "references/ssot-release-governance.md",
+      "title": "Gate 7 — SSOT & Release-Maturity Governance",
+      "lines": 61
+    },
+    {
+      "file": "references/tool-and-fastener-access.md",
+      "title": "Gate 2 — Tool, Hand & Fastener Access",
+      "lines": 66
+    }
+  ]
+}

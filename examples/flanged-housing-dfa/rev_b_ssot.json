@@ -1,0 +1,171 @@
+{
+  "cad_parts": [
+    {
+      "part_number": "FLG-BASE-01",
+      "qty": 1,
+      "mass_each_kg": 0.429113,
+      "material": "Al 6061-T6"
+    },
+    {
+      "part_number": "COV-BOT-01",
+      "qty": 1,
+      "mass_each_kg": 2.474912,
+      "material": "SS 304"
+    },
+    {
+      "part_number": "SHD-OUT-01",
+      "qty": 1,
+      "mass_each_kg": 0.317577,
+      "material": "Al 6061-T6"
+    },
+    {
+      "part_number": "CAR-INN-01",
+      "qty": 1,
+      "mass_each_kg": 0.79168,
+      "material": "SS 304"
+    },
+    {
+      "part_number": "SEAT-RNG-01",
+      "qty": 1,
+      "mass_each_kg": 0.0734,
+      "material": "Bronze C932"
+    },
+    {
+      "part_number": "BALL-D18",
+      "qty": 1,
+      "mass_each_kg": 0.023971,
+      "material": "Hardened Steel"
+    },
+    {
+      "part_number": "SHCS-M6x20",
+      "qty": 6,
+      "mass_each_kg": 0.006807,
+      "material": "Alloy Steel 10.9",
+      "length_mm": 20
+    }
+  ],
+  "bom_items": [
+    {
+      "part_number": "FLG-BASE-01",
+      "qty": 1,
+      "mass_each_kg": 0.429113,
+      "material": "Al 6061-T6",
+      "balloon": "1"
+    },
+    {
+      "part_number": "COV-BOT-01",
+      "qty": 1,
+      "mass_each_kg": 2.474912,
+      "material": "SS 304",
+      "balloon": "2"
+    },
+    {
+      "part_number": "SHD-OUT-01",
+      "qty": 1,
+      "mass_each_kg": 0.317577,
+      "material": "Al 6061-T6",
+      "balloon": "3"
+    },
+    {
+      "part_number": "CAR-INN-01",
+      "qty": 1,
+      "mass_each_kg": 0.79168,
+      "material": "SS 304",
+      "balloon": "4"
+    },
+    {
+      "part_number": "SEAT-RNG-01",
+      "qty": 1,
+      "mass_each_kg": 0.0734,
+      "material": "Bronze C932",
+      "balloon": "5"
+    },
+    {
+      "part_number": "BALL-D18",
+      "qty": 1,
+      "mass_each_kg": 0.023971,
+      "material": "Hardened Steel",
+      "balloon": "6"
+    },
+    {
+      "part_number": "SHCS-M6x20",
+      "qty": 6,
+      "mass_each_kg": 0.006807,
+      "material": "Alloy Steel 10.9",
+      "length_mm": 20,
+      "balloon": "7",
+      "torque_nm": 4.5
+    },
+    {
+      "part_number": "RTD-WIDE-100",
+      "balloon": "8",
+      "qty": 1,
+      "mass_each_kg": 0.018,
+      "non_cad_consumable": true
+    }
+  ],
+  "drawing_callouts": [
+    {
+      "balloon": "1",
+      "part_number": "FLG-BASE-01",
+      "qty": 1
+    },
+    {
+      "balloon": "2",
+      "part_number": "COV-BOT-01",
+      "qty": 1
+    },
+    {
+      "balloon": "3",
+      "part_number": "SHD-OUT-01",
+      "qty": 1
+    },
+    {
+      "balloon": "4",
+      "part_number": "CAR-INN-01",
+      "qty": 1
+    },
+    {
+      "balloon": "5",
+      "part_number": "SEAT-RNG-01",
+      "qty": 1
+    },
+    {
+      "balloon": "6",
+      "part_number": "BALL-D18",
+      "qty": 1
+    },
+    {
+      "balloon": "7",
+      "part_number": "SHCS-M6x20",
+      "qty": 6,
+      "length_mm": 20,
+      "torque_nm": 4.5
+    },
+    {
+      "balloon": "8",
+      "part_number": "RTD-WIDE-100",
+      "qty": 1
+    }
+  ],
+  "schematic_designators": [
+    {
+      "designator": "RT1",
+      "part_number": "RTD-WIDE-100"
+    }
+  ],
+  "bom_designators": [
+    {
+      "designator": "RT1",
+      "part_number": "RTD-WIDE-100"
+    }
+  ],
+  "assembly_torques": [
+    {
+      "part_number": "SHCS-M6x20",
+      "qty": 6,
+      "torque_nm": 4.5
+    }
+  ],
+  "declared_total_mass_kg": 4.169495
+}

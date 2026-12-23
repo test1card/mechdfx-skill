@@ -1,0 +1,14 @@
+{
+  "name": "mechdfx",
+  "description": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with deterministic Python and OCCT scripts: assembly kinematics, tool/hand access, ergonomics, load-path/support graph and worst-case tolerance stack-up, DFM/inspection, COTS operating envelopes, mode/safety state machines, and CAD-BOM-drawing-schematic SSOT reconciliation. Companion to FEMis.",
+  "version": "0.1.0",
+  "author": {
+    "name": "The mechdfx Authors"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "CAD", "DfX", "DFA", "DFM", "GD&T", "tolerance-stackup", "mechanical-design",
+    "ergonomics", "fasteners", "O-ring", "COTS", "SSOT", "BOM", "OCCT", "STEP",
+    "release-readiness", "shop-floor"
+  ]
+}

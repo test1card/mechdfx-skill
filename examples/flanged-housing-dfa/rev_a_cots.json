@@ -1,0 +1,29 @@
+{
+  "operating_envelope": {
+    "T_min_K": 233.15,
+    "T_max_K": 358.15,
+    "P_min_Pa": 100.0,
+    "P_max_Pa": 200000.0,
+    "environments": [
+      "clean_dry_gas"
+    ]
+  },
+  "items": [
+    {
+      "id": "SENS-T1",
+      "part_number": "RTD-STD-100",
+      "verified": true,
+      "datasheet_source": "Generic RTD Datasheet Rev 2, Table 1",
+      "rated": {
+        "T_min_K": 253.15,
+        "T_max_K": 398.15,
+        "P_min_Pa": 0.0,
+        "P_max_Pa": 500000.0,
+        "environments": [
+          "clean_dry_gas",
+          "ambient"
+        ]
+      }
+    }
+  ]
+}

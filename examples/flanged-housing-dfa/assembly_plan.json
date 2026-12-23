@@ -1,0 +1,317 @@
+{
+  "vol_tol_mm3": 1e-06,
+  "ground_parts": [
+    "base_flange"
+  ],
+  "support_exempt_parts": [
+    {
+      "part": "bottom_service_cover",
+      "reason": "Bottom flange cover retained upward in tension by fasteners and guide studs"
+    }
+  ],
+  "assembly_steps": [
+    {
+      "part": "base_flange",
+      "distance_mm": 0.0
+    },
+    {
+      "part": "bottom_service_cover",
+      "approach_vector": [
+        0,
+        0,
+        -1
+      ],
+      "distance_mm": 40.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "outer_shroud",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 90.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "seat_ring",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 90.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "cartridge_carrier",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 90.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "alignment_ball",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 90.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "clamp_bolt_1",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 30.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "clamp_bolt_2",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 30.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "clamp_bolt_3",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 30.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "clamp_bolt_4",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 30.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "clamp_bolt_5",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 30.0,
+      "step_mm": 5.0
+    },
+    {
+      "part": "clamp_bolt_6",
+      "approach_vector": [
+        0,
+        0,
+        1
+      ],
+      "distance_mm": 30.0,
+      "step_mm": 5.0
+    }
+  ],
+  "tool_checks": [
+    {
+      "id": "clamp_bolt_1_hex_socket",
+      "kind": "cylinder",
+      "stage_after_part": "clamp_bolt_6",
+      "origin_mm": [
+        52.0,
+        0.0,
+        20.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "radius_mm": 7.0,
+      "length_mm": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_1"
+      ]
+    },
+    {
+      "id": "clamp_bolt_1_wrench_60deg",
+      "kind": "wrench_arc",
+      "stage_after_part": "clamp_bolt_6",
+      "pivot_mm": [
+        52.0,
+        0.0,
+        17.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "ref_dir": [
+        1,
+        0,
+        0
+      ],
+      "inner_radius_mm": 6.0,
+      "outer_radius_mm": 45.0,
+      "thickness_mm": 6.0,
+      "handle_width_mm": 10.0,
+      "start_angle_deg": -30.0,
+      "arc_deg": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_1"
+      ]
+    }
+  ],
+  "support_checks": [
+    {
+      "part": "outer_shroud",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "cartridge_carrier",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "seat_ring",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "alignment_ball",
+      "supported_by": [
+        "seat_ring"
+      ],
+      "contact_tol_mm": 0.1,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "clamp_bolt_1",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "clamp_bolt_2",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "clamp_bolt_3",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "clamp_bolt_4",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "clamp_bolt_5",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    },
+    {
+      "part": "clamp_bolt_6",
+      "supported_by": [
+        "base_flange"
+      ],
+      "contact_tol_mm": 0.05,
+      "drop_axis": [
+        0,
+        0,
+        -1
+      ]
+    }
+  ],
+  "clearance_profiles": [
+    {
+      "id": "carrier_to_shroud_radial_gap",
+      "group_a": [
+        "cartridge_carrier"
+      ],
+      "group_b": [
+        "outer_shroud"
+      ],
+      "axis": "z",
+      "z_min_mm": 14.0,
+      "z_max_mm": 74.0,
+      "step_mm": 4.0,
+      "min_required_gap_mm": 2.0
+    }
+  ]
+}
