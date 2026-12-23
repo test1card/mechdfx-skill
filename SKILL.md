@@ -15,7 +15,7 @@ compatibility: >-
   Python 3.10+ stdlib; optional FreeCAD Part or build123d/OCP for 3D STEP
   audits; runs offline.
 metadata:
-  version: "0.2.0"
+  version: "0.2.1"
 ---
 
 # Mechanical Design & DfX — practical engineering playbook

@@ -486,7 +486,8 @@ def check_bearing_wall(
                         f"Lug load {float(f_val):.1f} N exceeds AISC 360-22 Sec. J3.11 allowable "
                         f"R_n/SF = {float(allow_rn):.1f} N (R_n={float(rn):.1f} N, SF={float(tear_sf):.2g})."
                     )
-            result["tearout"] = tearout_info
+            if tearout_info:
+                result["tearout"] = tearout_info
 
     result["status"] = _worst_status(statuses)
     return result

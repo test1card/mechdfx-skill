@@ -78,7 +78,7 @@ Follow the **`ISO 12100:2010` 3-step risk-reduction hierarchy**: (1) inherently 
   must ONLY permit a separate deliberate restart command (**reset does not initiate restart**).
 
 ### Safety-related control systems context (`ISO 13849-1:2023` 4th ed. — Human Gate, never auto-closed)
-Specify a **Safety Requirements Specification (SRS, Cl. 5)** covering safety function, response time, fault
+Specify a **Safety Requirements Specification (SRS, Cl. 5)** for `SRP/CS` subsystems covering safety function, response time, fault
 behavior, operating modes, environment, and mission time (`T_M = 20 yr` default). Evaluate **Common Cause
 Failure (CCF, Annex F `>= 65/100` pts)** — routing both channels of a redundant safety circuit through a
 single conduit or shared pinch zone defeats redundancy! Reference `ISO 13849-1:2023` Table 4 equivalence

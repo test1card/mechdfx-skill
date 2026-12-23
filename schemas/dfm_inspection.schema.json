@@ -39,7 +39,7 @@
               "id": { "type": "string", "minLength": 1 },
               "type": { "const": "pocket_tool" },
               "pocket_depth_mm": { "type": "number", "exclusiveMinimum": 0 },
-              "corner_radius_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "corner_radius_mm": { "type": "number", "minimum": 0 },
               "cutter_dia_mm": { "type": "number", "exclusiveMinimum": 0 },
               "tool_overhang_mm": { "type": ["number", "null"] },
               "ref_overhang_mm": { "type": ["number", "null"] },
@@ -64,7 +64,7 @@
               "bend_relief_depth_mm": { "type": ["number", "null"] },
               "pem_edge_mm": { "type": ["number", "null"] },
               "pem_min_edge_mm": { "type": ["number", "null"] },
-              "min_bend_radius_factor": { "type": "number", "minimum": 0 }
+              "min_bend_radius_factor": { "type": "number", "exclusiveMinimum": 0 }
             }
           }
         ]

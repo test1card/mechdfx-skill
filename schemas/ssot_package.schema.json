@@ -63,7 +63,7 @@
       }
     },
     "drawing_callouts": {
-      "type": "array",
+      "type": ["array", "null"],
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -85,7 +85,7 @@
       }
     },
     "schematic_designators": {
-      "type": "array",
+      "type": ["array", "null"],
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -97,7 +97,7 @@
       }
     },
     "bom_designators": {
-      "type": "array",
+      "type": ["array", "null"],
       "items": {
         "type": "object",
         "additionalProperties": false,

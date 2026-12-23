@@ -286,6 +286,8 @@ def check_ssot_consistency(spec: dict[str, Any], baseline: dict[str, Any] | None
             raise ValueError(f"bom_items[{pn}].uom must be a non-empty string when provided")
         b_qty_val, is_ar = _parse_bom_qty(b_row["qty"], status, uom, f"bom_items[{pn}]")
         req_des = _require_bool(b_row.get("requires_designator", False), f"bom_items[{pn}].requires_designator")
+        if "fff_interchangeable" in b_row:
+            _require_bool(b_row["fff_interchangeable"], f"bom_items[{pn}].fff_interchangeable")
         bom_meta[pn] = {"cad_status": status, "qty": b_qty_val, "is_ar": is_ar, "uom": uom, "requires_designator": req_des}
 
         if is_ar:

@@ -290,7 +290,7 @@ def check_part_handling(
                 )
 
     # One-handed / awkward-posture lifts > third-hand threshold fall outside RNLE scope
-    has_mech_lift = lift and lifting_provision_type != "two_person_handle"
+    has_mech_lift = lift and lifting_provision_type != "two_person_handle" and wll_val is not None
     if (one_h or awk) and mass > lim_3h and not has_mech_lift:
         statuses.append("INCONCLUSIVE")
         flags = [lbl for lbl, fl in (("one_handed", one_h), ("awkward_posture", awk)) if fl]

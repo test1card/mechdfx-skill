@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1] - 2026-12-24
+
+Post-review parity polish closing all remaining non-blocking observations from the 10-part `v0.2.0` audit:
+
+- **`scripts/ergonomics_check.py`:** Require verified `lifting_wll_kg` (`wll_val is not None`) before clearing `one_handed`/`awkward_posture` escalations via `has_lifting_provision=True`.
+- **`scripts/ssot_bom_check.py`:** Enforce strict boolean validation on `fff_interchangeable` unconditionally across all `bom_items` rows (not only when baseline deltas exist).
+- **`scripts/tolerance_bearing_check.py`:** Omit empty `tearout: {}` key when `clear_dist_lc_mm` is supplied without `edge_dist_mm` or `f_u_mpa`; add explicit `t_eff_min <= 0` regression assertions.
+- **`schemas/*.schema.json`:** Align schema bounds 1:1 with script validation (`dfm_inspection.schema.json`: `corner_radius_mm >= 0`, `min_bend_radius_factor > 0`; `tolerance_batch.schema.json`: `0 < tool_usable_min_pct < 100`, `max_proof_utilization <= 1`; `ssot_package.schema.json`: allow `null` on optional `drawing_callouts` / `schematic_designators` / `bom_designators`).
+- **`references/routing-cots-safety.md`:** Explicitly note `SRP/CS` subsystems under `ISO 13849-1:2023` Cl. 5 SRS.
+
 ## [0.2.0] - 2026-12-24
 
 Standards-verified engineering, geometry, CLI-contract, schema, and evaluation upgrade across all

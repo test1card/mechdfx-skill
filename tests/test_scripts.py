@@ -839,6 +839,17 @@ def test_bolt_torque_iso6789_error_tprev_floss_and_vdi2230_combined_stress():
         min_required_preload_n=6000, prevailing_torque_min_nm=1, prevailing_torque_max_nm=3,
     )
     assert r_lock["status"] == "FAIL" and r_lock["preload_min_n"] < 6000
+    r_zero_eff = tbc.check_bolt_torque(
+        nominal_dia_mm=6, torque_nm=10, nut_factor_k=Decimal("0.20"), k_min=Decimal("0.16"), k_max=Decimal("0.24"),
+        tool_min_nm=5, tool_max_nm=50, stress_area_mm2=Decimal("20.1"), proof_strength_mpa=600,
+        min_required_preload_n=6000, prevailing_torque_min_nm=1, prevailing_torque_max_nm=10,
+    )
+    assert (
+        r_zero_eff["status"] == "FAIL"
+        and r_zero_eff["preload_min_assembly_n"] == 0.0
+        and r_zero_eff["preload_min_n"] == 0.0
+        and r_zero_eff["alpha_a"] is None
+    )
 
     # Preload loss drives residual preload below minimum while alpha_a = F_max / F_min_assembly
     r_loss = tbc.check_bolt_torque(
@@ -910,8 +921,11 @@ def test_ergonomics_lifting_wll_sling_angle_and_scope_gates():
         part_id="s2", mass_kg=142, has_lifting_provision=True,
         lifting_provision_type="swivel_hoist_ring", lifting_wll_kg=100, lifting_point_count=2, sling_angle_deg=45,
     )["status"] == "FAIL"
-    # One-handed > 2 kg escalates INCONCLUSIVE
+    # One-handed > 2 kg escalates INCONCLUSIVE (even with unrated has_lifting_provision=True!)
     assert erg.check_part_handling(part_id="oh", mass_kg=5, one_handed=True)["status"] == "INCONCLUSIVE"
+    assert erg.check_part_handling(
+        part_id="oh_unrated", mass_kg=5, one_handed=True, has_lifting_provision=True
+    )["status"] == "INCONCLUSIVE"
 
 
 def test_ergonomics_cog_tilt_angle_strict_keys_and_mandatory_load_height():
@@ -1177,6 +1191,12 @@ def test_ssot_tight_mass_cad_status_ar_drawing_material_designator_and_baseline_
     mut["bom_items"][0]["fff_rationale"] = "Internal pocket lightening; all interfaces and CG budget unchanged"
     r_waived = ssot.check_ssot_consistency(mut, baseline=pkg)
     assert r_waived["status"] == "PASS" and len(r_waived["fff_interchangeability_signoffs"]) == 1
+
+    # Unconditional strict-bool validation of fff_interchangeable even on unchanged rows
+    bad_fff_bool = json.loads(json.dumps(pkg, default=float), parse_float=Decimal)
+    bad_fff_bool["bom_items"][0]["fff_interchangeable"] = "true"
+    with pytest.raises(ValueError):
+        ssot.check_ssot_consistency(bad_fff_bool)
 
 
 def test_cad_v020_swept_union_fuse_multi_face_sphere_and_bop_validation():
