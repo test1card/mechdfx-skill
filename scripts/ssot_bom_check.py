@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import numbers
+import re
 import sys
 from decimal import Decimal
 from fractions import Fraction
@@ -38,6 +40,11 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "ssot_bom"
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+VERIFICATION_BOUNDARY = (
+    "Calculator verifies 1:1 tabular consistency across supplied JSON exports and optional SHA-256 artifact digests; "
+    "human verification that JSON tables faithfully reflect native CAD/PDF drawings remains mandatory."
+)
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 CAD_STATUSES = {"modeled", "unmodeled_discrete", "bulk_consumable"}
@@ -206,12 +213,19 @@ def _validate_document_header(hdr: Any) -> dict[str, str] | None:
     return out
 
 
-def check_ssot_consistency(spec: dict[str, Any], baseline: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Reconcile CAD, BOM, drawing callouts, schematic designators, assembly torques, and optional ECO baseline."""
+def check_ssot_consistency(
+    spec: dict[str, Any],
+    baseline: dict[str, Any] | None = None,
+    *,
+    base_dir: Path | None = None,
+    require_source_artifacts: bool = False,
+) -> dict[str, Any]:
+    """Reconcile CAD, BOM, drawings, schematics, torques, ECO baseline & optional SHA-256 source artifacts."""
     if not isinstance(spec, dict):
         raise ValueError("Specification must be a JSON object")
     allowed_top = {
         "document_header",
+        "source_artifacts",
         "mass_rel_tol", "mass_abs_tol_kg", "mass_rollup_rel_tol", "mass_rollup_abs_tol_kg",
         "torque_abs_tol_nm", "length_abs_tol_mm", "require_drawing_material",
         "cad_parts", "bom_items", "drawing_callouts", "schematic_designators",
@@ -248,6 +262,7 @@ def check_ssot_consistency(spec: dict[str, Any], baseline: dict[str, Any] | None
         "schematic_vs_bom": [],
         "assembly_torques": [],
         "fff_baseline_delta": [],
+        "source_artifacts": [],
     }
     inconclusive_reasons: list[str] = []
     fff_signoffs: list[dict[str, str]] = []
@@ -705,6 +720,80 @@ def check_ssot_consistency(spec: dict[str, Any], baseline: dict[str, Any] | None
     else:
         unchecked_sections.append("fff_baseline_delta")
 
+    tabular_diff_count = sum(len(v) for k, v in diffs.items() if k != "source_artifacts")
+    if tabular_diff_count > 0:
+        tabular_status = "FAIL"
+    elif inconclusive_reasons:
+        tabular_status = "INCONCLUSIVE"
+    else:
+        tabular_status = "PASS"
+
+    # 6. Optional SHA-256 source-artifact provenance pinning (STEP / PDF drawings / BOM exports)
+    resolved_base = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
+    verified_artifacts: dict[str, dict[str, Any]] = {}
+    sa_raw = spec.get("source_artifacts")
+    provenance_status = "unpinned_json_only"
+    if sa_raw is not None:
+        if not isinstance(sa_raw, dict) or not sa_raw:
+            raise ValueError("'source_artifacts' must be a non-empty object mapping role -> {path, sha256}")
+        checked_sections.append("source_artifacts")
+        any_missing = False
+        any_mismatch = False
+        for role, info in sorted(sa_raw.items()):
+            if not isinstance(role, str) or not role.strip():
+                raise ValueError("source_artifacts keys must be non-empty strings")
+            if not isinstance(info, dict):
+                raise ValueError(f"source_artifacts.{role} must be an object with 'path' and 'sha256'")
+            extra_sa = set(info.keys()) - {"path", "sha256"}
+            if extra_sa:
+                raise ValueError(f"source_artifacts.{role}: unknown key(s) {sorted(extra_sa)}")
+            rel_p = info.get("path")
+            exp_sha = info.get("sha256")
+            if not isinstance(rel_p, str) or not rel_p.strip():
+                raise ValueError(f"source_artifacts.{role}.path must be a non-empty string")
+            if not isinstance(exp_sha, str) or not SHA256_RE.fullmatch(exp_sha.strip()):
+                raise ValueError(f"source_artifacts.{role}.sha256 must be a 64-character hex SHA-256 digest")
+            p_obj = Path(rel_p.strip())
+            full_p = p_obj if p_obj.is_absolute() else (resolved_base / p_obj)
+            if not full_p.is_file():
+                any_missing = True
+                inconclusive_reasons.append(f"source_artifacts.{role} file not found on disk: {rel_p.strip()}")
+                verified_artifacts[role] = {
+                    "path": rel_p.strip(), "expected_sha256": exp_sha.strip().lower(), "status": "missing",
+                }
+            else:
+                act_sha = hashlib.sha256(full_p.read_bytes()).hexdigest()
+                if act_sha != exp_sha.strip().lower():
+                    any_mismatch = True
+                    diffs["source_artifacts"].append(
+                        f"source_artifacts.{role} ('{rel_p.strip()}') SHA-256 mismatch: "
+                        f"expected {exp_sha.strip().lower()}, actual {act_sha}."
+                    )
+                    verified_artifacts[role] = {
+                        "path": rel_p.strip(),
+                        "expected_sha256": exp_sha.strip().lower(),
+                        "actual_sha256": act_sha,
+                        "status": "hash_mismatch",
+                    }
+                else:
+                    verified_artifacts[role] = {
+                        "path": rel_p.strip(),
+                        "sha256": act_sha,
+                        "status": "verified",
+                    }
+        if any_mismatch:
+            provenance_status = "hash_mismatch"
+        elif any_missing:
+            provenance_status = "missing_artifact"
+        else:
+            provenance_status = "artifact_hashed"
+    else:
+        unchecked_sections.append("source_artifacts")
+        if require_source_artifacts:
+            inconclusive_reasons.append(
+                "--require-source-artifacts active: SSOT JSON has no SHA-256 pinned 'source_artifacts'."
+            )
+
     total_diffs = sum(len(v) for v in diffs.values())
     if total_diffs > 0:
         status = "FAIL"
@@ -717,11 +806,15 @@ def check_ssot_consistency(spec: dict[str, Any], baseline: dict[str, Any] | None
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
         "status": status,
+        "tabular_consistency_status": tabular_status,
+        "provenance_status": provenance_status,
+        "verification_boundary": VERIFICATION_BOUNDARY,
         "document_header": doc_header,
         "total_discrepancies": total_diffs,
         "checked_sections": checked_sections,
         "unchecked_sections": unchecked_sections,
         "inconclusive_reasons": inconclusive_reasons,
+        "verified_source_artifacts": verified_artifacts,
         "cad_total_mass_kg": float(cad_total_mass) if cad_has_all_masses else None,
         "bom_total_mass_kg": float(bom_total_mass) if bom_has_all_required_masses else None,
         "bom_modeled_mass_kg": float(bom_modeled_mass) if bom_has_all_required_masses else None,
@@ -801,6 +894,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--input", required=True, help="JSON SSOT package file (or '-' for stdin)")
     p.add_argument("--baseline", default=None, help="Optional previous-release SSOT JSON for FFF delta audit")
+    p.add_argument("--base-dir", default=None, help="Base directory for resolving relative source_artifacts paths")
+    p.add_argument(
+        "--require-source-artifacts",
+        action="store_true",
+        help="Fail closed (INCONCLUSIVE) unless source_artifacts pins local files with verified SHA-256 digests",
+    )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
@@ -810,10 +909,21 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
     try:
-        text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
+        if ns.input == "-":
+            text = sys.stdin.read()
+            base_dir = Path(ns.base_dir) if ns.base_dir else Path.cwd()
+        else:
+            in_path = Path(ns.input)
+            text = in_path.read_text(encoding="utf-8")
+            base_dir = Path(ns.base_dir) if ns.base_dir else in_path.resolve().parent
         raw = _loads_exact(text)
         base_raw = _loads_exact(Path(ns.baseline).read_text(encoding="utf-8")) if ns.baseline else None
-        payload = check_ssot_consistency(raw, baseline=base_raw)
+        payload = check_ssot_consistency(
+            raw,
+            baseline=base_raw,
+            base_dir=base_dir,
+            require_source_artifacts=bool(ns.require_source_artifacts),
+        )
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))
     except OSError as exc:

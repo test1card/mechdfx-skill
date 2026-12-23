@@ -28,6 +28,7 @@ Stdlib only (Python 3.10+). Run with no arguments for a built-in self-test.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import numbers
@@ -40,6 +41,11 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "cots_envelope"
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+VERIFICATION_BOUNDARY = (
+    "Calculator verifies arithmetic/envelope compliance on supplied values and optional SHA-256 file integrity; "
+    "human verification that transcribed values match the primary datasheet PDF remains mandatory."
+)
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 
@@ -226,8 +232,13 @@ def _eval_derating_curve(
     raise AssertionError("Unreachable interpolation state")
 
 
-def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
-    """Audit all COTS items against operating envelopes (fail-closed on unverified or out-of-range)."""
+def check_cots_envelope(
+    spec: dict[str, Any],
+    *,
+    base_dir: Path | None = None,
+    require_evidence_files: bool = False,
+) -> dict[str, Any]:
+    """Audit COTS items with separated numeric envelope compliance and evidence provenance."""
     if not isinstance(spec, dict):
         raise ValueError("Specification must be a JSON object")
     extra_top = set(spec.keys()) - {"operating_envelope", "items"}
@@ -244,10 +255,12 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("operating_envelope: 'prohibited_environments' is valid only inside 'rated'")
     default_envs = _norm_tags(default_op.get("environments"), "operating_envelope.environments")
 
+    resolved_base = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
     seen_ids: set[str] = set()
     item_results = []
     allowed_item_keys = {
         "id", "part_number", "description", "datasheet_source", "source_type", "verified",
+        "evidence_file", "evidence_sha256",
         "override_environments", "operating", "rated", "margin_required", "warn_headroom",
         "derating_factor", "derating_curve",
     }
@@ -265,7 +278,8 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"Duplicate item id: {cid!r}")
         seen_ids.add(cid)
 
-        statuses: list[str] = ["PASS"]
+        num_statuses: list[str] = ["PASS"]
+        prov_statuses: list[str] = ["PASS"]
         reasons: list[str] = []
 
         verified = item.get("verified")
@@ -273,20 +287,26 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{cid}.verified must be a JSON boolean (true/false)")
         source = item.get("datasheet_source")
         if verified is not True:
-            statuses.append("INCONCLUSIVE")
+            prov_statuses.append("INCONCLUSIVE")
             reasons.append("COTS item is not marked verified=true against primary datasheet.")
         if not isinstance(source, str) or not source.strip():
-            statuses.append("INCONCLUSIVE")
+            prov_statuses.append("INCONCLUSIVE")
             reasons.append("Missing non-empty 'datasheet_source' reference.")
 
         source_type_norm: str | None = None
-        if "source_type" in item and item["source_type"] is not None:
+        if "source_type" not in item or item["source_type"] is None:
+            prov_statuses.append("INCONCLUSIVE")
+            reasons.append(
+                "Missing 'source_type': declare an authoritative primary source "
+                f"({', '.join(sorted(AUTHORITATIVE_SOURCE_TYPES))})."
+            )
+        else:
             st_raw = item["source_type"]
             if not isinstance(st_raw, str) or not st_raw.strip():
                 raise ValueError(f"{cid}.source_type must be a non-empty string")
             source_type_norm = st_raw.strip().lower()
             if source_type_norm in NON_AUTHORITATIVE_SOURCE_TYPES:
-                statuses.append("INCONCLUSIVE")
+                prov_statuses.append("INCONCLUSIVE")
                 reasons.append(
                     f"Non-authoritative source_type '{source_type_norm}': primary manufacturer datasheet or OEM drawing required."
                 )
@@ -294,6 +314,53 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError(
                     f"{cid}.source_type {st_raw!r} invalid; expected one of "
                     f"{sorted(AUTHORITATIVE_SOURCE_TYPES | NON_AUTHORITATIVE_SOURCE_TYPES)}"
+                )
+
+        ev_file = item.get("evidence_file")
+        ev_sha = item.get("evidence_sha256")
+        if ev_sha is not None and ev_file is None:
+            raise ValueError(f"{cid}.evidence_sha256 requires 'evidence_file'")
+        if ev_file is not None and (not isinstance(ev_file, str) or not ev_file.strip()):
+            raise ValueError(f"{cid}.evidence_file must be a non-empty string")
+        if ev_sha is not None and (not isinstance(ev_sha, str) or not SHA256_RE.fullmatch(ev_sha.strip())):
+            raise ValueError(f"{cid}.evidence_sha256 must be a 64-character hex SHA-256 digest")
+
+        base_provenance_ok = (
+            verified is True
+            and isinstance(source, str)
+            and bool(source.strip())
+            and source_type_norm in AUTHORITATIVE_SOURCE_TYPES
+        )
+        evidence_status = "unverified"
+        actual_sha: str | None = None
+        if ev_file is not None:
+            ev_path = Path(ev_file.strip())
+            full_ev = ev_path if ev_path.is_absolute() else (resolved_base / ev_path)
+            if ev_sha is None:
+                prov_statuses.append("INCONCLUSIVE")
+                reasons.append(
+                    f"evidence_file '{ev_file.strip()}' requires 'evidence_sha256' to pin the exact datasheet revision."
+                )
+            elif not full_ev.is_file():
+                prov_statuses.append("INCONCLUSIVE")
+                reasons.append(f"evidence_file not found on disk: {ev_file.strip()}")
+            else:
+                actual_sha = hashlib.sha256(full_ev.read_bytes()).hexdigest()
+                if actual_sha != ev_sha.strip().lower():
+                    evidence_status = "hash_mismatch"
+                    prov_statuses.append("FAIL")
+                    reasons.append(
+                        f"evidence_file '{ev_file.strip()}' SHA-256 mismatch: expected {ev_sha.strip().lower()}, "
+                        f"actual {actual_sha}."
+                    )
+                elif base_provenance_ok:
+                    evidence_status = "artifact_hashed"
+        elif base_provenance_ok:
+            evidence_status = "self_attested"
+            if require_evidence_files:
+                prov_statuses.append("INCONCLUSIVE")
+                reasons.append(
+                    "--require-evidence-files active: item is only self_attested without a SHA-256 pinned evidence_file."
                 )
 
         override_envs = False
@@ -328,7 +395,7 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
 
         rated_raw = item.get("rated")
         if not isinstance(rated_raw, dict):
-            statuses.append("INCONCLUSIVE")
+            num_statuses.append("INCONCLUSIVE")
             reasons.append("Missing 'rated' datasheet limits object.")
             rated_raw = {}
 
@@ -374,12 +441,12 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
         for (qty, bound), (op_unit, op_val) in sorted(op_channels.items()):
             key_str = f"{qty}_{bound}_{op_unit}"
             if (qty, bound) not in rated_channels:
-                statuses.append("INCONCLUSIVE")
+                num_statuses.append("INCONCLUSIVE")
                 reasons.append(f"Missing datasheet rating for operating parameter '{key_str}'.")
                 continue
             r_unit, r_val = rated_channels[(qty, bound)]
             if r_unit != op_unit:
-                statuses.append("FAIL")
+                num_statuses.append("FAIL")
                 reasons.append(
                     f"Unit mismatch for {qty}_{bound}: operating is '{op_unit}' vs rated '{r_unit}'."
                 )
@@ -418,7 +485,7 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                     )
                     if c_stat != "OK":
                         derating_blocked = True
-                        statuses.append(c_stat)
+                        num_statuses.append(c_stat)
                         if c_reason:
                             reasons.append(c_reason)
                     else:
@@ -459,7 +526,7 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                         if opp_headroom < 0:
                             ok = False
                             headroom = min(headroom, opp_headroom)
-                            statuses.append("FAIL")
+                            num_statuses.append("FAIL")
                             reasons.append(
                                 f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
                                 f"below rated minimum {float(opp_r + margin):.6g} {op_unit}."
@@ -469,7 +536,7 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
                         if opp_headroom < 0:
                             ok = False
                             headroom = min(headroom, opp_headroom)
-                            statuses.append("FAIL")
+                            num_statuses.append("FAIL")
                             reasons.append(
                                 f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
                                 f"above rated maximum {float(opp_r - margin):.6g} {op_unit}."
@@ -478,7 +545,7 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             if ok and warn_h > 0:
                 gov_headroom = headroom if opp_headroom is None else min(headroom, opp_headroom)
                 if 0 <= gov_headroom < warn_h:
-                    statuses.append("WARN")
+                    num_statuses.append("WARN")
                     reasons.append(
                         f"Marginal headroom on {key_str}: {float(gov_headroom):.6g} {op_unit} < "
                         f"warn_headroom {float(warn_h):.6g} {op_unit}."
@@ -496,7 +563,7 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
             checked_params.append(param_rec)
 
             if not ok and not any(key_str in r for r in reasons):
-                statuses.append("FAIL")
+                num_statuses.append("FAIL")
                 cmp_word = "below minimum" if bound == "min" else "above maximum"
                 reasons.append(
                     f"Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
@@ -510,39 +577,61 @@ def check_cots_envelope(spec: dict[str, Any]) -> dict[str, Any]:
         has_rated_envs = "environments" in rated_raw and rated_raw["environments"] is not None
         for env in sorted(op_envs):
             if env in prohib_envs:
-                statuses.append("FAIL")
+                num_statuses.append("FAIL")
                 reasons.append(f"Operating environment '{env}' is explicitly prohibited by datasheet.")
             elif not has_rated_envs:
-                statuses.append("INCONCLUSIVE")
+                num_statuses.append("INCONCLUSIVE")
                 reasons.append(f"Missing datasheet 'rated.environments' to verify required environment '{env}'.")
             elif env not in rated_envs:
-                statuses.append("FAIL")
+                num_statuses.append("FAIL")
                 reasons.append(f"Operating environment '{env}' is not in rated environments {sorted(rated_envs)}.")
 
         if not op_channels and not op_envs:
-            statuses.append("INCONCLUSIVE")
+            num_statuses.append("INCONCLUSIVE")
             reasons.append("No operating parameters or environments specified to verify.")
 
-        item_results.append({
+        num_st = _worst_status(num_statuses)
+        prov_st = _worst_status(prov_statuses)
+        item_rec: dict[str, Any] = {
             "id": cid,
             "part_number": item.get("part_number"),
-            "status": _worst_status(statuses),
+            "status": _worst_status([num_st, prov_st]),
+            "numeric_status": num_st,
+            "provenance_status": prov_st,
+            "evidence_status": evidence_status,
+            "human_transcription_check_required": True,
             "verified": bool(verified is True),
             "datasheet_source": source if isinstance(source, str) else None,
             "source_type": source_type_norm,
             "checked_parameters": checked_params,
             "reasons": reasons,
-        })
+        }
+        if ev_file is not None:
+            item_rec["evidence_file"] = ev_file.strip()
+        if actual_sha is not None:
+            item_rec["evidence_sha256_actual"] = actual_sha
+        item_results.append(item_rec)
 
     overall = _worst_status([r["status"] for r in item_results])
+    overall_num = _worst_status([r["numeric_status"] for r in item_results])
+    overall_prov = _worst_status([r["provenance_status"] for r in item_results])
     return {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
         "status": overall,
+        "numeric_status": overall_num,
+        "provenance_status": overall_prov,
+        "verification_boundary": VERIFICATION_BOUNDARY,
         "total_items": len(item_results),
         "failed_items": [r["id"] for r in item_results if r["status"] == "FAIL"],
         "unverified_items": [r["id"] for r in item_results if r["status"] == "INCONCLUSIVE"],
         "warn_items": [r["id"] for r in item_results if r["status"] == "WARN"],
+        "evidence_summary": {
+            "artifact_hashed": [r["id"] for r in item_results if r["evidence_status"] == "artifact_hashed"],
+            "self_attested": [r["id"] for r in item_results if r["evidence_status"] == "self_attested"],
+            "unverified": [r["id"] for r in item_results if r["evidence_status"] == "unverified"],
+            "hash_mismatch": [r["id"] for r in item_results if r["evidence_status"] == "hash_mismatch"],
+        },
         "items": item_results,
     }
 
@@ -557,12 +646,26 @@ def _self_test() -> int:
             "derating_factor": {"V_max_V": Decimal("0.8")},
         }],
     }
-    assert check_cots_envelope(ok_spec)["status"] == "PASS"
+    r_ok = check_cots_envelope(ok_spec)
+    assert r_ok["status"] == "PASS" and r_ok["numeric_status"] == "PASS"
+    assert r_ok["items"][0]["evidence_status"] == "self_attested"
+    r_req = check_cots_envelope(ok_spec, require_evidence_files=True)
+    assert r_req["status"] == "INCONCLUSIVE" and r_req["numeric_status"] == "PASS"
+
+    # Missing source_type fails closed (INCONCLUSIVE) while reporting numeric_status == PASS
+    missing_st = {
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{"id": "M1", "verified": True, "datasheet_source": "DS p.1", "rated": {"V_max_V": 24}}],
+    }
+    r_mst = check_cots_envelope(missing_st)
+    assert r_mst["status"] == "INCONCLUSIVE" and r_mst["numeric_status"] == "PASS"
+    assert r_mst["items"][0]["evidence_status"] == "unverified"
+
     # Piecewise derating curve mid-slope exact rational check
     curve_spec = {
         "operating_envelope": {"T_max_C": Decimal("97.5"), "P_watt_max_W": Decimal("5.0")},
         "items": [{
-            "id": "R1", "verified": True, "datasheet_source": "DS p.2",
+            "id": "R1", "verified": True, "datasheet_source": "DS p.2", "source_type": "primary_datasheet",
             "rated": {"T_max_C": 125, "P_watt_max_W": 10},
             "derating_curve": {"P_watt_max_W": {"x_param": "T_max_C", "points": [[25, 1], [70, 1], [125, 0]]}},
         }],
@@ -581,12 +684,12 @@ def _self_test() -> int:
     warn_spec = {
         "operating_envelope": {"T_max_K": 396},
         "items": [{
-            "id": "W1", "verified": True, "datasheet_source": "DS p.1",
+            "id": "W1", "verified": True, "datasheet_source": "DS p.1", "source_type": "primary_datasheet",
             "rated": {"T_max_K": 400}, "warn_headroom": {"T_K": 10},
         }],
     }
     assert check_cots_envelope(warn_spec)["status"] == "WARN"
-    print("OK: cots_envelope_check self-test passed (derating_curve, source_type, env union, warn_headroom).")
+    print("OK: cots_envelope_check self-test passed (numeric vs provenance split, source_type required, derating_curve, warn_headroom).")
     return 0
 
 
@@ -611,6 +714,12 @@ def main(argv: list[str] | None = None) -> int:
     want_json = "--json" in args_list
     p = _SilentArgParser(description="Fail-closed COTS operating-envelope audit.")
     p.add_argument("--input", required=True, help="JSON file with operating_envelope and items (or '-' for stdin)")
+    p.add_argument("--base-dir", default=None, help="Base directory for resolving relative evidence_file paths")
+    p.add_argument(
+        "--require-evidence-files",
+        action="store_true",
+        help="Fail closed (INCONCLUSIVE) unless every item pins a local evidence_file + matching evidence_sha256",
+    )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
@@ -620,9 +729,17 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
     try:
-        text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
+        if ns.input == "-":
+            text = sys.stdin.read()
+            base_dir = Path(ns.base_dir) if ns.base_dir else Path.cwd()
+        else:
+            in_path = Path(ns.input)
+            text = in_path.read_text(encoding="utf-8")
+            base_dir = Path(ns.base_dir) if ns.base_dir else in_path.resolve().parent
         raw = _loads_exact(text)
-        payload = check_cots_envelope(raw)
+        payload = check_cots_envelope(
+            raw, base_dir=base_dir, require_evidence_files=bool(ns.require_evidence_files)
+        )
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))
     except OSError as exc:
@@ -635,9 +752,15 @@ def main(argv: list[str] | None = None) -> int:
     if ns.json:
         print(json.dumps(payload, indent=2, allow_nan=False))
     else:
-        print(f"STATUS: {payload['status']} ({payload['total_items']} items)")
+        print(
+            f"STATUS: {payload['status']} (numeric={payload['numeric_status']}, "
+            f"provenance={payload['provenance_status']}, items={payload['total_items']})"
+        )
         for it in payload["items"]:
-            print(f"  - [{it['status']}] {it['id']} ({it.get('part_number') or 'no-pn'})")
+            print(
+                f"  - [{it['status']}] {it['id']} ({it.get('part_number') or 'no-pn'}) "
+                f"[numeric={it['numeric_status']}, evidence={it['evidence_status']}]"
+            )
             for r in it["reasons"]:
                 print(f"      * {r}")
     return EXIT_CODES[payload["status"]]

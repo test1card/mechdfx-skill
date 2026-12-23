@@ -18,6 +18,7 @@ Requires FreeCAD Part/Import (run with system python3 where FreeCAD is installed
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sys
@@ -215,7 +216,9 @@ def _emit_revision_artifacts(rev: str) -> None:
     is_rev_b = rev == "b"
     parts, meta = _build_revision(rev)
     step_name = "rev_b_fixed.step" if is_rev_b else "rev_a_defective.step"
-    _export_assembly(parts, OUT_DIR / step_name)
+    step_path = OUT_DIR / step_name
+    _export_assembly(parts, step_path)
+    step_sha256 = hashlib.sha256(step_path.read_bytes()).hexdigest()
 
     part_metrics: dict[str, dict[str, Any]] = {}
     by_pn: dict[str, dict[str, Any]] = {}
@@ -438,6 +441,9 @@ def _emit_revision_artifacts(rev: str) -> None:
 
     ssot_data = {
         "document_header": doc_header,
+        "source_artifacts": {
+            "cad_step": {"path": step_name, "sha256": step_sha256},
+        },
         "cad_parts": cad_parts,
         "bom_items": bom_items,
         "drawing_callouts": drawing_callouts,

@@ -16,7 +16,8 @@ Run `scripts/ssot_bom_check.py --input ssot.json --json` before every design fre
 | **Schematics / P&ID ↔ BOM** | **Yes** | Reference designators, exact P/Ns, aggregate designator count == BOM qty; items with `requires_designator: true` cannot be silently skipped |
 | **Assembly Manual ↔ BOM** | **Yes** (bidirectional) | Every torque-controlled BOM item matches `assembly_torques` (qty, torque, optional `lube_or_locker_pn` present in BOM, friction condition / `K`) and vice versa |
 | **Baseline ↔ Current ECO** | **Yes** (`--baseline`) | Flags material, length, mass, status, or torque deltas under an unchanged P/N unless explicitly waived with `fff_interchangeable: true` + `fff_rationale` |
-| **Test Plan & Cost Sheet ↔ BOM** | **Human Gate 7 review** | Test channels, safety setpoints, and purchased/long-lead line items match the frozen baseline |
+| **Source Artifact Digests** | **Yes** (`source_artifacts`) | Optional SHA-256 verification of local STEP, PDF drawing, BOM, or schematic files (`--require-source-artifacts`, `--base-dir`); separates `tabular_consistency_status` from `provenance_status` (`artifact_hashed` vs `unpinned_json_only`) |
+| **Test Plan & Cost Sheet ↔ BOM** | **Human Gate 7 review** | Test channels, safety setpoints, purchased/long-lead line items, and faithful transcription from pinned PDF drawings/schematics match the frozen baseline |
 
 - **Part classification & bulk consumables (`ISO 7573:2008` Cl. 5; `ASME Y14.34-2013 R2024`):** classify
   every BOM item via `cad_status`:
@@ -29,6 +30,12 @@ Run `scripts/ssot_bom_check.py --input ssot.json --json` before every design fre
   - Keep **EBOM** (engineering product definition) conceptually distinct from shop-floor process supplies
     and fixtures (MBOM/tooling); if a threadlocker/grease affects mechanical preload or sealing, list it
     explicitly in the BOM and link via `lube_or_locker_pn`.
+- **Tabular consistency vs source provenance boundary:** `ssot_bom_check.py` explicitly separates
+  **`tabular_consistency_status`** (internal 1:1 agreement across JSON tables) from
+  **`provenance_status`** (`artifact_hashed`, `unpinned_json_only`, `missing_artifact`, `hash_mismatch`).
+  Consistent JSON tables alone (`unpinned_json_only`) do **not** guarantee faithfulness to the underlying
+  drawing or STEP file — pin local files via `source_artifacts` (`path` + `sha256`, enforced with
+  `--require-source-artifacts`) and verify drawing/schematic transcription manually at release review.
 - **Document header metadata (`ISO 7200:2004` Table 1):** optional `document_header` records identification
   metadata. Under `ISO 7200:2004` Table 1, **Legal owner**, **Identification number**, **Date of issue**,
   and **Sheet/segment number** are mandatory, while **Revision index** is optional (8 mandatory fields total

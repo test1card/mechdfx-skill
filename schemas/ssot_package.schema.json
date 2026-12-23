@@ -11,6 +11,19 @@
       "type": ["object", "null"],
       "additionalProperties": { "type": "string", "minLength": 1 }
     },
+    "source_artifacts": {
+      "type": ["object", "null"],
+      "minProperties": 1,
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+        }
+      }
+    },
     "mass_rel_tol": { "type": "number", "minimum": 0 },
     "mass_abs_tol_kg": { "type": "number", "minimum": 0 },
     "mass_rollup_rel_tol": { "type": "number", "minimum": 0 },

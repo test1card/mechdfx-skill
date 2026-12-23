@@ -32,6 +32,13 @@
             ]
           },
           "verified": { "type": "boolean" },
+          "evidence_file": { "type": ["string", "null"], "minLength": 1 },
+          "evidence_sha256": {
+            "oneOf": [
+              { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+              { "type": "null" }
+            ]
+          },
           "override_environments": { "type": "boolean" },
           "operating": { "$ref": "#/$defs/operating_block" },
           "rated": { "$ref": "#/$defs/rated_block" },

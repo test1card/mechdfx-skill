@@ -3,6 +3,8 @@
 An NDA-free, domain-neutral parametric mechanical assembly (`generate_example.py`) demonstrating
 why **static 0-collision CAD is insufficient** for shop-floor release.
 
+![Rev A vs Rev B 3D DfX Gate Audit](../../assets/rev_a_vs_rev_b_demo.gif)
+
 - **Directly derived from the 12 modeled 3D STEP solids:** all part masses (`shape.Volume × ρ`), 3D
   centers of gravity (`shape.CenterOfMass`), part and fastener counts (`6` true ISO 4762 `SHCS-M6x20`
   bolts with `20.0 mm` under-head shanks engaging `8.0 mm` into `12.0 mm` blind M6 tap holes in
@@ -15,11 +17,13 @@ why **static 0-collision CAD is insufficient** for shop-floor release.
   COTS RTD ratings, and FFF-compliant Rev B part numbers (`FLG-BASE-02`, `COV-BOT-02`, `SHD-OUT-02`,
   `CAR-INN-02`, `SEAT-RNG-02` for non-interchangeable geometry changes; unchanged `BALL-D18` and
   `SHCS-M6x20` retain their P/Ns).
-- **SSOT classification & reference-designation convention:** the package declares
-  `designation_standard: "ASME Y14.44"` (`RT1` for the `unmodeled_discrete` RTD; projects governed
-  by `IEC 81346-2:2026` would use `-BT1` consistently across schematic and BOM). Threadlocker
+- **SSOT classification, SHA-256 artifact pinning & reference-designation convention:** the package
+  declares `designation_standard: "ASME Y14.44"` (`RT1` for the `unmodeled_discrete` RTD; projects
+  governed by `IEC 81346-2:2026` would use `-BT1` consistently across schematic and BOM). Threadlocker
   `TLK-MED-243` is tracked separately as a `bulk_consumable` (`qty: "AR"`, `uom: "mL"`) linked from
-  `assembly_torques[0].lube_or_locker_pn`.
+  `assembly_torques[0].lube_or_locker_pn`. Both `rev_a_ssot.json` and `rev_b_ssot.json` embed the
+  computed SHA-256 digest of their companion `.step` file under `source_artifacts.cad_step`
+  (verifiable via `--require-source-artifacts`).
 
 ## Seeded defects in Rev A (`CONCEPT / DRAFT`) vs fixes in Rev B (`RELEASE-CANDIDATE`)
 
@@ -56,10 +60,12 @@ python3 scripts/cad_dfa_audit.py --step examples/flanged-housing-dfa/rev_b_fixed
                                  --plan examples/flanged-housing-dfa/assembly_plan.json
 ```
 
-To regenerate both STEP assemblies and all JSON files (requires FreeCAD):
+To regenerate both STEP assemblies and all JSON files (requires FreeCAD), or re-render the 3D demo
+GIF (requires FreeCAD, ParaView `pvpython`, Pillow, and `ffmpeg`):
 
 ```bash
 python3 examples/flanged-housing-dfa/generate_example.py
+python3 examples/flanged-housing-dfa/render_demo_gif.py
 ```
 
 ## Release-maturity boundary

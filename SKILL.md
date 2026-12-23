@@ -15,7 +15,7 @@ compatibility: >-
   Python 3.10+ stdlib; optional FreeCAD Part or build123d/OCP for 3D STEP
   audits; runs offline.
 metadata:
-  version: "0.2.1"
+  version: "0.3.0"
 ---
 
 # Mechanical Design & DfX — practical engineering playbook
@@ -45,8 +45,8 @@ Static "0-collision in final state" checks and prose checklists routinely ship u
    - `scripts/tolerance_bearing_check.py` — exact-rational worst-case wall/chamfer bearing land, conforming projected bearing + lug tear-out (`e/D`, AISC §J3.11), DIN 2197-1 blind-tap wall/runout/venting, O-ring squeeze/fill/stretch/swell/pressure-extrusion gate, and bolt torque (`ISO 6789-1` error, `T_prev`, `F_loss`, VDI 2230 separated-friction von Mises).
    - `scripts/ergonomics_check.py` — mass/lift + rated WLL/sling-angle verification, overhead/horizontal third-hand gate, bench CoG tilt (`10°`) & overturning stability, and symmetric jack-screw / rated aid disassembly check.
    - `scripts/dfm_inspection_check.py` — `ISO 14253-1:2017` (`1.65·u_c`) vs conservative `U` metrology guard banding + `TUR`, pocket corner clearance & `L³/D⁴` cantilever deflection, and sheet-metal bend/flange/hole/PEM edge rules.
-   - `scripts/cots_envelope_check.py` — fails closed on unverified or non-authoritative `source_type` items, enforces unioned operating environments, exact-`Fraction` piecewise `derating_curve`, and `warn_headroom` (`exit 3`).
-   - `scripts/ssot_bom_check.py` — 1:1 CAD↔BOM↔drawing↔schematic↔torque reconciliation with `cad_status` (`modeled`/`unmodeled_discrete`/`bulk_consumable` `"AR"`), tight mass rollups, `lube_or_locker_pn`, and `--baseline` FFF ECO delta checks.
+   - `scripts/cots_envelope_check.py` — separates `numeric_status` from `provenance_status`/`evidence_status` (`artifact_hashed`/`self_attested`/`unverified`/`hash_mismatch`), requires authoritative `source_type`, verifies optional SHA-256 `evidence_file` pinning (`--require-evidence-files`), enforces unioned environments, exact-`Fraction` piecewise `derating_curve`, and `warn_headroom` (`exit 3`).
+   - `scripts/ssot_bom_check.py` — 1:1 CAD↔BOM↔drawing↔schematic↔torque reconciliation separating `tabular_consistency_status` from `provenance_status` via optional SHA-256 `source_artifacts` pinning (`--require-source-artifacts`), `cad_status` (`modeled`/`unmodeled_discrete`/`bulk_consumable` `"AR"`), tight mass rollups, `lube_or_locker_pn`, and `--baseline` FFF ECO delta checks.
    - `scripts/run_skill_evals.py` — validates `evals/prompts.json` and `evals/trigger_prompts.json`, emits prompts, and runs stdlib offline paired scoring (`--score`, `--compare`, `--score-triggers`).
 2. **Human & shop-floor engineering gates (explicitly escalated — never auto-closed by an agent):**
    - **Load, safety & regulatory basis:** governing load cases, safety factors, Hertzian/non-conforming contact checks (`FEMis`), hazard-specific risk assessment, and applicable codes.
@@ -89,7 +89,7 @@ Load a reference file on demand when its gate is active.
 - **Bearing land, tear-out & O-rings:** verify `w_eff = t_min - c_in_max - c_out_max > 0`, projected stress `F / A_proj`, lug `e/D >= 1.2` (`< 1.5` warn) + AISC §J3.11 tear-out, and O-ring worst-case squeeze/fill including stretch, thermal/swell, and fail-closed pressure extrusion limits.
 - **Bolts & blind taps:** verify torque inside calibrated tool window with ISO 6789-1 error, `T_prev`, and `F_loss` against both proof/VDI 2230 combined yield and minimum clamp; blind taps include drill-point cone + DIN 2197-1 chamfer + chip clearance, wall `>= max(1.5 mm, 0.5·D)`, and venting in sealed cavities.
 - **Handling, stability & metrology:** verify hoist WLL/sling angles (`eyebolt_fixed` axial/45° rules), `>= 10°` bench tilt in every service state, `>= 2` symmetric jack screws, and `ISO 14253-1:2017` guard bands + `TUR >= 4:1` (never inspect `<= ±0.02 mm` with calipers).
-- **COTS, safety & SSOT:** unverified or non-authoritative COTS sources fail closed (`exit 1`); E-stop is Stop Category 0 or 1 only (never 2); non-interchangeable post-release geometry changes require new part numbers (`--baseline`).
+- **COTS, safety & SSOT:** missing or non-authoritative COTS `source_type` fails closed (`exit 1`); calculators verify arithmetic/tabular consistency and optional SHA-256 file digests, while humans verify source PDF/drawing transcription; E-stop is Stop Category 0 or 1 only (never 2); non-interchangeable post-release geometry changes require new part numbers (`--baseline`).
 
 ## Failure triage (symptom → cause → decisive check → fix)
 

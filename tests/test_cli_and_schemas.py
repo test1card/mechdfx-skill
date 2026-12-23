@@ -159,17 +159,22 @@ def test_unified_cli_usage_error_and_json_envelope(script, expected_check, tmp_p
 def test_stdin_input_and_plan_parity():
     # All 5 tabular scripts accept --input -
     stdin_fixtures = [
-        ("tolerance_bearing_check.py", (EX_DIR / "rev_b_tolerance.json").read_text(encoding="utf-8")),
-        ("ergonomics_check.py", (EX_DIR / "rev_b_ergonomics.json").read_text(encoding="utf-8")),
-        ("cots_envelope_check.py", (EX_DIR / "rev_b_cots.json").read_text(encoding="utf-8")),
-        ("ssot_bom_check.py", (EX_DIR / "rev_b_ssot.json").read_text(encoding="utf-8")),
+        ("tolerance_bearing_check.py", ["--input", "-", "--json"], (EX_DIR / "rev_b_tolerance.json").read_text(encoding="utf-8")),
+        ("ergonomics_check.py", ["--input", "-", "--json"], (EX_DIR / "rev_b_ergonomics.json").read_text(encoding="utf-8")),
+        ("cots_envelope_check.py", ["--input", "-", "--json"], (EX_DIR / "rev_b_cots.json").read_text(encoding="utf-8")),
+        (
+            "ssot_bom_check.py",
+            ["--input", "-", "--base-dir", str(EX_DIR), "--json"],
+            (EX_DIR / "rev_b_ssot.json").read_text(encoding="utf-8"),
+        ),
         (
             "dfm_inspection_check.py",
+            ["--input", "-", "--json"],
             json.dumps({"checks": [{"type": "metrology_guardband", "lsl": 9.98, "usl": 10.02, "u_expanded": 0.005}]}),
         ),
     ]
-    for script, text in stdin_fixtures:
-        proc = _run(script, ["--input", "-", "--json"], stdin_text=text)
+    for script, args, text in stdin_fixtures:
+        proc = _run(script, args, stdin_text=text)
         assert proc.returncode == 0, (script, proc.returncode, proc.stdout, proc.stderr)
         payload = json.loads(proc.stdout)
         assert payload["schema_version"] == "1.0" and payload["status"] == "PASS"

@@ -39,10 +39,20 @@ Never treat wiring or tubing as weightless 1D lines added "after machining":
 Audit every bought-in item (sensors, seals, adhesives, lubricants, relays, connectors, valves, PSUs)
 against the actual operating envelope (`[T, P, V, I, W, environments]`):
 
-- **Fail-closed verification & provenance:**
-  - Cite **primary manufacturer documentation** (`manufacturer, doc ID, revision, table/page/curve`); set
-    `source_type` (`primary_datasheet`, `oem_drawing`, `manufacturer_certificate`, `test_report`) — secondary
-    `distributor_summary` / `catalog_listing` / `estimate` items fail closed as `INCONCLUSIVE` (`exit 1`).
+- **Fail-closed verification & separated numeric vs provenance status:**
+  - `cots_envelope_check.py` reports **`numeric_status`** (limit arithmetic) separately from
+    **`provenance_status`** and per-item **`evidence_status`** (`artifact_hashed`, `self_attested`,
+    `unverified`, `hash_mismatch`).
+  - Cite **primary manufacturer documentation** (`manufacturer, doc ID, revision, table/page/curve`) and
+    set **`source_type` explicitly** (`primary_datasheet`, `oem_drawing`, `manufacturer_certificate`,
+    `test_report`) — omitting `source_type` or citing secondary `distributor_summary` / `catalog_listing`
+    / `estimate` items fails closed as `INCONCLUSIVE` (`exit 1`, `evidence_status: "unverified"`).
+  - **SHA-256 artifact pinning & human transcription boundary:** bind local datasheet files with
+    `evidence_file` + `evidence_sha256` (verified against actual file bytes; enforce across every item via
+    `--require-evidence-files` and `--base-dir`). Without file hashes, `verified: true` +
+    `primary_datasheet` is labeled **`self_attested`** (`human_transcription_check_required: true`) —
+    calculator `PASS` verifies arithmetic and optional file hashes, **never** that JSON values were
+    transcribed accurately from the actual PDF.
   - Operating values must lie within `[rated_min + margin, eff_rated_max - margin]`. Item-level
     `operating.environments` **unions** with global `operating_envelope.environments` by default (never
     silently overwrites unless `override_environments: true` is declared).

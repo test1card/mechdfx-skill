@@ -24,12 +24,12 @@
     {
       "file": "references/routing-cots-safety.md",
       "title": "Gate 6 — Routing, COTS Operating Envelopes & Safety State Machine",
-      "lines": 104
+      "lines": 114
     },
     {
       "file": "references/ssot-release-governance.md",
       "title": "Gate 7 — SSOT, Configuration Control & Release Governance",
-      "lines": 106
+      "lines": 113
     },
     {
       "file": "references/tool-and-fastener-access.md",

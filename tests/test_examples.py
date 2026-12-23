@@ -99,9 +99,16 @@ def test_rev_b_passes_all_four_stdlib_gates_and_fff_baseline():
 
     rc_base, base_payload = _run_json(
         "ssot_bom_check.py",
-        ["--input", str(EX_DIR / "rev_b_ssot.json"), "--baseline", str(EX_DIR / "rev_a_ssot.json")],
+        [
+            "--input", str(EX_DIR / "rev_b_ssot.json"),
+            "--baseline", str(EX_DIR / "rev_a_ssot.json"),
+            "--require-source-artifacts",
+        ],
     )
     assert rc_base == 0 and base_payload["status"] == "PASS"
+    assert base_payload["tabular_consistency_status"] == "PASS"
+    assert base_payload["provenance_status"] == "artifact_hashed"
+    assert base_payload["verified_source_artifacts"]["cad_step"]["status"] == "verified"
     assert "fff_baseline_delta" in base_payload["checked_sections"]
     assert base_payload["unquantified_ar_items"] == ["TLK-MED-243"]
 

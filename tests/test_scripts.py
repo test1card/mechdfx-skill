@@ -1063,25 +1063,58 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     assert r_union["status"] == "FAIL"
 
     # override_environments=True allows intentional replacement; string "true" raises ValueError
-    assert cec.check_cots_envelope({
+    r_ovr = cec.check_cots_envelope({
         "operating_envelope": {"environments": ["vacuum", "oil_mist"]},
         "items": [{
-            "id": "S1", "verified": True, "datasheet_source": "DS",
+            "id": "S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
             "override_environments": True,
             "operating": {"environments": ["vibration"]},
             "rated": {"environments": ["vibration"]},
         }],
-    })["status"] == "PASS"
+    })
+    assert r_ovr["status"] == "PASS" and r_ovr["numeric_status"] == "PASS"
+    assert r_ovr["items"][0]["evidence_status"] == "self_attested"
+
+    # Missing source_type fails closed (INCONCLUSIVE) while explicitly preserving numeric_status == PASS!
+    r_nost = cec.check_cots_envelope({
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{"id": "NS1", "verified": True, "datasheet_source": "DS", "rated": {"V_max_V": 24}}],
+    })
+    assert r_nost["status"] == "INCONCLUSIVE" and r_nost["numeric_status"] == "PASS"
+    assert r_nost["provenance_status"] == "INCONCLUSIVE"
+    assert r_nost["evidence_summary"]["unverified"] == ["NS1"]
+
+    # Local evidence_file + SHA-256 verification (artifact_hashed vs hash_mismatch vs --require-evidence-files)
+    import hashlib as _hl
+    ds_file = tmp_path / "rtd_datasheet.txt"
+    ds_file.write_text("Manufacturer RTD Datasheet Rev 4: 200 K .. 450 K\n", encoding="utf-8")
+    ds_sha = _hl.sha256(ds_file.read_bytes()).hexdigest()
+    ev_spec = {
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{
+            "id": "EV1", "verified": True, "datasheet_source": "DS Rev 4", "source_type": "primary_datasheet",
+            "evidence_file": ds_file.name, "evidence_sha256": ds_sha,
+            "rated": {"V_max_V": 24},
+        }],
+    }
+    r_ev = cec.check_cots_envelope(ev_spec, base_dir=tmp_path, require_evidence_files=True)
+    assert r_ev["status"] == "PASS" and r_ev["evidence_summary"]["artifact_hashed"] == ["EV1"]
+    ev_bad = json.loads(json.dumps(ev_spec))
+    ev_bad["items"][0]["evidence_sha256"] = "0" * 64
+    r_bad_sha = cec.check_cots_envelope(ev_bad, base_dir=tmp_path)
+    assert r_bad_sha["status"] == "FAIL" and r_bad_sha["numeric_status"] == "PASS"
+    assert r_bad_sha["evidence_summary"]["hash_mismatch"] == ["EV1"]
+
     with pytest.raises(ValueError):
         cec.check_cots_envelope({
             "operating_envelope": {"environments": ["vacuum"]},
-            "items": [{"id": "S1", "verified": True, "datasheet_source": "DS", "override_environments": "true", "rated": {"environments": ["vacuum"]}}],
+            "items": [{"id": "S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "override_environments": "true", "rated": {"environments": ["vacuum"]}}],
         })
     # Misplaced prohibited_environments in operating_envelope raises ValueError
     with pytest.raises(ValueError):
         cec.check_cots_envelope({
             "operating_envelope": {"prohibited_environments": ["water"]},
-            "items": [{"id": "S1", "verified": True, "datasheet_source": "DS", "rated": {}}],
+            "items": [{"id": "S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {}}],
         })
 
     # source_type: distributor_summary -> INCONCLUSIVE; primary_datasheet -> PASS; blog_post -> ValueError
@@ -1099,19 +1132,19 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     curve = {"P_max_W": {"x_param": "T_max_C", "points": [[25, 1], [70, 1], [125, 0]]}}
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": Decimal("97.5"), "P_max_W": 50},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
+        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
     })["status"] == "PASS"
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": Decimal("97.5"), "P_max_W": Decimal("50.0000000000000001")},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
+        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
     })["status"] == "FAIL"
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": 130, "P_max_W": 10},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "rated": {"T_max_C": 150, "P_max_W": 100}, "derating_curve": curve}],
+        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 150, "P_max_W": 100}, "derating_curve": curve}],
     })["status"] == "FAIL"
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": 10, "P_max_W": 10},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
+        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
     })["status"] == "INCONCLUSIVE"
 
     # warn_headroom -> exit 3 (WARN) + warn_items populated
@@ -1119,7 +1152,7 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     f_warn.write_text(json.dumps({
         "operating_envelope": {"T_max_K": 396},
         "items": [{
-            "id": "W1", "verified": True, "datasheet_source": "DS",
+            "id": "W1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
             "rated": {"T_max_K": 400}, "warn_headroom": {"T_K": 10},
         }],
     }), encoding="utf-8")
@@ -1127,7 +1160,7 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     assert p_w.returncode == 3 and json.loads(p_w.stdout)["warn_items"] == ["W1"]
 
 
-def test_ssot_tight_mass_cad_status_ar_drawing_material_designator_and_baseline_fff():
+def test_ssot_tight_mass_cad_status_ar_drawing_material_designator_and_baseline_fff(tmp_path):
     # Tight defaults catch 8.138 g vs 3.2 g bolt, 2 g vs 0 g washer, and 200 vs 201.5 kg rollup (0.75% > 0.5%)
     assert ssot.check_ssot_consistency({
         "cad_parts": [{"part_number": "B1", "qty": 1, "mass_each_kg": Decimal("0.008138")}],
@@ -1197,6 +1230,26 @@ def test_ssot_tight_mass_cad_status_ar_drawing_material_designator_and_baseline_
     bad_fff_bool["bom_items"][0]["fff_interchangeable"] = "true"
     with pytest.raises(ValueError):
         ssot.check_ssot_consistency(bad_fff_bool)
+
+    # Separated tabular_consistency_status vs source_artifacts SHA-256 provenance
+    assert r_ok["tabular_consistency_status"] == "PASS" and r_ok["provenance_status"] == "unpinned_json_only"
+    r_req = ssot.check_ssot_consistency(pkg, require_source_artifacts=True)
+    assert r_req["status"] == "INCONCLUSIVE" and r_req["tabular_consistency_status"] == "PASS"
+
+    import hashlib as _hl
+    drw = tmp_path / "drw.pdf"
+    drw.write_bytes(b"%PDF-1.4 mock drawing")
+    drw_sha = _hl.sha256(drw.read_bytes()).hexdigest()
+    pinned = json.loads(json.dumps(pkg, default=float), parse_float=Decimal)
+    pinned["source_artifacts"] = {"drawing_pdf": {"path": drw.name, "sha256": drw_sha}}
+    r_pin = ssot.check_ssot_consistency(pinned, base_dir=tmp_path, require_source_artifacts=True)
+    assert r_pin["status"] == "PASS" and r_pin["provenance_status"] == "artifact_hashed"
+
+    pinned_bad = json.loads(json.dumps(pinned, default=float), parse_float=Decimal)
+    pinned_bad["source_artifacts"]["drawing_pdf"]["sha256"] = "f" * 64
+    r_bad_pin = ssot.check_ssot_consistency(pinned_bad, base_dir=tmp_path)
+    assert r_bad_pin["status"] == "FAIL" and r_bad_pin["tabular_consistency_status"] == "PASS"
+    assert r_bad_pin["provenance_status"] == "hash_mismatch"
 
 
 def test_cad_v020_swept_union_fuse_multi_face_sphere_and_bop_validation():

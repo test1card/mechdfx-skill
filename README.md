@@ -9,6 +9,13 @@
 >   all COTS limits and safety states hold across every mode, and are CAD, BOM, schematics, and
 >   drawings 1:1 consistent?"*
 
+![Rev A vs Rev B 3D DfX Gate Audit — static 0-collision CAD vs +Z assembly sweep, gap(z), and 60 deg finite-width wrench arc](assets/rev_a_vs_rev_b_demo.gif)
+
+*Reproducible 3D demo rendered directly from the shipped STEP assemblies (`rev_a_defective.step` vs
+`rev_b_fixed.step`) via [`examples/flanged-housing-dfa/render_demo_gif.py`](examples/flanged-housing-dfa/render_demo_gif.py):
+both revisions pass static 0-collision checks, yet Rev A traps the cartridge behind an internal lip
+(`gap(z) = 0.70 mm`) and blocks the 60° wrench swing with a flange guard wall.*
+
 ---
 
 ## Why code gates instead of prose checklists
@@ -20,11 +27,15 @@ cannot be physically assembled, tightened, or operated. `mechdfx` separates:
    Python scripts (`scripts/`), Draft 2020-12 input contracts (`schemas/*.schema.json`), and OpenCASCADE
    3D STEP audits (`FreeCAD Part` or `OCP`/`nanocct`/`build123d`) supporting `--input -` / `--plan -`
    stdin and unified `--json` exit codes (`0` = `PASS`, `1` = `INCONCLUSIVE/UNVERIFIED`, `2` = `FAIL`,
-   `3` = `WARN`, `64` = `USAGE_ERROR`).
+   `3` = `WARN`, `64` = `USAGE_ERROR`). COTS and SSOT checkers explicitly separate **arithmetic/tabular
+   compliance** (`numeric_status` / `tabular_consistency_status`) from **evidence provenance**
+   (`provenance_status`, optional local SHA-256 file pinning via `--require-evidence-files` /
+   `--require-source-artifacts`).
 2. **Human & shop-floor engineering gates (explicitly escalated):** load/safety basis, non-conforming
-   Hertzian contact checks (`FEMis`), full task-specific ergonomic review, **Gate 0** OEM interface
-   verification against the actual delivered unit's drawing *before* CNC machining, test-plan/cost-sheet
-   alignment, and formal fabrication/release authority.
+   Hertzian contact checks (`FEMis`), full task-specific ergonomic review, **source transcription
+   verification** (confirming JSON/BOM numbers match primary PDF datasheets and controlled drawings),
+   **Gate 0** OEM interface verification against the actual delivered unit's drawing *before* CNC
+   machining, test-plan/cost-sheet alignment, and formal fabrication/release authority.
 
 Every reviewed package carries one consistent two-state status aligned with `FEMis`:
 - **`CONCEPT / DRAFT`** — exploratory CAD, any failing/warn/inconclusive deterministic gate, or unresolved
@@ -46,8 +57,8 @@ Every reviewed package carries one consistent two-state status aligned with `FEM
 | **3** | **Ergonomics, Weight & Third-Hand Handling** (configurable mass + rated WLL/sling-angle verification, overhead/horizontal third-hand guides, `10°` per-state CoG tilt & overturning stability, symmetric jack screws & rated aids) | [`references/ergonomics-handling.md`](references/ergonomics-handling.md), [`scripts/ergonomics_check.py`](scripts/ergonomics_check.py) |
 | **4** | **Load Path, Support Graph & Worst-Case Stack-Up** (grounded 3D support graph, `t_min - c_in - c_out > 0`, conforming projected `F / A_proj` & lug tear-out `e/D` / AISC §J3.11, step-invariant `gap(z)` with `stations`, ASME Rule #1 vs ISO 8015, O-ring squeeze/fill/stretch/extrusion) | [`references/load-path-gdt-stackup.md`](references/load-path-gdt-stackup.md), [`scripts/tolerance_bearing_check.py`](scripts/tolerance_bearing_check.py), [`scripts/cad_dfa_audit.py`](scripts/cad_dfa_audit.py) |
 | **5** | **DFM, Cost & Inspection** (`ISO 14253-1:2017` guard bands + `TUR >= 4:1`, `ISO 21920-1` roughness, pocket `L/D` & `L³/D⁴` deflection, turning reliefs, alloy-matched welding `ISO 5817`/`ISO 10042`/`ISO 13920`, sheet-metal/PEM, **Gate 0** OEM hold) | [`references/dfm-cost-inspection.md`](references/dfm-cost-inspection.md), [`scripts/dfm_inspection_check.py`](scripts/dfm_inspection_check.py) |
-| **6** | **Routing, COTS Envelopes & Safety State Machine** (inside-curve `R_min`, EMC `90°` crossings, whip restraint, fail-closed `primary_datasheet` COTS ratings + piecewise `derating_curve` + `warn_headroom`, 6-mode safety state table with E-stop Cat 0/1 only) | [`references/routing-cots-safety.md`](references/routing-cots-safety.md), [`scripts/cots_envelope_check.py`](scripts/cots_envelope_check.py) |
-| **7** | **SSOT & Release-Maturity Governance** (1:1 symmetric CAD↔BOM↔drawing↔schematic↔torque reconciliation, `cad_status`/`"AR"`, `--baseline` FFF ECO checks, VCRM `I/A/D/T`, honest pre-prototype `RELEASE-CANDIDATE` cap) | [`references/ssot-release-governance.md`](references/ssot-release-governance.md), [`scripts/ssot_bom_check.py`](scripts/ssot_bom_check.py) |
+| **6** | **Routing, COTS Envelopes & Safety State Machine** (inside-curve `R_min`, EMC `90°` crossings, whip restraint, mandatory `source_type` + separated `numeric_status`/`provenance_status` + SHA-256 `evidence_file` pinning + piecewise `derating_curve` + `warn_headroom`, 6-mode safety state table with E-stop Cat 0/1 only) | [`references/routing-cots-safety.md`](references/routing-cots-safety.md), [`scripts/cots_envelope_check.py`](scripts/cots_envelope_check.py) |
+| **7** | **SSOT & Release-Maturity Governance** (1:1 symmetric CAD↔BOM↔drawing↔schematic↔torque reconciliation, separated `tabular_consistency_status`/`provenance_status` + SHA-256 `source_artifacts` pinning, `cad_status`/`"AR"`, `--baseline` FFF ECO checks, VCRM `I/A/D/T`, honest pre-prototype `RELEASE-CANDIDATE` cap) | [`references/ssot-release-governance.md`](references/ssot-release-governance.md), [`scripts/ssot_bom_check.py`](scripts/ssot_bom_check.py) |
 
 ---
 

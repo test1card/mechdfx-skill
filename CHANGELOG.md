@@ -1,5 +1,40 @@
 # Changelog
 
+## [0.3.0] - 2026-12-24
+
+Separated arithmetic/tabular compliance from evidence provenance in COTS and SSOT checkers, added
+optional local SHA-256 artifact pinning, closed the omitted-`source_type` COTS loophole, and shipped
+a reproducible side-by-side 3D Rev A vs Rev B demo GIF.
+
+- **Separated numeric vs provenance status & SHA-256 pinning (`scripts/cots_envelope_check.py`, `schemas/cots_envelope.schema.json`):**
+  - **Breaking tightening:** omitting `source_type` on a COTS item now fails closed as `INCONCLUSIVE`
+    (`exit 1`, `evidence_status: "unverified"`) instead of passing silently; an authoritative
+    `source_type` (`primary_datasheet`, `oem_drawing`, `manufacturer_certificate`, `test_report`) is
+    required alongside `verified: true` and `datasheet_source`.
+  - Separated top-level and per-item `numeric_status` (arithmetic limit compliance) from
+    `provenance_status` / `evidence_status` (`artifact_hashed`, `self_attested`, `unverified`,
+    `hash_mismatch`), plus `evidence_summary`, `verification_boundary`, and
+    `human_transcription_check_required: true`.
+  - Added optional `evidence_file` + `evidence_sha256` local SHA-256 verification with `--base-dir`
+    and `--require-evidence-files` (fails closed on missing file or SHA-256 mismatch).
+- **Separated tabular consistency vs source provenance (`scripts/ssot_bom_check.py`, `schemas/ssot_package.schema.json`):**
+  - Separated `tabular_consistency_status` (1:1 agreement across JSON tables) from
+    `provenance_status` (`artifact_hashed`, `unpinned_json_only`, `missing_artifact`, `hash_mismatch`)
+    plus `verification_boundary` and `human_transcription_check_required: true`.
+  - Added optional `source_artifacts` (`role -> {path, sha256}`) local SHA-256 verification with
+    `--base-dir`, `--require-source-artifacts`, `verified_source_artifacts`, and
+    `diffs["source_artifacts"]`.
+  - Updated `examples/flanged-housing-dfa/generate_example.py` to embed real SHA-256 digests of
+    `rev_a_defective.step` and `rev_b_fixed.step` in `rev_a_ssot.json` / `rev_b_ssot.json`.
+- **Visual Rev A → Rev B 3D demo (`assets/rev_a_vs_rev_b_demo.gif`, `examples/flanged-housing-dfa/render_demo_gif.py`):**
+  - Added a reproducible 3D cutaway animation (FreeCAD + `pvpython` + Pillow + `ffmpeg`, `332 KiB`)
+    embedded in `README.md` and `examples/flanged-housing-dfa/README.md` showing static 0-collision
+    CAD failing both the `+Z` insertion sweep (`R=28 mm` internal lip, `gap(z) = 0.70 mm`) and the
+    60° finite-width wrench swing (`base_flange` guard wall) in Rev A vs passing cleanly in Rev B.
+- **Documentation & verification boundary (`SKILL.md`, `references/routing-cots-safety.md`, `references/ssot-release-governance.md`, `EVIDENCE.md`):**
+  - Explicitly documented that calculators verify arithmetic/tabular consistency and optional SHA-256
+    file digests, while human verification of source PDF/drawing transcription remains mandatory.
+
 ## [0.2.1] - 2026-12-24
 
 Post-review parity polish closing all remaining non-blocking observations from the 10-part `v0.2.0` audit:

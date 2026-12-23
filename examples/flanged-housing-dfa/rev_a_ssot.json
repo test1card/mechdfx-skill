@@ -7,6 +7,12 @@
     "lifecycle_state": "CONCEPT / DRAFT",
     "designation_standard": "ASME Y14.44"
   },
+  "source_artifacts": {
+    "cad_step": {
+      "path": "rev_a_defective.step",
+      "sha256": "f22043c5b839ecc4aa445df827c3b3757aab5aa9be7bf9335aba98a94ac668d7"
+    }
+  },
   "cad_parts": [
     {
       "part_number": "FLG-BASE-01",
