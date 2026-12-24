@@ -43,21 +43,20 @@ against the actual operating envelope (`[T, P, V, I, W, environments]`):
   - `cots_envelope_check.py` reports **`numeric_status`** (limit arithmetic) separately from
     **`provenance_status`** and per-item **`evidence_status`** (`artifact_hashed`, `self_attested`,
     `unverified`, `hash_mismatch`).
-  - Cite **primary manufacturer documentation** (`manufacturer, doc ID, revision, table/page/curve`) and
-    set **`source_type` explicitly** (`primary_datasheet`, `oem_drawing`, `manufacturer_certificate`,
-    `test_report`) — omitting `source_type` or citing secondary `distributor_summary` / `catalog_listing`
-    / `estimate` items fails closed as `INCONCLUSIVE` (`exit 1`, `evidence_status: "unverified"`).
-  - **SHA-256 artifact pinning & human transcription boundary:** bind local datasheet files with
-    `evidence_file` + `evidence_sha256` (verified against actual file bytes; enforce across every item via
-    `--require-evidence-files` and `--base-dir`). Without file hashes, `verified: true` +
-    `primary_datasheet` is labeled **`self_attested`** (`human_transcription_check_required: true`) —
-    calculator `PASS` verifies arithmetic and optional file hashes, **never** that JSON values were
-    transcribed accurately from the actual PDF.
-  - Operating values must lie within `[rated_min + margin, eff_rated_max - margin]`. Item-level
-    `operating.environments` **unions** with global `operating_envelope.environments` by default (never
-    silently overwrites unless `override_environments: true` is declared).
-  - Use optional `warn_headroom` (absolute per-channel headroom in exact units) to trigger `WARN` (`exit 3`)
-    for marginal passing items.
+  - Cite **primary manufacturer documentation** (`part_number`, `manufacturer, doc ID, revision, table/page/curve`)
+    and set **`source_type` explicitly** (`primary_datasheet`, `oem_drawing`, `manufacturer_certificate`,
+    `test_report`) — omitting `part_number` or `source_type` or citing secondary `distributor_summary` /
+    `catalog_listing` / `estimate` items fails closed as `INCONCLUSIVE` (`exit 1`, `evidence_status: "unverified"`).
+  - **SHA-256 artifact pinning, quote verification & default `WARN` on `self_attested`:** bind local datasheet
+    files with `evidence_file` + `evidence_sha256` + optional `evidence_quote` (exact substring verified inside
+    text sidecars; enforce across every item via `--require-evidence-files` and `--base-dir`). Without file
+    hashes, `verified: true` + `primary_datasheet` is labeled **`self_attested`** and emits **`WARN` (`exit 3`)**
+    by default (explicit opt-in `--allow-self-attested` required for `PASS`) — calculator `PASS` verifies
+    arithmetic, optional SHA-256 digests, and quote presence, **never** complete PDF transcription.
+  - **Multi-mode envelopes & asymmetric margins:** define `operating_modes` (`active_items` / `inactive_items`)
+    and per-item `rated` (active) vs `rated_survival` (unpowered/passive storage or bakeout). `margin_required`
+    and `warn_headroom` support both symmetric (`T_K`) and asymmetric (`T_min_K` / `T_max_K`) bounds; item-level
+    `operating.environments` **unions** with global environments by default (`override_environments: true` to replace).
 - **Derating & altitude clearance:**
   - Multiplicative scalar `derating_factor` and piecewise-linear **`derating_curve`** (`P/I/V(T)` with
     monotonic `x`, `f ∈ [0, 1]`, zero out-of-domain extrapolation; stacked conservatively as `r_val·df·f_curve`)
@@ -104,8 +103,11 @@ single conduit or shared pinch zone defeats redundancy! Reference `ISO 13849-1:2
 | **5. Fault / Power Loss** | Wire break, controller crash, outage, E-stop | Independent hardware trip path (contactor, brake, relief valve, thermal fuse) | N/A | De-energize OFF where safe; controlled stop, spring brake, or backup cooling where sudden loss increases hazard |
 | **6. Manual Reset** | Fault cleared & verified safe | Deliberate human reset only (reset ≠ restart; never auto-restart hazardous energy) | N/A | Latched in safe state until verified & restarted |
 
-- **Physical actuator traceability:** every safety cutoff or stop function MUST trace 1:1 to a real
-  energy-interrupting/controlling device on the schematic/P&ID — never a floating software flag.
+- **Physical actuator traceability & automated interlock check:** every safety cutoff or stop function MUST
+  trace 1:1 to a real energy-interrupting/controlling device on the schematic/P&ID — never a floating software
+  flag. Encode the safety matrix in `safety_interlocks` inside `scripts/cots_envelope_check.py` to verify
+  E-stop Cat `0`/`1`, `reset_initiates_restart: false`, `separate_from_estop`, startup permissives, and
+  non-empty `physical_actuator_id` deterministically.
 
 ## 4. Gate 6 sign-off checklist
 

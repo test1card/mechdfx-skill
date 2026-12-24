@@ -16,7 +16,7 @@ deflection before detailing deep cavities:
 | **Turning relief grooves & thread undercuts** | Ground/tight shoulders: **`ISO 18388:2016` / `DIN 509:2022-12`** (Forms E/F ground shoulders, G/H indexable inserts). Thread relief: **`ISO 4755:1983`** (external metric) / **`DIN 76-1:2025-10`** (external & internal metric) | Zero-radius internal shoulder under a ground bearing seat or thread stopping flush at a wall | Call out standard relief groove or thread undercut; verify mating chamfer clears corner |
 | **Deep holes & pockets** | Standard twist drill `L/D <= 6–8`; `> 10×D` needs peck/gun-drill; milled pocket depth `<= 4×` min width | Blind `M3` tap `25 mm` deep, or deep narrow slot unreachable by collet/holder | Step bore / counterbore from back, shorten engagement to `1.5–2×D`, or split housing |
 | **Thin walls (grouped by modulus `E`)** | Steels (`~200 GPa`): `>= 0.8–1.0 mm`; Al alloys (`~69 GPa`): `>= 1.0–1.5 mm` (`>= 2.0 mm` at `H/t > 10`); Polymers (`~1–3 GPa`): `>= 1.5–2.0 mm` | Tall `0.6 mm` Al rib that chatters, warps from residual stress, and tears under cutting loads | Thicken wall, add gussets/steps, or switch to stock tube/sheet metal |
-| **Setups & stock vs billet** | Target `1–2` setups (3-axis) unless 5-axis is justified; design around standard plate, tube OD×WT, bar stock, and catalog flanges | Hogging a `Ø200 × 150 mm` thin cylinder from billet (`92%` chips) or 6 compound-angle setups | Align features orthogonally, split bolted plates, or weld/bolt flanges onto stock tube (+`1–2 mm` skim allowance) |
+| **Setups & stock cleanup allowance** | Target `1–2` setups (3-axis) unless 5-axis is justified; design around standard plate, tube OD×WT, bar stock, and catalog flanges; verify `raw_stock_nom - stock_minus_tol - warp_allowance >= finished_max + machined_sides × min_skim_per_side` via `scripts/dfm_inspection_check.py stock-allowance` | Hogging a thin cylinder from billet (`92%` chips) OR calling `16.0 mm` raw plate for a `16.1 mm` finished thickness that cannot clean up | Align features orthogonally, step up to next standard bar/plate gauge, or weld/bolt flanges onto stock tube (+skim allowance) |
 
 ## 2. Welding, sheet metal & additive manufacturing (DfAM)
 
@@ -60,10 +60,10 @@ uncertainty `U`, the physical probe path, and the conformity decision rule (`scr
   - **Conservative `U`-guard-band (`g = U = k·u_c`, `k = 2`):** legacy `ISO 14253-1:1998/2013` /
     `ASME B89.7.3.1-2001 (R2019)` stringent acceptance / `JCGM 106:2012` `w = U` (~97.7% one-sided).
   - **Test Uncertainty Ratio (`TUR`):** target **`TUR = (USL − LSL) / (2·U) >= 4:1`** for two-sided
-    tolerances (one-sided limits such as flatness or `Ra max` use **`USL / U`**, never `(USL − 0)/(2·U)`).
-    This `4:1 TUR` / `PFA <= 2%` industrial benchmark traces to `ANSI/NCSL Z540.3-2006` (formally withdrawn
-    Oct 2020 in favor of `ISO/IEC 17025:2017` + `JCGM 106:2012`). **Never verify `<= ±0.02 mm` tolerances
-    with shop calipers (`U ≈ ±0.02–0.03 mm`).**
+    tolerances (one-sided upper `USL` or lower `LSL` limits use `limit / U`, with `metrology-guardband`
+    supporting both one-sided `usl` and one-sided `lsl`). This `4:1 TUR` / `PFA <= 2%` industrial benchmark
+    traces to `ANSI/NCSL Z540.3-2006` (formally withdrawn Oct 2020 in favor of `ISO/IEC 17025:2017` +
+    `JCGM 106:2012`). **Never verify `<= ±0.02 mm` tolerances with shop calipers (`U ≈ ±0.02–0.03 mm`).**
 - **Surface texture (`ISO 21920-1/-2/-3:2021` vs `ASME B46.1-2019`):**
   - Always declare the governing surface-texture standard on the drawing (never bare `Ra 1.6`).
   - **`ISO 21920-1:2021`** superseded `ISO 1302`, `ISO 4287`, and `ISO 4288` and changed the default

@@ -39,6 +39,7 @@ def test_examples_index_and_files_exist():
         "rev_b_ergonomics.json",
         "rev_a_cots.json",
         "rev_b_cots.json",
+        "rtd_wide_100_datasheet.txt",
         "rev_a_ssot.json",
         "rev_b_ssot.json",
     ):
@@ -88,14 +89,22 @@ def test_rev_a_fails_all_four_stdlib_gates():
 
 
 def test_rev_b_passes_all_four_stdlib_gates_and_fff_baseline():
-    for script, fname in (
-        ("tolerance_bearing_check.py", "rev_b_tolerance.json"),
-        ("ergonomics_check.py", "rev_b_ergonomics.json"),
-        ("cots_envelope_check.py", "rev_b_cots.json"),
-        ("ssot_bom_check.py", "rev_b_ssot.json"),
+    for script, args in (
+        ("tolerance_bearing_check.py", ["--input", str(EX_DIR / "rev_b_tolerance.json")]),
+        ("ergonomics_check.py", ["--input", str(EX_DIR / "rev_b_ergonomics.json")]),
+        ("cots_envelope_check.py", ["--input", str(EX_DIR / "rev_b_cots.json"), "--require-evidence-files"]),
     ):
-        rc, payload = _run_json(script, ["--input", str(EX_DIR / fname)])
+        rc, payload = _run_json(script, args)
         assert rc == 0 and payload["status"] == "PASS", (script, payload)
+        if script == "cots_envelope_check.py":
+            assert payload["provenance_status"] == "PASS"
+            assert payload["evidence_summary"]["artifact_hashed"] == ["SENS-T1"]
+            assert payload["items"][0]["evidence_quote_matched"] is True
+
+    # Non-initial revision B without --baseline MUST fail closed (INCONCLUSIVE, exit 1)
+    rc_nobase, nobase_payload = _run_json("ssot_bom_check.py", ["--input", str(EX_DIR / "rev_b_ssot.json")])
+    assert rc_nobase == 1 and nobase_payload["status"] == "INCONCLUSIVE"
+    assert any("baseline" in r.lower() for r in nobase_payload["inconclusive_reasons"])
 
     rc_base, base_payload = _run_json(
         "ssot_bom_check.py",

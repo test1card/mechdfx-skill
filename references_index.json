@@ -4,7 +4,7 @@
     {
       "file": "references/dfa-kinematics-service.md",
       "title": "Gate 1 — DFA: Assembly & Serviceability Kinematics",
-      "lines": 113
+      "lines": 115
     },
     {
       "file": "references/dfm-cost-inspection.md",
@@ -14,17 +14,17 @@
     {
       "file": "references/ergonomics-handling.md",
       "title": "Gate 3 — Ergonomics, Weight & \"Third-Hand\" Handling",
-      "lines": 108
+      "lines": 113
     },
     {
       "file": "references/load-path-gdt-stackup.md",
       "title": "Gate 4 — Load Path, Support Graph & Worst-Case Tolerance Stack-Up",
-      "lines": 125
+      "lines": 129
     },
     {
       "file": "references/routing-cots-safety.md",
       "title": "Gate 6 — Routing, COTS Operating Envelopes & Safety State Machine",
-      "lines": 114
+      "lines": 116
     },
     {
       "file": "references/ssot-release-governance.md",
@@ -34,7 +34,7 @@
     {
       "file": "references/tool-and-fastener-access.md",
       "title": "Gate 2 — Tool, Hand & Fastener Access",
-      "lines": 87
+      "lines": 93
     }
   ]
 }

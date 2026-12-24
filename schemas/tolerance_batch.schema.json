@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/test1card/mechdfx-skill/schemas/tolerance_batch.schema.json",
-  "title": "mechdfx Tolerance, Bearing, Blind-Tap, O-Ring & Bolt-Torque Batch Input",
+  "title": "mechdfx Tolerance, Bearing, Blind-Tap, O-Ring, Bolt-Torque, Spring-Stack & Pin-Locating Batch Input",
   "description": "Strict input contract for scripts/tolerance_bearing_check.py (--input).",
   "type": "object",
   "additionalProperties": false,
@@ -46,14 +46,18 @@
           {
             "type": "object",
             "additionalProperties": false,
-            "required": ["type", "part_thickness_min_mm", "drill_depth_max_mm", "nominal_dia_mm"],
+            "required": ["type", "part_thickness_min_mm", "nominal_dia_mm"],
             "properties": {
               "id": { "type": "string", "minLength": 1 },
               "type": { "const": "blind_tap" },
               "part_thickness_min_mm": { "type": "number", "exclusiveMinimum": 0 },
-              "drill_depth_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "drill_depth_max_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "drill_depth_min_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
               "nominal_dia_mm": { "type": "number", "exclusiveMinimum": 0 },
               "tap_drill_dia_mm": { "type": ["number", "null"] },
+              "insert_type": { "enum": ["none", "wire_sti", "key_locking"] },
+              "insert_outer_major_dia_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "boss_od_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
               "include_drill_point": { "type": "boolean" },
               "point_angle_deg": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
               "min_remaining_wall_mm": { "type": ["number", "null"] },
@@ -69,6 +73,16 @@
                 ]
               },
               "chip_clearance_mm": { "type": "number", "minimum": 0 },
+              "bolt_length_min_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "bolt_length_max_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "clamped_stack_min_mm": { "type": ["number", "null"], "minimum": 0 },
+              "clamped_stack_max_mm": { "type": ["number", "null"], "minimum": 0 },
+              "radial_center_to_edge_min_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "min_radial_wall_mm": { "type": ["number", "null"], "minimum": 0 },
+              "counterbore_or_washer_od_max_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "adjacent_fillet_or_weld_leg_mm": { "type": "number", "minimum": 0 },
+              "through_tap": { "type": "boolean" },
+              "backside_clearance_to_obstacle_mm": { "type": ["number", "null"], "minimum": 0 },
               "sealed_or_vacuum": { "type": "boolean" },
               "vented": { "type": "boolean" },
               "wall_only": { "type": "boolean" }
@@ -93,10 +107,10 @@
               "groove_width_max_mm": { "type": "number", "exclusiveMinimum": 0 },
               "extrusion_gap_max_mm": { "type": "number", "minimum": 0 },
               "groove_corner_radius_max_mm": { "type": "number", "minimum": 0 },
-              "corner_count": { "enum": [2, 4] },
+              "corner_count": { "enum": [0, 2, 4] },
               "top_edge_radius_max_mm": { "type": "number", "minimum": 0 },
               "draft_deg": { "type": "number", "minimum": 0, "exclusiveMaximum": 45 },
-              "gland_type": { "enum": ["face", "piston", "rod", "dovetail"] },
+              "gland_type": { "enum": ["face", "radial", "piston", "rod", "dovetail"] },
               "id_stretch_pct": { "type": "number", "exclusiveMinimum": -100 },
               "thermal_vol_change_pct": { "type": "number", "exclusiveMinimum": -100 },
               "fluid_swell_pct": { "type": "number", "minimum": 0 },
@@ -111,11 +125,53 @@
           {
             "type": "object",
             "additionalProperties": false,
-            "required": ["type", "nominal_dia_mm", "tool_min_nm", "tool_max_nm"],
+            "required": ["type", "tool_min_nm", "tool_max_nm"],
+            "allOf": [
+              {
+                "oneOf": [
+                  {
+                    "required": ["torque_nm"],
+                    "properties": { "torque_nm": { "type": "number", "exclusiveMinimum": 0 } },
+                    "not": {
+                      "required": ["target_preload_n"],
+                      "properties": { "target_preload_n": { "type": "number" } }
+                    }
+                  },
+                  {
+                    "required": ["target_preload_n"],
+                    "properties": { "target_preload_n": { "type": "number", "exclusiveMinimum": 0 } },
+                    "not": {
+                      "required": ["torque_nm"],
+                      "properties": { "torque_nm": { "type": "number" } }
+                    }
+                  }
+                ]
+              },
+              {
+                "not": {
+                  "required": ["proof_strength_mpa", "yield_strength_mpa"],
+                  "properties": {
+                    "proof_strength_mpa": { "type": "number" },
+                    "yield_strength_mpa": { "type": "number" }
+                  }
+                }
+              }
+            ],
             "properties": {
               "id": { "type": "string", "minLength": 1 },
               "type": { "const": "bolt_torque" },
-              "nominal_dia_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "nominal_dia_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "iso_metric_preset": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6",
+                      "M8", "M10", "M12", "M14", "M16", "M20", "M24"
+                    ]
+                  },
+                  { "type": "null" }
+                ]
+              },
               "tool_min_nm": { "type": "number", "minimum": 0 },
               "tool_max_nm": { "type": "number", "exclusiveMinimum": 0 },
               "torque_nm": { "type": ["number", "null"] },
@@ -133,6 +189,10 @@
               "yield_strength_mpa": { "type": ["number", "null"] },
               "max_proof_utilization": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
               "min_required_preload_n": { "type": ["number", "null"] },
+              "max_allowed_preload_n": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "head_bearing_od_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "hole_or_spring_id_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "allowable_surface_pressure_mpa": { "type": ["number", "null"], "exclusiveMinimum": 0 },
               "tool_range_only": { "type": "boolean" },
               "mu_thread_min": { "type": ["number", "null"] },
               "mu_thread_max": { "type": ["number", "null"] },
@@ -142,6 +202,101 @@
               "d2_mm": { "type": ["number", "null"] },
               "d_km_mm": { "type": ["number", "null"] },
               "d0_mm": { "type": ["number", "null"] }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "fastener_and_spring_stack" },
+              "catalog_standard": {
+                "oneOf": [{ "enum": ["ISO_4762", "DIN_2093"] }, { "type": "null" }]
+              },
+              "iso_metric_size": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "M1.6", "M2", "M2.5", "M3", "M4", "M5", "M6",
+                      "M8", "M10", "M12", "M14", "M16", "M20", "M24"
+                    ]
+                  },
+                  { "type": "null" }
+                ]
+              },
+              "bolt_length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "cad_head_height_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "cad_head_dia_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "din_2093_series": {
+                "oneOf": [{ "enum": ["A", "B", "C", "a", "b", "c"] }, { "type": "null" }]
+              },
+              "spring_kind": {
+                "oneOf": [{ "enum": ["disc_din2092", "helical", "leaf_beam"] }, { "type": "null" }]
+              },
+              "spring_od_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "spring_id_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "spring_thickness_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "spring_free_height_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "youngs_modulus_mpa": { "type": "number", "exclusiveMinimum": 0 },
+              "poisson_ratio": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 0.5 },
+              "n_parallel": { "type": "integer", "minimum": 1 },
+              "n_series": { "type": "integer", "minimum": 1 },
+              "max_flat_force_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+              "max_deflection_fraction": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+              "work_deflection_mm": { "type": ["number", "null"], "minimum": 0 },
+              "applied_force_max_n": { "type": ["number", "null"], "minimum": 0 },
+              "has_guide_element": { "type": ["boolean", "null"] },
+              "solid_length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "compressed_length_min_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "clash_allowance_mm": { "type": "number", "minimum": 0 },
+              "support_condition": {
+                "oneOf": [{ "enum": ["simply_supported", "clamped_clamped", "cantilever"] }, { "type": "null" }]
+              },
+              "clear_span_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "beam_width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "beam_thickness_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "allowable_bending_stress_mpa": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "head_od_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "washer_od_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "washer_id_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "hole_dia_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "bolt_dia_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "radial_eccentricity_mm": { "type": ["number", "null"], "minimum": 0 },
+              "chamfer_allowance_mm": { "type": "number", "minimum": 0 },
+              "stack_arrangement": { "type": ["string", "null"] },
+              "allowable_surface_pressure_mpa": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "pin_a_dia_max_mm", "pin_a_dia_min_mm", "hole_a_dia_min_mm", "hole_a_dia_max_mm",
+              "pin_b_dia_max_mm", "pin_b_dia_min_mm", "hole_b_dia_min_mm", "hole_b_dia_max_mm",
+              "center_distance_mm"
+            ],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "pin_locating" },
+              "pin_a_dia_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "pin_a_dia_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "hole_a_dia_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "hole_a_dia_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "pin_b_dia_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "pin_b_dia_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "hole_b_dia_min_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "hole_b_dia_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "center_distance_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "combined_pos_mismatch_mm": { "type": ["number", "null"], "minimum": 0 },
+              "center_distance_tol_each_mm": { "type": ["number", "null"], "minimum": 0 },
+              "removable_side": { "type": "boolean" },
+              "pin_b_kind": { "enum": ["round", "diamond", "slotted"] },
+              "diamond_land_width_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "slot_length_min_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+              "delta_alpha_per_k": { "type": "number" },
+              "delta_t_k": { "type": "number" }
             }
           }
         ]

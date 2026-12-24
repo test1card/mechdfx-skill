@@ -161,10 +161,14 @@ def test_stdin_input_and_plan_parity():
     stdin_fixtures = [
         ("tolerance_bearing_check.py", ["--input", "-", "--json"], (EX_DIR / "rev_b_tolerance.json").read_text(encoding="utf-8")),
         ("ergonomics_check.py", ["--input", "-", "--json"], (EX_DIR / "rev_b_ergonomics.json").read_text(encoding="utf-8")),
-        ("cots_envelope_check.py", ["--input", "-", "--json"], (EX_DIR / "rev_b_cots.json").read_text(encoding="utf-8")),
+        (
+            "cots_envelope_check.py",
+            ["--input", "-", "--base-dir", str(EX_DIR), "--require-evidence-files", "--json"],
+            (EX_DIR / "rev_b_cots.json").read_text(encoding="utf-8"),
+        ),
         (
             "ssot_bom_check.py",
-            ["--input", "-", "--base-dir", str(EX_DIR), "--json"],
+            ["--input", "-", "--base-dir", str(EX_DIR), "--baseline", str(EX_DIR / "rev_a_ssot.json"), "--json"],
             (EX_DIR / "rev_b_ssot.json").read_text(encoding="utf-8"),
         ),
         (
@@ -193,3 +197,73 @@ def test_stdin_input_and_plan_parity():
         assert proc_cad.returncode == 0
         payload = json.loads(proc_cad.stdout)
         assert payload["schema_version"] == "1.0" and payload["status"] == "PASS"
+
+
+def test_print_schema_and_schema_code_enum_oneof_parity():
+    import cots_envelope_check as cec
+    import dfm_inspection_check as dfm
+    import ergonomics_check as erg
+    import ssot_bom_check as ssot
+    import tolerance_bearing_check as tbc
+
+    schema_scripts = (
+        ("tolerance_bearing_check.py", "tolerance_batch.schema.json"),
+        ("ergonomics_check.py", "ergonomics.schema.json"),
+        ("dfm_inspection_check.py", "dfm_inspection.schema.json"),
+        ("cots_envelope_check.py", "cots_envelope.schema.json"),
+        ("ssot_bom_check.py", "ssot_package.schema.json"),
+        ("cad_dfa_audit.py", "assembly_plan.schema.json"),
+    )
+    loaded_schemas: dict[str, dict] = {}
+    for script, sname in schema_scripts:
+        proc = _run(script, ["--print-schema"])
+        assert proc.returncode == 0, (script, proc.returncode, proc.stderr)
+        printed = json.loads(proc.stdout)
+        on_disk = json.loads((SCHEMAS / sname).read_text(encoding="utf-8"))
+        assert printed == on_disk, f"--print-schema drift for {script} vs {sname}"
+        loaded_schemas[sname] = on_disk
+
+    # 1:1 enum parity: tolerance_batch.schema.json <-> tolerance_bearing_check.py
+    t_oneof = {branch["properties"]["type"]["const"]: branch["properties"] for branch in loaded_schemas["tolerance_batch.schema.json"]["properties"]["checks"]["items"]["oneOf"]}
+    assert set(t_oneof.keys()) == {"bearing_wall", "blind_tap", "oring_groove", "bolt_torque", "fastener_and_spring_stack", "pin_locating"}
+    assert set(t_oneof["oring_groove"]["gland_type"]["enum"]) == set(tbc.ORING_GLAND_TYPES)
+    assert set(t_oneof["oring_groove"]["corner_count"]["enum"]) == set(tbc.ORING_CORNER_COUNTS)
+    assert set(t_oneof["blind_tap"]["insert_type"]["enum"]) == set(tbc.INSERT_TYPES)
+    assert set(t_oneof["blind_tap"]["tap_chamfer_form"]["oneOf"][0]["enum"]) == set(tbc.DIN_2197_CHAMFER_PITCHES) | {k.lower() for k in tbc.DIN_2197_CHAMFER_PITCHES}
+    assert set(t_oneof["bolt_torque"]["iso_metric_preset"]["oneOf"][0]["enum"]) == set(tbc.ISO_METRIC_PRESETS)
+    assert set(t_oneof["fastener_and_spring_stack"]["catalog_standard"]["oneOf"][0]["enum"]) == set(tbc.CATALOG_STANDARDS)
+    assert set(t_oneof["fastener_and_spring_stack"]["iso_metric_size"]["oneOf"][0]["enum"]) == set(tbc.ISO_METRIC_PRESETS)
+    assert set(t_oneof["fastener_and_spring_stack"]["spring_kind"]["oneOf"][0]["enum"]) == set(tbc.SPRING_KINDS)
+    assert set(t_oneof["fastener_and_spring_stack"]["support_condition"]["oneOf"][0]["enum"]) == set(tbc.LEAF_SUPPORT_CONDITIONS)
+    assert set(t_oneof["pin_locating"]["pin_b_kind"]["enum"]) == set(tbc.PIN_B_KINDS)
+
+    # Verify B4 mutual-exclusion rules in tolerance_batch.schema.json (torque XOR preload, proof NAND yield)
+    t_validator = Draft202012Validator(loaded_schemas["tolerance_batch.schema.json"])
+    with pytest.raises(ValidationError):
+        t_validator.validate({"checks": [{"type": "bolt_torque", "nominal_dia_mm": 6, "torque_nm": 5, "target_preload_n": 3000}]})
+    with pytest.raises(ValidationError):
+        t_validator.validate({"checks": [{"type": "bolt_torque", "nominal_dia_mm": 6, "torque_nm": 5, "proof_strength_mpa": 830, "yield_strength_mpa": 940}]})
+
+    # 1:1 enum parity: ergonomics, dfm_inspection, cots_envelope, ssot_package, assembly_plan
+    e_props = loaded_schemas["ergonomics.schema.json"]["properties"]["handling"]["items"]["properties"]
+    assert set(e_props["install_orientation"]["enum"]) == set(erg.ORIENTATIONS)
+    assert set(e_props["lifting_provision_type"]["oneOf"][0]["enum"]) == set(erg.LIFTING_TYPES)
+
+    d_oneof = {b["properties"]["type"]["const"]: b["properties"] for b in loaded_schemas["dfm_inspection.schema.json"]["properties"]["checks"]["items"]["oneOf"]}
+    assert set(d_oneof.keys()) == {"metrology_guardband", "pocket_tool", "sheet_metal", "stock_allowance"}
+    assert set(d_oneof["metrology_guardband"]["rule"]["enum"]) == set(dfm.GUARD_RULES)
+
+    c_props = loaded_schemas["cots_envelope.schema.json"]["properties"]
+    assert set(c_props["items"]["items"]["properties"]["source_type"]["oneOf"][0]["enum"]) == (
+        set(cec.AUTHORITATIVE_SOURCE_TYPES) | set(cec.NON_AUTHORITATIVE_SOURCE_TYPES)
+    )
+    assert set(c_props["safety_interlocks"]["items"]["properties"]["function_type"]["enum"]) == set(cec.INTERLOCK_FUNCTIONS)
+
+    s_props = loaded_schemas["ssot_package.schema.json"]["properties"]
+    assert set(s_props["bom_items"]["items"]["properties"]["cad_status"]["enum"]) == set(ssot.CAD_STATUSES)
+    assert set(s_props["bom_items"]["items"]["properties"]["definition_type"]["oneOf"][0]["enum"]) == set(ssot.DEFINITION_TYPES)
+    assert set(s_props["schematic_designators"]["items"]["properties"]["scope"]["enum"]) == set(ssot.DESIGNATOR_SCOPES)
+    assert set(s_props["bom_designators"]["items"]["properties"]["scope"]["enum"]) == set(ssot.DESIGNATOR_SCOPES)
+
+    a_tool_kinds = {b["properties"]["kind"]["const"] for b in loaded_schemas["assembly_plan.schema.json"]["properties"]["tool_checks"]["items"]["oneOf"]}
+    assert a_tool_kinds == {"cylinder", "wrench_arc", "stepped_cylinder", "line_segment_cylinder", "full_revolution"}

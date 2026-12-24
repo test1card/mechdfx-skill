@@ -10,6 +10,12 @@
     "min_substep_mm": { "type": "number", "exclusiveMinimum": 0 },
     "kernel_tol_mm": { "type": "number", "minimum": 0 },
     "allow_static_only": { "type": "boolean" },
+    "check_disconnected_solids": { "type": "boolean" },
+    "disconnected_tol_mm": { "type": "number", "minimum": 0 },
+    "allow_multisolid_parts": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
     "part_files": {
       "type": "object",
       "additionalProperties": { "type": "string", "minLength": 1 }
@@ -53,9 +59,24 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["part"],
+        "oneOf": [
+          {
+            "required": ["part"],
+            "not": { "required": ["parts"] }
+          },
+          {
+            "required": ["parts"],
+            "not": { "required": ["part"] }
+          }
+        ],
         "properties": {
+          "id": { "type": ["string", "null"], "minLength": 1 },
           "part": { "type": "string", "minLength": 1 },
+          "parts": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
           "approach_vector": { "$ref": "#/$defs/vec3" },
           "distance_mm": { "type": "number", "minimum": 0 },
           "step_mm": { "type": "number", "exclusiveMinimum": 0 }
@@ -87,6 +108,52 @@
           {
             "type": "object",
             "additionalProperties": false,
+            "required": ["id", "kind", "origin_mm", "axis", "segments"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "stepped_cylinder" },
+              "stage_after_part": { "type": ["string", "null"] },
+              "origin_mm": { "$ref": "#/$defs/vec3" },
+              "axis": { "$ref": "#/$defs/vec3" },
+              "segments": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["radius_mm", "length_mm"],
+                  "properties": {
+                    "radius_mm": { "type": "number", "exclusiveMinimum": 0 },
+                    "length_mm": { "type": "number", "exclusiveMinimum": 0 }
+                  }
+                }
+              },
+              "ignore_parts": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "start_mm", "end_mm", "radius_mm"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "line_segment_cylinder" },
+              "stage_after_part": { "type": ["string", "null"] },
+              "start_mm": { "$ref": "#/$defs/vec3" },
+              "end_mm": { "$ref": "#/$defs/vec3" },
+              "radius_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "ignore_parts": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
             "required": [
               "id", "kind", "pivot_mm", "axis", "ref_dir",
               "inner_radius_mm", "outer_radius_mm", "thickness_mm", "arc_deg"
@@ -104,6 +171,28 @@
               "start_angle_deg": { "type": "number" },
               "arc_deg": { "type": "number", "exclusiveMinimum": 0, "maximum": 360 },
               "handle_width_mm": { "type": "number", "minimum": 0 },
+              "ignore_parts": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "kind", "pivot_mm", "axis", "outer_radius_mm", "thickness_mm"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "kind": { "const": "full_revolution" },
+              "stage_after_part": { "type": ["string", "null"] },
+              "pivot_mm": { "$ref": "#/$defs/vec3" },
+              "axis": { "$ref": "#/$defs/vec3" },
+              "ref_dir": { "oneOf": [{ "$ref": "#/$defs/vec3" }, { "type": "null" }] },
+              "inner_radius_mm": { "type": "number", "minimum": 0 },
+              "outer_radius_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "thickness_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "handle_width_mm": { "type": "number", "minimum": 0 },
+              "axial_travel_mm": { "type": "number", "minimum": 0 },
               "ignore_parts": {
                 "type": "array",
                 "items": { "type": "string", "minLength": 1 }

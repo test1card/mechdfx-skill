@@ -330,7 +330,41 @@ def _emit_revision_artifacts(rev: str) -> None:
     }
     _write_json(OUT_DIR / f"rev_{rev}_ergonomics.json", erg_data)
 
-    # 3. COTS envelope
+    # 3. COTS envelope (Rev B pins a real local datasheet sidecar + SHA-256 + quote)
+    cots_item: dict[str, Any] = {
+        "id": "SENS-T1",
+        "part_number": meta["rtd_pn"],
+        "verified": True,
+        "source_type": "primary_datasheet",
+        "datasheet_source": (
+            "Generic Wide-Range RTD Datasheet Rev 4, Table 1"
+            if is_rev_b
+            else "Generic RTD Datasheet Rev 2, Table 1"
+        ),
+        "rated": {
+            "T_min_K": 200.0 if is_rev_b else 253.15,
+            "T_max_K": 450.0 if is_rev_b else 398.15,
+            "P_min_Pa": 0.0,
+            "P_max_Pa": 500000.0,
+            "environments": ["clean_dry_gas", "ambient"],
+        },
+    }
+    if is_rev_b:
+        ds_name = "rtd_wide_100_datasheet.txt"
+        ds_path = OUT_DIR / ds_name
+        ds_path.write_text(
+            "Generic Wide-Range RTD Datasheet — Rev 4\n"
+            "Part Number: RTD-WIDE-100\n"
+            "Table 1 — Environmental & Operating Ratings\n"
+            "Operating Temperature Range: 200.0 K to 450.0 K\n"
+            "Operating Pressure Range: 0 Pa to 500000 Pa\n"
+            "Compatible Media / Environments: clean_dry_gas, ambient\n",
+            encoding="utf-8",
+        )
+        cots_item["evidence_file"] = ds_name
+        cots_item["evidence_sha256"] = hashlib.sha256(ds_path.read_bytes()).hexdigest()
+        cots_item["evidence_quote"] = "Operating Temperature Range: 200.0 K to 450.0 K"
+
     cots_data = {
         "operating_envelope": {
             "T_min_K": 233.15,
@@ -339,26 +373,7 @@ def _emit_revision_artifacts(rev: str) -> None:
             "P_max_Pa": 200000.0,
             "environments": ["clean_dry_gas"],
         },
-        "items": [
-            {
-                "id": "SENS-T1",
-                "part_number": meta["rtd_pn"],
-                "verified": True,
-                "source_type": "primary_datasheet",
-                "datasheet_source": (
-                    "Generic Wide-Range RTD Datasheet Rev 4, Table 1"
-                    if is_rev_b
-                    else "Generic RTD Datasheet Rev 2, Table 1"
-                ),
-                "rated": {
-                    "T_min_K": 200.0 if is_rev_b else 253.15,
-                    "T_max_K": 450.0 if is_rev_b else 398.15,
-                    "P_min_Pa": 0.0,
-                    "P_max_Pa": 500000.0,
-                    "environments": ["clean_dry_gas", "ambient"],
-                },
-            }
-        ],
+        "items": [cots_item],
     }
     _write_json(OUT_DIR / f"rev_{rev}_cots.json", cots_data)
 

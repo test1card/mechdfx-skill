@@ -1,5 +1,78 @@
 # Changelog
 
+## [0.4.0] - 2026-12-24
+
+Major field-hardened, domain-neutral engineering upgrade closing 7 schema/code bugs, 4 false-`PASS`
+loopholes, and 7 universal hardware DfX gates surfaced by a real multi-hundred-solid assembly audit
+and independent architectural review — with automated 1:1 schema↔code parity enforcement and `--print-schema`
+across all 6 schema-backed scripts.
+
+- **Schema↔code parity & developer ergonomics (all 6 scripts + schemas):**
+  - Added `--print-schema` and structured `difflib` close-match unknown-key diagnostics across all 6
+    scripts (`tolerance_bearing_check.py`, `ergonomics_check.py`, `dfm_inspection_check.py`,
+    `cots_envelope_check.py`, `ssot_bom_check.py`, `cad_dfa_audit.py`).
+  - Added automated 1:1 `enum`/`oneOf` schema↔code parity tests in `tests/test_cli_and_schemas.py`
+    (fixing prior `oring_groove` `gland_type`/`corner_count=0` drift and enforcing `torque_nm` XOR
+    `target_preload_n` & `proof_strength_mpa` NAND `yield_strength_mpa` in `tolerance_batch.schema.json`).
+- **Fasteners, springs, blind/through taps & 2-pin locating (`scripts/tolerance_bearing_check.py`):**
+  - `blind-tap`: added STI wire (`wire_sti`) & key-locking (`key_locking`) insert support
+    (`insert_outer_major_dia_mm > nominal_dia_mm`, `boss_od_mm`), full bolted-stack extreme checks
+    (preventing bolt bottoming in blind runout before clamping), radial wall / counterbore / adjacent
+    fillet-or-weld clearance, and `through_tap` + `backside_clearance_to_obstacle_mm`.
+  - `bolt-torque`: added built-in `ISO_METRIC_PRESETS` (`M1.6..M24`, exact ISO 724 geometry),
+    `max_allowed_preload_n`, and direct under-head bearing stress checking (`head_bearing_od_mm`,
+    `hole_or_spring_id_mm`, `allowable_surface_pressure_mpa`).
+  - New `fastener-spring-stack` check: verifies real `ISO 4762` catalog lengths + CAD head-height/diameter
+    anti-cheat, real `DIN 2093` disc-spring catalog (`D_e >= 8 mm`), exact 60-digit `Decimal` `DIN 2092`
+    Almen–Laszlo disc-spring force & `0.75·h_0`/`0.80·F_flat` overload + multi-disc `has_guide_element`,
+    helical solid-length clash, leaf-beam boundary-condition stiffness (`simply_supported`, `clamped_clamped`,
+    `cantilever`), and `head <-> washer <-> spring <-> hole` radial bearing overlap.
+  - New `pin-locating` check: bans press/transition fits on `removable_side`, checks 2-pin positional +
+    thermal overconstraint (`round` vs `diamond` `DIN 6321 Form C` exact chord-corner float vs `slotted`),
+    and reports angular repeatability.
+- **DFM stock cleanup & one-sided lower limits (`scripts/dfm_inspection_check.py`):**
+  - Added `stock-allowance` subcommand & batch check verifying raw-stock minus tolerance and warp
+    allowance against finished dimension + `machined_sides × min_skim_per_side`.
+  - Extended `metrology-guardband` to support one-sided lower specification limits (`lsl` + `one_sided=True`).
+- **Closed overhead handling loophole & added quantitative guide/tether checks (`scripts/ergonomics_check.py`):**
+  - **Breaking tightening:** `overhead`/`inverted` installs without a rated lifting provision now emit
+    `WARN` above `5 kg` and `FAIL` above `10 kg` (`overhead_warn_limit_kg`/`overhead_fail_limit_kg`) —
+    guide studs alone no longer clear unsupported heavy overhead lifts.
+  - Added quantitative `guide_engagement_mm >= critical_guided_stroke_mm` (missing engagement fails
+    closed `INCONCLUSIVE`), `withdrawal_stroke_mm <= available_clearance_mm`, `attached_tethers`
+    (`slack_mm`, `unmated_before_move`), `lift_point_z_mm > cog_z_mm`, `component_library` refs, and
+    deduplicated `hull_vertices_mm` output.
+- **3D OCCT STEP auditing (`scripts/cad_dfa_audit.py`):**
+  - Fixed FreeCAD numeric-suffix label corruption (`ISOK200 -> ISOK201`) by enabling `DuplicateLabels=True`
+    during `Import.insert` (restored cleanly in `finally:`) and prioritized `ocp` before `freecad` in
+    `--backend auto`.
+  - Added automatic fail-closed `disconnected_solids` gate (`allow_multisolid_parts` globs), `fnmatch`
+    glob expansion across all part lists, multi-part group subassembly sweeps (`assembly_steps[i].parts`),
+    3 new 3D tool probes (`stepped_cylinder`, `line_segment_cylinder`, `full_revolution`), and `--list-parts`
+    / `--export-mass-props` (exact B-Rep volume, CoG, bbox, `solid_count`, `ergonomics_component_library`).
+- **Multi-mode COTS, strict provenance & tabular safety interlocks (`scripts/cots_envelope_check.py`):**
+  - **Breaking tightening:** `part_number` is now required (`null`/blank raises `SCHEMA_ERROR`, omitted
+    fails closed `INCONCLUSIVE`); unpinned `self_attested` items now emit **`WARN` (`exit 3`) by default**
+    unless `--allow-self-attested` is explicitly passed.
+  - Added `operating_modes` (`active_items`/`inactive_items`) + `rated_survival` vs active `rated`,
+    asymmetric `<qty>_min/max_<unit>` in `margin_required` and `warn_headroom`, `evidence_quote`
+    substring verification inside pinned text sidecars, and tabular `IEC 60204-1` `safety_interlocks`
+    validation (banning E-stop Cat 2, `reset == restart`, shared normal/E-stop, and un-gated startup trips).
+- **Anti-tautology SSOT & native source checks (`scripts/ssot_bom_check.py`):**
+  - **Breaking tightening:** non-initial `document_header.revision` (anything outside `A/0/1/DRAFT/WIP/...`)
+    without `--baseline` or `--initial-release` now fails closed as `INCONCLUSIVE` (`exit 1`).
+  - Added external `--bom-csv` tabular reconciliation, declarative JSON dot-path `extract_checks`,
+    `upstream_step_sha256_path` staleness guard vs `cad_step`, `cad_mass_props_sync` vs `cad_dfa_audit
+    --export-mass-props`, non-empty `assembly_drawings` guard, `parent_assembly` hierarchy + cycle checks,
+    `(drawing_id, balloon)` scoping, `definition_type` (`inline_bom_dimensions`), `mass_ledger`,
+    designator range expansion (`EK4.1–EK4.4`) + `external_support` scope, `port_connections` /
+    `routed_lengths`, and pluggable external `--standards-registry`.
+- **Examples, evals & governance (`examples/`, `evals/`, `SKILL.md`, `references/`):**
+  - Pinned local `rtd_wide_100_datasheet.txt` SHA-256 + `evidence_quote` into `examples/flanged-housing-dfa/rev_b_cots.json`.
+  - Expanded `evals/prompts.json` to **36** cases / **16** leak-free matched A/B pairs (`pair-13`..`pair-16`)
+    and `tests/test_scripts.py` to **40** calculator/CAD test functions.
+  - Added anti-cheat invariants and mandatory `>= 200 dpi` visual 2D drawing sheet inspection rule to `SKILL.md` (`105` lines).
+
 ## [0.3.0] - 2026-12-24
 
 Separated arithmetic/tabular compliance from evidence provenance in COTS and SSOT checkers, added

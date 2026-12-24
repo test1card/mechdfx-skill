@@ -23,7 +23,10 @@ why **static 0-collision CAD is insufficient** for shop-floor release.
   `TLK-MED-243` is tracked separately as a `bulk_consumable` (`qty: "AR"`, `uom: "mL"`) linked from
   `assembly_torques[0].lube_or_locker_pn`. Both `rev_a_ssot.json` and `rev_b_ssot.json` embed the
   computed SHA-256 digest of their companion `.step` file under `source_artifacts.cad_step`
-  (verifiable via `--require-source-artifacts`).
+  (verifiable via `--require-source-artifacts`), and `rev_b_cots.json` pins the local datasheet
+  excerpt `rtd_wide_100_datasheet.txt` via SHA-256 + `evidence_quote` (verifiable via `--require-evidence-files`).
+  Running `ssot_bom_check.py` on non-initial `rev_b_ssot.json` without `--baseline rev_a_ssot.json`
+  intentionally fails closed (`INCONCLUSIVE`, `exit 1`).
 
 ## Seeded defects in Rev A (`CONCEPT / DRAFT`) vs fixes in Rev B (`RELEASE-CANDIDATE`)
 

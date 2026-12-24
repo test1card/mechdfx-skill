@@ -28,7 +28,7 @@ Audit assembly in the **exact manual sequence** `{P_0, P_1, ..., P_{n-1}}`, chec
 | **Internal bosses, retaining lips & ledges** | Unobstructed extraction corridor across entire cross-section of `P_i` | Run `scripts/cad_dfa_audit.py` (per-obstacle Lipschitz + exact swept-volume certification over `[0, distance_mm]`; uncertified intervals fail closed as `INCONCLUSIVE`, never `PASS`) |
 | **Bayonet, twist-lock, helical & angled entry** | Multi-segment or rotational sweep (linear entry + rotation + axial seat) | **Scope boundary:** `scripts/cad_dfa_audit.py` certifies linear translations only; verify rotational/helical/multi-segment kinematics in CAD motion study or physical mockup |
 | **Routed harnesses & fluid lines** | Slack / service loop length required to unplug connectors or swing covers open | Model real bend-radius corridor + connector unmate stroke (`>= L_mate + finger_grip`) |
-| **Simultaneous multi-part subassemblies** | Pre-kitted subassemblies inserted as one rigid group (e.g., bearing + shaft + spacer) | Sweep the combined subassembly solid, or split into separately installable stages |
+| **Simultaneous multi-part subassemblies & multi-solid bodies** | Pre-kitted subassemblies inserted as one rigid group (e.g., bearing + shaft + spacer); disconnected floating solids inside one named part indicate broken CAD modeling | Sweep combined subassembly via `assembly_steps[i].parts` (supports `fnmatch` globs); `scripts/cad_dfa_audit.py` automatically runs `disconnected_solids` (excuse intentional multi-solid assemblies only via `allow_multisolid_parts`) and provides `--list-parts` / `--export-mass-props` |
 
 ### Peg-in-hole wedging, jamming & lead-in chamfers (Whitney, 1982)
 Pure-translation CAD sweeps cannot catch friction-induced cocking during manual insertion. Screen rigid
@@ -81,7 +81,9 @@ Per **ISO 5459:2024** and **ASME Y14.5-2018** kinematic locating principles (use
 - **Never use fastener clearance holes as precision locators:** clearance bolts supply normal clamp force;
   dowels, shoulders, or machined pilots carry alignment and shear.
 - **Thermal & elastic growth:** orient the slotted hole or diamond-pin relief along the differential
-  expansion vector `ΔL` so thermal growth slides freely instead of shearing pins.
+  expansion vector `ΔL` so thermal growth slides freely instead of shearing pins; verify 2-pin fit
+  direction (`removable_side` clearance), thermal/positional float, and angular repeatability
+  deterministically via `scripts/tolerance_bearing_check.py pin-locating`.
 
 ## 4. Poka-Yoke (mistake-proofing & symmetry breaking)
 

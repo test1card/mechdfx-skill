@@ -18,8 +18,12 @@ assembly stage where it is tightened (`scripts/cad_dfa_audit.py` `tool_checks`):
 | **Screwdriver / torque driver** | Coaxial cylinder covering full shank + handle diameter (`~28–36 mm`) + wrist clearance | Deep narrow recess clears blade shaft (`6 mm`) while blocking driver handle |
 | **Bare & gloved hand access (`ISO 15534-2/-3:2000`; `MIL-STD-1472H` / `MIL-HDBK-759C` reference benchmarks)** | `ISO 15534-2/-3`: P95 index-finger opening **`a_5(P95)+x = 23 + x mm`**; flat-hand opening **`b_3+x = 30 + x mm`** × **`a_4(P95)+y = 97 + y mm`** (`x, y` = task/PPE allowances). `MIL-STD-1472H` / `MIL-HDBK-759C` bare-hand baselines: finger spacing `>= 25 mm` bare / `>= 32 mm` light glove; maintenance openings `110×120 mm` (180° screwdriver), `120×155 mm` (60° hex key), `135×155 mm` (180° T-handle), `270×200 mm` (60° open-end wrench) — add glove increments (`+15–65 mm` by glove type) | Nut placed inside a closed pocket narrower than P95 finger/hand dimensions where technician cannot start threads or swing a tool |
 
-- **Counterbore & washer wall clearance:** check `OD_washer_max` (not nominal) plus `>= 1.0 mm`
-  radial clearance to adjacent fillets, walls, or bosses so the washer never rides up a fillet radius.
+- **Counterbore, fillet & probe anti-cheat rules:** check `OD_washer_max` plus `>= 1.0 mm` radial
+  clearance to adjacent fillets, welds, or walls (`blind-tap` `radial_center_to_edge_min_mm` +
+  `adjacent_fillet_or_weld_leg_mm`). Use `stepped_cylinder` (shank + wide chuck/handle),
+  `line_segment_cylinder`, and `full_revolution` probes in `cad_dfa_audit.py` — **never** truncate
+  probe length or shrink CAD fastener head height/diameter below `ISO 4762` catalog dimensions to pass
+  an interference check (verified by `tolerance_bearing_check.py fastener-spring-stack`).
 
 ## 2. Torque-to-preload, tool tolerance & combined stress (`ISO 6789` / `VDI 2230`)
 
@@ -62,10 +66,12 @@ $$T = K \cdot F_i \cdot d \quad \text{(lumped } K \text{ screen)} \qquad \text{o
   $$\sigma_{\text{red}} = \frac{F_M}{A_0}\sqrt{1 + 3\left[C_\tau \cdot \frac{d_2}{d_0}\left(\frac{P}{\pi d_2} + \frac{2}{\sqrt{3}}\mu_G\right)\right]^2} \le \nu \cdot R_p \quad (C_\tau = 1.5\text{ plastic } W_{p,\text{pl}},\; 2.0\text{ elastic})$$
   **Worst-case friction corner:** evaluate `σ_red` at `T_eff,max` at **BOTH** `(μ_G,min, μ_K,min)` AND
   `(μ_G,max, μ_K,min)` (dry thread + lubricated head often governs!).
-- **Embedding loss & under-head bearing (`VDI 2230-1:2015` §5.4.2 Table 5 & Table A9):** subtract embedding/
-  thermal preload loss `F_Z` (`preload_loss_n`) before checking `F_min >= F_clamp_required`, and feed
-  `F_max` into `scripts/tolerance_bearing_check.py bearing-wall --mode annular` against allowable
-  under-head pressure `p_G` (especially in aluminum/polymers).
+- **Embedding loss, preload ceiling & under-head bearing (`VDI 2230-1:2015` §5.4.2 Table 5 & Table A9):**
+  subtract embedding/thermal preload loss `F_Z` (`preload_loss_n`) before checking `F_min >= F_clamp_required`,
+  enforce optional `max_allowed_preload_n` (preventing crush of soft/compliant stacks), use built-in
+  `iso_metric_preset` (`M1.6..M24`) for exact ISO 724 geometry, and verify under-head surface pressure `p_G`
+  directly in `bolt-torque` (`head_bearing_od_mm`, `hole_or_spring_id_mm`, `allowable_surface_pressure_mpa`)
+  or via `bearing-wall --mode annular`.
 - **When torque is unreliable:** switch to calibrated disc-spring compression height, feeler-gauge closure,
   turn-of-nut angle, or ultrasonic/strain-gaged bolts.
 
@@ -75,7 +81,7 @@ $$T = K \cdot F_i \cdot d \quad \text{(lumped } K \text{ screen)} \qquad \text{o
 |---|---|---|
 | **Galling / cold-welding** | Identical austenitic stainless (304/316 on 304/316) or Ti-on-Ti under flank pressure | Pair dissimilar alloys (e.g., 316 bolt + bronze/brass/nitronic/silver-plated nut) or compatible anti-seize |
 | **Thread stripping in soft alloys** | Repeated assembly or high-class bolts (`ISO 898-1:2013` `10.9/12.9`) directly in Al, Mg, Cu, or polymers | `1.0D` (steel) / `1.5–2.0D` (Al) / `2.0D` (brass/polymer) is a **low/medium-strength baseline only**; verify stripping shear balance (**Alexander 1977 / `ISO/TR 16224:2012` / `ISO 898-2:2022`**) or install threaded inserts |
-| **Threaded inserts (geometry rules)** | Boss bursting or pull-out near thin walls | **Wire-thread (Heli-Coil):** boss OD `>= 2·D`, edge distance `>= 1.5·D`. **Key-locking (Keensert):** boss OD `>= 1.5·D_ext`, flat-edge distance `>= 0.5·D_ext + 0.8 mm` min (`>= 1.5·D_ext` soft-alloy target), orient keys `45°–90°` to nearest edge |
+| **Threaded inserts & bolted stacks** | Boss bursting, pull-out, bottoming in runout, or backside clash | **Wire-thread (`wire_sti`):** boss OD `>= 2·D`, edge `>= 1.5·D`, tap drill `> D` (`insert_outer_major_dia_mm`). **Key-locking (`key_locking`):** boss OD `>= 1.5·D_ext`, flat edge `>= 0.5·D_ext + 0.8 mm` (`>= 1.5·D_ext` soft-alloy target), keys `45°–90°` to nearest edge. Check worst-case `bolt_length_max - clamped_stack_min <= drill_depth_min - runout_total` and `through_tap` backside clearance in `blind-tap` |
 | **Blind-tap runout, chip room & venting** | Bottoming on incomplete threads, chip packing, or hydraulic/virtual-leak lock | Follow **`DIN 2197-1:2015-03`** chamfer forms (**A**: `6–8P`, **B**: `3.5–5.5P`, **C**: `2–3P`, **D**: `3.5–5P`, **E**: `1.5–2P`, **F**: `1–1.5P`) + chip clearance, **`DIN 76-1:2016`** internal run-outs (`e_1`/`e_2`) vs undercuts (Forms C/D), and **`ISO 2306:1972`** tap drills. Remaining wall `>= max(1.5 mm, 0.5·D)` is a **baseline heuristic** (verify under load); vent blind holes in sealed/vacuum cavities |
 | **Galvanic corrosion & self-loosening** | Noble fastener in active housing + electrolyte; transverse slip cycles | Isolate with coatings/washers/sealant; keep high preload + positive locking (prevailing locknut, wedge-lock washer, rated threadlocker, safety wire) — never rely solely on split lock washers |
 

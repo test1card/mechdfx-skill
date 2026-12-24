@@ -1,7 +1,7 @@
 {
   "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 6 Draft 2020-12 input schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
   "name": "mechdfx",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "skill": "SKILL.md",
   "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
   "governance": {
@@ -22,19 +22,19 @@
   "scripts": [
     {
       "file": "scripts/cad_dfa_audit.py",
-      "summary": "Deterministic 3D OCCT (FreeCAD Part or OCP/nanocct/build123d) STEP audit: static collisions, tolerance-scaled Lipschitz + selective-fuse trajectory sweep T_i(s), 3D cylinder & finite-width wrench envelopes, grounded support graph + drop-through, App::Link/XCAF unit-locked STEP loading, and step-invariant gap(z) with per-station output."
+      "summary": "Deterministic 3D OCCT (OCP-first auto backend or FreeCAD Part with DuplicateLabels protection) STEP audit: automatic disconnected_solids gate, static collisions, fnmatch globs, single/group trajectory sweeps T_i(s) with Lipschitz + selective-fuse certification, 5 3D tool probes (cylinder, stepped_cylinder, line_segment_cylinder, wrench_arc, full_revolution), grounded support graph, gap(z), --list-parts, --export-mass-props, and --print-schema."
     },
     {
       "file": "scripts/cots_envelope_check.py",
-      "summary": "Fail-closed COTS operating-envelope check separating numeric_status from provenance_status/evidence_status, requiring authoritative source_type, supporting SHA-256 evidence_file pinning (--require-evidence-files), exact Decimal ingestion, unioned environments, piecewise-linear derating_curve, and warn_headroom (exit 3)."
+      "summary": "Fail-closed multi-mode COTS & IEC 60204-1 safety_interlocks validator: operating_modes (active rated vs passive rated_survival), asymmetric margins/warn_headroom, mandatory part_number & source_type, self_attested WARN (exit 3) default unless --allow-self-attested, SHA-256 evidence_file + evidence_quote verification, piecewise derating_curve, and --print-schema."
     },
     {
       "file": "scripts/dfm_inspection_check.py",
-      "summary": "Exact-rational Gate 5 DFM & metrology validator: ISO 14253-1:2017 (1.65*u_c) vs conservative-U guard banding & TUR, pocket corner clearance & L^3/D^4 cantilever deflection, and sheet-metal bend/flange/hole/PEM rules."
+      "summary": "Exact-rational Gate 5 DFM & metrology validator: ISO 14253-1:2017 (1.65*u_c) vs conservative-U guard banding (two-sided + one-sided USL/LSL) & TUR, pocket corner clearance & L^3/D^4 cantilever deflection, sheet-metal bend/flange/hole/PEM rules, stock-allowance cleanup verification, and --print-schema."
     },
     {
       "file": "scripts/ergonomics_check.py",
-      "summary": "Configurable mass/lift + rated WLL/sling-angle verification (ASME B30.26 / ISO 3266), overhead/horizontal third-hand gate, exact 2D convex-hull CoG tilt (10 deg) & overturning stability, and symmetric jack-screw / rated aid disassembly check."
+      "summary": "Configurable mass/lift + rated WLL/sling-angle verification (ASME B30.26 / ISO 3266), overhead/inverted mass ceiling (>5 kg WARN / >10 kg FAIL without lift), quantitative guide engagement / withdrawal stroke / attached-tether slack, component_library CoG 10 deg tilt stability, symmetric jack-screw disassembly, and --print-schema."
     },
     {
       "file": "scripts/run_skill_evals.py",
@@ -42,23 +42,23 @@
     },
     {
       "file": "scripts/ssot_bom_check.py",
-      "summary": "1:1 symmetric SSOT reconciliation across CAD, BOM, drawing callouts, schematic designators, separating tabular_consistency_status from provenance_status via optional SHA-256 source_artifacts pinning (--require-source-artifacts), tight mass rollups, cad_status/AR consumables, lube_or_locker_pn, document_header, and --baseline FFF ECO delta checks."
+      "summary": "Anti-tautology 1:1 SSOT reconciliation across CAD, BOM, external --bom-csv, drawing callouts, schematic designator ranges + external_support scope, declarative extract_checks, upstream_step_sha256_path staleness, cad_mass_props_sync, parent_assembly hierarchy, mass_ledger, port_connections/routed_lengths, pluggable --standards-registry, fail-closed non-initial revision --baseline guard, and --print-schema."
     },
     {
       "file": "scripts/tolerance_bearing_check.py",
-      "summary": "Exact-rational worst-case wall/chamfer bearing land, conforming projected bearing + lug tear-out (e/D, AISC 360-22 J3.11), DIN 2197-1 blind-tap wall/runout/venting, O-ring squeeze/fill/stretch/swell/pressure-extrusion gate, and bolt torque (ISO 6789-1 error, T_prev, F_loss, VDI 2230 separated-friction von Mises)."
+      "summary": "Exact-rational bearing land & lug tear-out (e/D, AISC 360-22 J3.11), DIN 2197-1 blind/through taps (STI/key-locking inserts, stack bottoming, radial/fillet wall, venting), O-ring grooves (5 gland types, stretch/swell/extrusion), bolt torque (ISO 261 presets, ISO 6789-1 error, T_prev, F_loss, VDI 2230 von Mises, under-head bearing), fastener-spring-stack (ISO 4762, DIN 2093/2092, helical, leaf, radial overlap), pin-locating, and --print-schema."
     }
   ],
   "evals": {
     "file": "evals/prompts.json",
-    "cases": 28,
-    "pairs": 12,
+    "cases": 36,
+    "pairs": 16,
     "triggers_file": "evals/trigger_prompts.json",
     "trigger_cases": 22,
     "runner": "scripts/run_skill_evals.py"
   },
   "tests": {
     "file": "tests/test_scripts.py",
-    "checks": 32
+    "checks": 40
   }
 }

@@ -11,7 +11,7 @@
   "source_artifacts": {
     "cad_step": {
       "path": "rev_b_fixed.step",
-      "sha256": "2091930810b3fd7293814c34dfd467170a59023aef1e14cd6c7e56480d958d8e"
+      "sha256": "ab5c12750ef5c7d9183477d9313ada49854eb4993ebbe1ef13850f628152e4ad"
     }
   },
   "cad_parts": [

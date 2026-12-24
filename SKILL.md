@@ -15,7 +15,7 @@ compatibility: >-
   Python 3.10+ stdlib; optional FreeCAD Part or build123d/OCP for 3D STEP
   audits; runs offline.
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
 ---
 
 # Mechanical Design & DfX — practical engineering playbook
@@ -40,13 +40,13 @@ metadata:
 Static "0-collision in final state" checks and prose checklists routinely ship unbuildable hardware. Separate:
 
 1. **Deterministic geometric & tabular gates (code-checked, fail-closed):**
-   Run the bundled scripts with `--json` (JSON input contracts in `schemas/*.schema.json`; `--input -` / `--plan -` accept stdin). Only exit `0` (`PASS`) clears a gate (`1` = `INCONCLUSIVE`, `2` = `FAIL`, `3` = `WARN`, `64` = `USAGE_ERROR`):
-   - `scripts/cad_dfa_audit.py` — static interference (`1e-6 mm³`), ordered linear trajectory sweep `T_i(s)` with tolerance-scaled Lipschitz + selective-fuse swept certification, 3D socket/wrench envelopes, grounded support graph + drop-through, and step-invariant `gap(z)` with `stations`.
-   - `scripts/tolerance_bearing_check.py` — exact-rational worst-case wall/chamfer bearing land, conforming projected bearing + lug tear-out (`e/D`, AISC §J3.11), DIN 2197-1 blind-tap wall/runout/venting, O-ring squeeze/fill/stretch/swell/pressure-extrusion gate, and bolt torque (`ISO 6789-1` error, `T_prev`, `F_loss`, VDI 2230 separated-friction von Mises).
-   - `scripts/ergonomics_check.py` — mass/lift + rated WLL/sling-angle verification, overhead/horizontal third-hand gate, bench CoG tilt (`10°`) & overturning stability, and symmetric jack-screw / rated aid disassembly check.
-   - `scripts/dfm_inspection_check.py` — `ISO 14253-1:2017` (`1.65·u_c`) vs conservative `U` metrology guard banding + `TUR`, pocket corner clearance & `L³/D⁴` cantilever deflection, and sheet-metal bend/flange/hole/PEM edge rules.
-   - `scripts/cots_envelope_check.py` — separates `numeric_status` from `provenance_status`/`evidence_status` (`artifact_hashed`/`self_attested`/`unverified`/`hash_mismatch`), requires authoritative `source_type`, verifies optional SHA-256 `evidence_file` pinning (`--require-evidence-files`), enforces unioned environments, exact-`Fraction` piecewise `derating_curve`, and `warn_headroom` (`exit 3`).
-   - `scripts/ssot_bom_check.py` — 1:1 CAD↔BOM↔drawing↔schematic↔torque reconciliation separating `tabular_consistency_status` from `provenance_status` via optional SHA-256 `source_artifacts` pinning (`--require-source-artifacts`), `cad_status` (`modeled`/`unmodeled_discrete`/`bulk_consumable` `"AR"`), tight mass rollups, `lube_or_locker_pn`, and `--baseline` FFF ECO delta checks.
+   Run bundled scripts with `--json` (`--print-schema` prints the `schemas/*.schema.json` contract; `--input -` / `--plan -` accept stdin). Only exit `0` (`PASS`) clears a gate (`1` = `INCONCLUSIVE`, `2` = `FAIL`, `3` = `WARN`, `64` = `USAGE_ERROR`):
+   - `scripts/cad_dfa_audit.py` — automatic `disconnected_solids` gate, static interference (`1e-6 mm³`), ordered single/group linear sweeps `T_i(s)` with `fnmatch` globs + Lipschitz/selective-fuse certification, 3D tool probes (`cylinder`, `stepped_cylinder`, `line_segment_cylinder`, `wrench_arc`, `full_revolution`), grounded support graph, `gap(z)`, and `--list-parts` / `--export-mass-props` (B-Rep volume & CoG).
+   - `scripts/tolerance_bearing_check.py` — exact-rational bearing land & lug tear-out (`e/D`, AISC §J3.11), DIN 2197-1 blind/through taps (STI/key-locking inserts, stack bottoming, radial/fillet wall, venting), O-ring grooves (5 gland types, stretch/swell/extrusion), bolt torque (`ISO 261` presets, `ISO 6789-1` error, `T_prev`, `F_loss`, VDI 2230 von Mises, under-head bearing), `fastener-spring-stack` (`ISO 4762`, `DIN 2093`/`2092` disc/helical/leaf + radial overlap), and `pin-locating`.
+   - `scripts/ergonomics_check.py` — mass/lift + rated WLL/sling-angle verification, overhead/inverted mass ceiling (`> 5 kg` WARN, `> 10 kg` FAIL without lift), quantitative guide engagement / withdrawal stroke / attached-tether slack, `component_library` CoG `10°` tilt stability, and symmetric jack-screw disassembly.
+   - `scripts/dfm_inspection_check.py` — `ISO 14253-1:2017` (`1.65·u_c`) vs conservative `U` guard banding (two-sided + one-sided USL/LSL) & `TUR`, pocket corner clearance & `L³/D⁴` deflection, sheet-metal bend/PEM rules, and `stock-allowance` cleanup checks.
+   - `scripts/cots_envelope_check.py` — multi-mode `operating_modes` (`rated` active vs `rated_survival` passive), asymmetric margins/warn headroom, mandatory `part_number` & `source_type`, `self_attested -> WARN (exit 3)` default unless `--allow-self-attested`, SHA-256 `evidence_file` + `evidence_quote` verification, `derating_curve`, and tabular `IEC 60204-1` `safety_interlocks`.
+   - `scripts/ssot_bom_check.py` — anti-tautology 1:1 SSOT reconciliation (`--bom-csv`, `extract_checks`, `upstream_step_sha256_path`, `cad_mass_props_sync`, non-empty `assembly_drawings`, fail-closed non-initial revision `--baseline` guard), `parent_assembly` hierarchy, `mass_ledger`, designator ranges + `external_support` scope, `port_connections`/`routed_lengths`, and pluggable `--standards-registry`.
    - `scripts/run_skill_evals.py` — validates `evals/prompts.json` and `evals/trigger_prompts.json`, emits prompts, and runs stdlib offline paired scoring (`--score`, `--compare`, `--score-triggers`).
 2. **Human & shop-floor engineering gates (explicitly escalated — never auto-closed by an agent):**
    - **Load, safety & regulatory basis:** governing load cases, safety factors, Hertzian/non-conforming contact checks (`FEMis`), hazard-specific risk assessment, and applicable codes.
@@ -89,7 +89,8 @@ Load a reference file on demand when its gate is active.
 - **Bearing land, tear-out & O-rings:** verify `w_eff = t_min - c_in_max - c_out_max > 0`, projected stress `F / A_proj`, lug `e/D >= 1.2` (`< 1.5` warn) + AISC §J3.11 tear-out, and O-ring worst-case squeeze/fill including stretch, thermal/swell, and fail-closed pressure extrusion limits.
 - **Bolts & blind taps:** verify torque inside calibrated tool window with ISO 6789-1 error, `T_prev`, and `F_loss` against both proof/VDI 2230 combined yield and minimum clamp; blind taps include drill-point cone + DIN 2197-1 chamfer + chip clearance, wall `>= max(1.5 mm, 0.5·D)`, and venting in sealed cavities.
 - **Handling, stability & metrology:** verify hoist WLL/sling angles (`eyebolt_fixed` axial/45° rules), `>= 10°` bench tilt in every service state, `>= 2` symmetric jack screws, and `ISO 14253-1:2017` guard bands + `TUR >= 4:1` (never inspect `<= ±0.02 mm` with calipers).
-- **COTS, safety & SSOT:** missing or non-authoritative COTS `source_type` fails closed (`exit 1`); calculators verify arithmetic/tabular consistency and optional SHA-256 file digests, while humans verify source PDF/drawing transcription; E-stop is Stop Category 0 or 1 only (never 2); non-interchangeable post-release geometry changes require new part numbers (`--baseline`).
+- **COTS, safety & SSOT:** missing `part_number` or non-authoritative `source_type` fails closed (`exit 1`); unpinned `self_attested` COTS emits `WARN` (`exit 3`) by default; E-stop is Stop Category 0 or 1 only (never 2); non-initial revisions require `--baseline` (or `--initial-release`); never pass tautological single-script SSOT JSON without external CSV/`extract_checks`/STEP-hash verification.
+- **Anti-cheat & visual drawing discipline:** never truncate tool probes, shrink CAD fastener heads/catalog sizes (`ISO 4762`/`DIN 2093`), or excuse floating disconnected solids to pass checks; visually inspect rendered 2D drawing sheets at `>= 200 dpi` before `RELEASE-CANDIDATE` (text-only agents MUST log 2D drawing visual inspection as an open Human Gate).
 
 ## Failure triage (symptom → cause → decisive check → fix)
 

@@ -1,0 +1,6 @@
+Generic Wide-Range RTD Datasheet — Rev 4
+Part Number: RTD-WIDE-100
+Table 1 — Environmental & Operating Ratings
+Operating Temperature Range: 200.0 K to 450.0 K
+Operating Pressure Range: 0 Pa to 500000 Pa
+Compatible Media / Environments: clean_dry_gas, ambient

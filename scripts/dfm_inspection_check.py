@@ -24,6 +24,8 @@ Stdlib only (Python 3.10+). Run with no arguments for a built-in self-test.
 from __future__ import annotations
 
 import argparse
+import difflib
+import inspect
 import json
 import math
 import numbers
@@ -35,9 +37,29 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "dfm_inspection"
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "dfm_inspection.schema.json"
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 GUARD_RULES = {"iso14253_95", "conservative_U", "simple"}
+
+
+def _validate_allowed_keys(obj: dict[str, Any], allowed: set[str], context: str) -> None:
+    extra = sorted(set(obj.keys()) - allowed)
+    if not extra:
+        return
+    allowed_sorted = sorted(allowed)
+    hints = []
+    for k in extra:
+        close = difflib.get_close_matches(k, allowed_sorted, n=1, cutoff=0.5)
+        hints.append(f"{k!r} (did you mean {close[0]!r}?)" if close else repr(k))
+    raise ValueError(f"{context}: unknown key(s) {', '.join(hints)}; allowed keys: {allowed_sorted}")
+
+
+def _print_schema() -> int:
+    if not SCHEMA_FILE.is_file():
+        raise FileNotFoundError(f"Schema file not found: {SCHEMA_FILE}")
+    print(SCHEMA_FILE.read_text(encoding="utf-8"), end="")
+    return 0
 
 
 class _CLIUsageError(Exception):
@@ -124,7 +146,7 @@ def _worst_status(statuses: list[str]) -> str:
 
 def check_metrology_guardband(
     *,
-    usl: Any,
+    usl: Any = None,
     lsl: Any = None,
     one_sided: bool = False,
     u_expanded: Any = None,
@@ -135,33 +157,41 @@ def check_metrology_guardband(
     fail_on_low_tur: bool = False,
     measured_value: Any = None,
 ) -> dict[str, Any]:
-    """Verify metrology TUR and ISO 14253-1:2017 / conservative-U conformity guard band."""
+    """Verify metrology TUR and ISO 14253-1:2017 / conservative-U guard band (two-sided, one-sided upper OR lower)."""
     is_one = _require_bool(one_sided, "one_sided")
     strict_tur = _require_bool(fail_on_low_tur, "fail_on_low_tur")
     if rule not in GUARD_RULES:
         raise ValueError(f"rule must be one of {sorted(GUARD_RULES)}")
 
-    usl_f = _to_fraction(usl, "usl")
     k_f = _to_fraction(k_factor, "k_factor")
     tur_req = _to_fraction(min_tur, "min_tur")
     if k_f <= 0 or tur_req <= 0:
         raise ValueError("k_factor and min_tur must be > 0")
 
-    lsl_f: Fraction | None = None
+    usl_f: Fraction | None = _to_fraction(usl, "usl") if usl is not None else None
+    lsl_f: Fraction | None = _to_fraction(lsl, "lsl") if lsl is not None else None
+    one_sided_dir: str | None = None
+
     if is_one:
-        if lsl is not None:
-            raise ValueError("Cannot specify lsl when one_sided=true")
-        if usl_f <= 0:
-            raise ValueError("one_sided metrology check requires usl > 0")
+        if (usl_f is None) == (lsl_f is None):
+            raise ValueError("one_sided metrology check requires exactly one of usl (upper limit) or lsl (lower limit)")
+        if usl_f is not None:
+            if usl_f <= 0:
+                raise ValueError("one_sided upper metrology check requires usl > 0")
+            one_sided_dir = "upper"
+        else:
+            assert lsl_f is not None
+            if lsl_f <= 0:
+                raise ValueError("one_sided lower metrology check requires lsl > 0")
+            one_sided_dir = "lower"
     else:
-        if lsl is None:
-            raise ValueError("Two-sided metrology check requires lsl (or set one_sided=true)")
-        lsl_f = _to_fraction(lsl, "lsl")
+        if usl_f is None or lsl_f is None:
+            raise ValueError("Two-sided metrology check requires both usl and lsl (or set one_sided=true)")
         if usl_f <= lsl_f:
             raise ValueError("Require usl > lsl")
 
     meas_f = _to_fraction(measured_value, "measured_value") if measured_value is not None else None
-    if is_one and meas_f is not None and meas_f < 0:
+    if one_sided_dir == "upper" and meas_f is not None and meas_f < 0:
         raise ValueError("measured_value must be >= 0 for one_sided upper limit")
 
     if u_expanded is None and u_c is None:
@@ -171,6 +201,7 @@ def check_metrology_guardband(
             "status": "INCONCLUSIVE",
             "rule": rule,
             "one_sided": is_one,
+            "one_sided_direction": one_sided_dir,
             "tur": None,
             "guard_band": None,
             "acceptance_zone": None,
@@ -202,14 +233,26 @@ def check_metrology_guardband(
         g = Fraction(0)
         guard_basis = "simple_acceptance_zero_guardband"
 
-    if is_one:
+    accept_lo: Fraction | None = None
+    accept_hi: Fraction | None = None
+    reject_lo: Fraction | None = None
+    reject_hi: Fraction | None = None
+
+    if one_sided_dir == "upper":
+        assert usl_f is not None
         tur = usl_f / u_exp_f
         accept_lo = Fraction(0)
         accept_hi = usl_f - g
         reject_hi = usl_f + g
         collapsed = accept_hi <= 0
-    else:
+    elif one_sided_dir == "lower":
         assert lsl_f is not None
+        tur = lsl_f / u_exp_f
+        accept_lo = lsl_f + g
+        reject_lo = lsl_f - g
+        collapsed = False
+    else:
+        assert usl_f is not None and lsl_f is not None
         tur = (usl_f - lsl_f) / (2 * u_exp_f)
         accept_lo = lsl_f + g
         accept_hi = usl_f - g
@@ -234,7 +277,8 @@ def check_metrology_guardband(
 
     meas_verdict: str | None = None
     if meas_f is not None:
-        if is_one:
+        if one_sided_dir == "upper":
+            assert accept_hi is not None and reject_hi is not None
             if not collapsed and meas_f <= accept_hi:
                 meas_verdict = "PASS"
             elif meas_f > reject_hi:
@@ -249,7 +293,24 @@ def check_metrology_guardband(
                 reasons.append(
                     f"Measured value {float(meas_f):.6g} lies in uncertainty zone ({float(accept_hi):.6g}, {float(reject_hi):.6g}]."
                 )
+        elif one_sided_dir == "lower":
+            assert accept_lo is not None and reject_lo is not None
+            if meas_f >= accept_lo:
+                meas_verdict = "PASS"
+            elif meas_f < reject_lo:
+                meas_verdict = "FAIL"
+                statuses.append("FAIL")
+                reasons.append(
+                    f"Measured value {float(meas_f):.6g} falls below lower rejection limit {float(reject_lo):.6g}."
+                )
+            else:
+                meas_verdict = "INCONCLUSIVE"
+                statuses.append("INCONCLUSIVE")
+                reasons.append(
+                    f"Measured value {float(meas_f):.6g} lies in lower uncertainty zone [{float(reject_lo):.6g}, {float(accept_lo):.6g})."
+                )
         else:
+            assert accept_lo is not None and accept_hi is not None and reject_lo is not None and reject_hi is not None
             if not collapsed and accept_lo <= meas_f <= accept_hi:
                 meas_verdict = "PASS"
             elif meas_f < reject_lo or meas_f > reject_hi:
@@ -272,13 +333,17 @@ def check_metrology_guardband(
         "rule": rule,
         "guard_basis": guard_basis,
         "one_sided": is_one,
+        "one_sided_direction": one_sided_dir,
         "u_c": float(u_c_f),
         "u_expanded": float(u_exp_f),
         "k_factor": float(k_f),
         "guard_band": float(g),
         "tur": float(tur),
         "min_tur": float(tur_req),
-        "acceptance_zone": [float(accept_lo), float(accept_hi)],
+        "acceptance_zone": [
+            float(accept_lo) if accept_lo is not None else None,
+            float(accept_hi) if accept_hi is not None else None,
+        ],
         "measured_value": float(meas_f) if meas_f is not None else None,
         "measured_verdict": meas_verdict,
         "reasons": reasons,
@@ -437,16 +502,71 @@ def check_sheet_metal(
     }
 
 
+def check_stock_allowance(
+    *,
+    raw_stock_nom_mm: Any,
+    finished_max_mm: Any,
+    stock_minus_tol_mm: Any = 0,
+    warp_allowance_mm: Any = 0,
+    machined_sides: int = 2,
+    min_skim_per_side_mm: Any = Fraction(1, 2),
+) -> dict[str, Any]:
+    """Verify raw stock thickness/diameter guarantees positive cleanup allowance after mill minus tolerance & warp (U4)."""
+    if _is_bool_like(machined_sides) or not isinstance(machined_sides, int) or machined_sides not in (1, 2):
+        raise ValueError("machined_sides must be integer 1 or 2")
+    raw_nom = _to_fraction(raw_stock_nom_mm, "raw_stock_nom_mm")
+    fin_max = _to_fraction(finished_max_mm, "finished_max_mm")
+    minus_tol = _to_fraction(stock_minus_tol_mm, "stock_minus_tol_mm")
+    warp = _to_fraction(warp_allowance_mm, "warp_allowance_mm")
+    skim = _to_fraction(min_skim_per_side_mm, "min_skim_per_side_mm")
+    if raw_nom <= 0 or fin_max <= 0:
+        raise ValueError("raw_stock_nom_mm and finished_max_mm must be > 0")
+    if minus_tol < 0 or warp < 0 or skim < 0:
+        raise ValueError("stock_minus_tol_mm, warp_allowance_mm, and min_skim_per_side_mm must be >= 0")
+
+    raw_min = raw_nom - minus_tol - warp
+    req_raw = fin_max + machined_sides * skim
+    margin = raw_min - req_raw
+
+    statuses = ["PASS"]
+    reasons: list[str] = []
+    if raw_min < fin_max:
+        statuses.append("FAIL")
+        reasons.append(
+            f"Negative stock allowance: worst-case raw stock {float(raw_min):.4g} mm "
+            f"(nom {float(raw_nom):g} - tol {float(minus_tol):g} - warp {float(warp):g}) "
+            f"< finished_max_mm {float(fin_max):.4g} mm — select next larger stock gauge."
+        )
+    elif margin < 0:
+        statuses.append("FAIL")
+        reasons.append(
+            f"Insufficient cleanup allowance: raw_min {float(raw_min):.4g} mm < required "
+            f"{float(req_raw):.4g} mm (finished_max {float(fin_max):g} + {machined_sides}*{float(skim):g} mm)."
+        )
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "check": "stock_allowance",
+        "status": _worst_status(statuses),
+        "raw_stock_nom_mm": float(raw_nom),
+        "raw_stock_min_mm": float(raw_min),
+        "finished_max_mm": float(fin_max),
+        "machined_sides": machined_sides,
+        "required_raw_min_mm": float(req_raw),
+        "allowance_margin_mm": float(margin),
+        "reasons": reasons,
+    }
+
+
 def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise ValueError("Batch input must be a JSON object")
-    extra = set(spec.keys()) - {"checks"}
-    if extra:
-        raise ValueError(f"Unknown top-level key(s) in DFM batch JSON: {sorted(extra)}")
+    _validate_allowed_keys(spec, {"checks"}, "dfm_inspection")
     dispatch = {
         "metrology_guardband": check_metrology_guardband,
         "pocket_tool": check_pocket_tool,
         "sheet_metal": check_sheet_metal,
+        "stock_allowance": check_stock_allowance,
     }
     checks = spec.get("checks")
     if not isinstance(checks, list) or not checks:
@@ -458,8 +578,11 @@ def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
         kind = item.get("type")
         if kind not in dispatch:
             raise ValueError(f"checks[{idx}].type must be one of {sorted(dispatch)}")
+        fn = dispatch[kind]
+        allowed_params = set(inspect.signature(fn).parameters.keys()) | {"type", "id"}
+        _validate_allowed_keys(item, allowed_params, f"checks[{idx}] ({kind})")
         params = {k: v for k, v in item.items() if k not in ("type", "id")}
-        res = dispatch[kind](**params)
+        res = fn(**params)
         if "id" in item:
             res["id"] = item["id"]
         results.append(res)
@@ -473,7 +596,7 @@ def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _self_test() -> int:
-    # 1. Metrology guardband: missing U -> INCONCLUSIVE, collapsed caliper -> FAIL, 4:1 mic -> PASS
+    # 1. Metrology guardband: missing U -> INCONCLUSIVE, collapsed caliper -> FAIL, 4:1 mic -> PASS, lower one-sided
     assert check_metrology_guardband(lsl=Decimal("9.98"), usl=Decimal("10.02"))["status"] == "INCONCLUSIVE"
     assert check_metrology_guardband(
         lsl=Decimal("9.98"), usl=Decimal("10.02"), u_expanded=Decimal("0.02"), rule="conservative_U"
@@ -483,6 +606,10 @@ def _self_test() -> int:
         rule="iso14253_95", measured_value=Decimal("10.01"),
     )
     assert r_ok["status"] == "PASS" and r_ok["tur"] == 4.0
+    r_low = check_metrology_guardband(
+        lsl=Decimal("4.0"), one_sided=True, u_expanded=Decimal("0.5"), measured_value=Decimal("4.6"),
+    )
+    assert r_low["status"] == "PASS" and r_low["one_sided_direction"] == "lower"
     # 2. Pocket tool: halving D at fixed L gives exact 16x deflection
     r_pt = check_pocket_tool(
         pocket_depth_mm=12, corner_radius_mm=3, cutter_dia_mm=4,
@@ -492,13 +619,17 @@ def _self_test() -> int:
     # 3. Sheet metal
     assert check_sheet_metal(thickness_mm=2, bend_radius_mm=2, flange_length_mm=10, hole_to_bend_mm=7)["status"] == "PASS"
     assert check_sheet_metal(thickness_mm=2, bend_radius_mm=2, pem_edge_mm=4, pem_min_edge_mm=Decimal("5.6"))["status"] == "FAIL"
-    print("OK: dfm_inspection_check self-test passed (metrology-guardband, pocket-tool, sheet-metal).")
+    # 4. Stock allowance: 16 mm plate (-0.8 mm) -> 16.1 mm finished fails; 20 mm plate passes
+    assert check_stock_allowance(raw_stock_nom_mm=16, stock_minus_tol_mm=Decimal("0.8"), finished_max_mm=Decimal("16.1"))["status"] == "FAIL"
+    assert check_stock_allowance(raw_stock_nom_mm=20, stock_minus_tol_mm=Decimal("0.8"), finished_max_mm=Decimal("16.1"))["status"] == "PASS"
+    print("OK: dfm_inspection_check self-test passed (metrology-guardband, pocket-tool, sheet-metal, stock-allowance).")
     return 0
 
 
 def _build_parser() -> _SilentArgParser:
     p = _SilentArgParser(description="Deterministic Gate 5 DFM & metrology inspection screening gate.")
     p.add_argument("--input", help="Batch JSON input file or '-' for stdin (mutually exclusive with subcommands)")
+    p.add_argument("--print-schema", action="store_true", help="Print the Draft 2020-12 JSON Schema and exit 0")
     p.add_argument("--json", action="store_true", dest="as_json", default=False, help="Emit strict JSON output")
     sub = p.add_subparsers(dest="cmd")
 
@@ -506,7 +637,7 @@ def _build_parser() -> _SilentArgParser:
         sp.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     mg = sub.add_parser("metrology-guardband", help="ISO 14253-1:2017 / conservative-U guard band & TUR check")
-    mg.add_argument("--usl", required=True)
+    mg.add_argument("--usl", default=None)
     mg.add_argument("--lsl", default=None)
     mg.add_argument("--one-sided", action="store_true")
     mg.add_argument("--u-expanded", default=None)
@@ -541,6 +672,15 @@ def _build_parser() -> _SilentArgParser:
     sm.add_argument("--pem-min-edge", default=None)
     sm.add_argument("--min-bend-factor", default="1")
     add_json(sm)
+
+    sa = sub.add_parser("stock-allowance", help="Raw stock minus-tolerance & warp vs finished max + skim allowance")
+    sa.add_argument("--raw-stock-nom", required=True)
+    sa.add_argument("--finished-max", required=True)
+    sa.add_argument("--stock-minus-tol", default="0")
+    sa.add_argument("--warp-allowance", default="0")
+    sa.add_argument("--machined-sides", type=int, default=2)
+    sa.add_argument("--min-skim-per-side", default="0.5")
+    add_json(sa)
     return p
 
 
@@ -573,6 +713,8 @@ def main(argv: list[str] | None = None) -> int:
 
     as_json = bool(getattr(ns, "as_json", False) or want_json)
     try:
+        if ns.print_schema:
+            return _print_schema()
         if ns.input is not None and ns.cmd is not None:
             return _emit_error(as_json, "INVALID_ARGS", "Cannot combine --input batch file with a subcommand")
         if ns.input is not None:
@@ -616,11 +758,20 @@ def main(argv: list[str] | None = None) -> int:
                 pem_min_edge_mm=_parse_cli_decimal(ns.pem_min_edge, "--pem-min-edge"),
                 min_bend_radius_factor=_parse_cli_decimal(ns.min_bend_factor, "--min-bend-factor"),
             )
+        elif ns.cmd == "stock-allowance":
+            payload = check_stock_allowance(
+                raw_stock_nom_mm=_parse_cli_decimal(ns.raw_stock_nom, "--raw-stock-nom"),
+                finished_max_mm=_parse_cli_decimal(ns.finished_max, "--finished-max"),
+                stock_minus_tol_mm=_parse_cli_decimal(ns.stock_minus_tol, "--stock-minus-tol"),
+                warp_allowance_mm=_parse_cli_decimal(ns.warp_allowance, "--warp-allowance"),
+                machined_sides=ns.machined_sides,
+                min_skim_per_side_mm=_parse_cli_decimal(ns.min_skim_per_side, "--min-skim-per-side"),
+            )
         else:
             return _emit_error(
                 as_json,
                 "INVALID_ARGS",
-                "Provide --input <batch.json|-> or one of: metrology-guardband, pocket-tool, sheet-metal",
+                "Provide --input <batch.json|->, --print-schema, or one of: metrology-guardband, pocket-tool, sheet-metal, stock-allowance",
             )
     except FileNotFoundError as exc:
         return _emit_error(as_json, "MISSING_FILE", str(exc))

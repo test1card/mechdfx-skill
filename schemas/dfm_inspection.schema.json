@@ -15,11 +15,11 @@
           {
             "type": "object",
             "additionalProperties": false,
-            "required": ["type", "usl"],
+            "required": ["type"],
             "properties": {
               "id": { "type": "string", "minLength": 1 },
               "type": { "const": "metrology_guardband" },
-              "usl": { "type": "number" },
+              "usl": { "type": ["number", "null"] },
               "lsl": { "type": ["number", "null"] },
               "one_sided": { "type": "boolean" },
               "u_expanded": { "type": ["number", "null"] },
@@ -65,6 +65,21 @@
               "pem_edge_mm": { "type": ["number", "null"] },
               "pem_min_edge_mm": { "type": ["number", "null"] },
               "min_bend_radius_factor": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "raw_stock_nom_mm", "finished_max_mm"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "type": { "const": "stock_allowance" },
+              "raw_stock_nom_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "finished_max_mm": { "type": "number", "exclusiveMinimum": 0 },
+              "stock_minus_tol_mm": { "type": "number", "minimum": 0 },
+              "warp_allowance_mm": { "type": "number", "minimum": 0 },
+              "machined_sides": { "enum": [1, 2] },
+              "min_skim_per_side_mm": { "type": "number", "minimum": 0 }
             }
           }
         ]

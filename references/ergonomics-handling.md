@@ -11,13 +11,17 @@ Gravity and alignment work against the technician whenever a part is installed f
 
 - **Fail-closed rule (`scripts/ergonomics_check.py`):** ANY `overhead`, `inverted`, OR `horizontal`
   install with `mass_kg > 2 kg` (configurable default) **OR** `simultaneous_items >= 2` (e.g., cover +
-  loose gasket/shim) **MUST** incorporate a passive mechanical holding/alignment feature:
-  - **2 asymmetric guide studs / dowel pins** (longer than fastener engagement, chamfered nose) taking
-    weight and clocking the part before the first bolt starts.
-  - **Resting lip, shelf, keyhole slot, or bayonet ledge** allowing hands-free hanging.
-  - **Hinged cover or captive retention lanyard** for routine service doors.
-  - **Retained seal grooves** (dovetail O-ring groove, captive gasket tabs, or bonded seal).
-  - **Dedicated assembly fixture / lift table** called out explicitly on the assembly drawing and BOM.
+  loose gasket/shim) **MUST** incorporate a passive mechanical holding/alignment feature. In addition,
+  `overhead` / `inverted` installs **without a rated lifting provision** emit **`WARN` above `5 kg`** and
+  **`FAIL` above `10 kg`** (configurable `overhead_warn_limit_kg` / `overhead_fail_limit_kg`) — guide studs
+  alone never clear an unsupported heavy overhead lift:
+  - **2 asymmetric guide studs / dowel pins** with quantitative `guide_engagement_mm >= critical_guided_stroke_mm`
+    (longer than delicate seal/stem engagement; omitting `guide_engagement_mm` when `critical_guided_stroke_mm > 0`
+    fails closed as `INCONCLUSIVE`).
+  - **Withdrawal clearance & tethered leads:** verify `withdrawal_stroke_mm <= available_clearance_mm` and
+    every `attached_tethers` entry is either `unmated_before_move: true` or has `slack_mm >= withdrawal_stroke_mm
+    + min_service_margin_mm`.
+  - **Resting lip, shelf, keyhole slot, hinged cover, retained seal groove, or rated lift stand** (`lift_point_z_mm > cog_z_mm`).
 
 ## 2. Configurable mass screening, RNLE / ISO 11228 scope & lifting hardware
 
@@ -69,7 +73,8 @@ implemented in `scripts/ergonomics_check.py` — **not** a complete ergonomic co
 ## 3. Bench center-of-gravity (CoG) stability & tilt-angle gates
 
 Run `scripts/ergonomics_check.py` `cog_stability` across **every** assembly and partial-disassembly state
-(supplying per-state `support_polygon_mm` overrides and explicit `support_plane_z_mm` whenever feet change):
+(using `component_library` populated directly from `cad_dfa_audit.py --export-mass-props` to avoid duplicated
+mass/CoG tables, and supplying per-state `support_polygon_mm` overrides + explicit `support_plane_z_mm` whenever feet change):
 1. **Interior margin:** aggregate CoG must project strictly inside the 2D convex hull of active support
    pads (`signed_edge_margin_mm > 0`, `WARN` below `10%` of minimum footprint span).
 2. **Static tilt-angle gate (`IEC 61010-1` Cl. 7.4 / `IEC 62368-1` Cl. 8.6 benchmarks):** require

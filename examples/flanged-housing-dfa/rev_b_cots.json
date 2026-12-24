@@ -24,7 +24,10 @@
           "clean_dry_gas",
           "ambient"
         ]
-      }
+      },
+      "evidence_file": "rtd_wide_100_datasheet.txt",
+      "evidence_sha256": "d66a7152ad0fc643ebfab259f07420d18f9973548a354045fe76f29025555774",
+      "evidence_quote": "Operating Temperature Range: 200.0 K to 450.0 K"
     }
   ]
 }

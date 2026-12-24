@@ -1,23 +1,30 @@
 #!/usr/bin/env python3
-"""Deterministic SSOT 1:1 reconciliation across CAD, BOM, drawing callouts, schematics, and ECO baselines.
+"""Deterministic SSOT 1:1 reconciliation across CAD, BOM, drawings, schematics, native sources & ECO baselines.
 
-Catches hardware release drift before machining or procurement using exact Decimal JSON
-ingestion and symmetric presence checks (never silently skipping missing attributes):
-  - Duplicate part numbers, balloons, or schematic designators
+Catches hardware release drift before machining or procurement using exact Decimal JSON ingestion,
+symmetric presence checks, native cross-file verification, and fail-closed revision governance:
+  - Duplicate part numbers, (drawing_id, balloon) keys, or expanded schematic designators
   - CAD <-> BOM 1:1 reconciliation: cad_status ('modeled' | 'unmodeled_discrete' | 'bulk_consumable'),
-    qty (including 'AR' for bulk_consumable), uom, per-part mass (tight default 0.2 g / 1%), material,
-    length; rejects contradictions where a non-modeled BOM item also appears in cad_parts
-  - Separate mass rollups (modeled, unmodeled_discrete, consumable, unquantified 'AR') with 0.5% rollup default
-  - BOM <-> Drawing callouts (balloon, P/N, qty/'AR', uom, torque, length, and material)
-  - Schematic <-> BOM designators (enforcing requires_designator=true items cannot be skipped)
-  - Assembly-manual fastener torques <-> BOM (bidirectional + optional lube_or_locker_pn BOM presence)
-  - Optional --baseline <prev_ssot.json> FFF interchangeability delta check (flags physical deltas
-    under an unchanged P/N unless explicitly signed off with fff_interchangeable=true + fff_rationale)
+    qty (including 'AR' for bulk_consumable), uom, per-part mass (0.2 g / 1%), material, length,
+    multi-level hierarchy (`parent_assembly`), and `definition_type` (`inline_bom_dimensions`
+    requires non-empty `envelope_dims_mm` + `stock_spec`)
+  - Tiered mass rollups + optional `mass_ledger` reconciling CAD dry mass and explicit adjustments
+    against `title_block_mass_kg`
+  - BOM <-> Drawing callouts (scoped by optional `drawing_id`; `assembly_drawings` rejects 0-balloon sheets)
+  - Schematic <-> BOM designators: range expansion (`R1-R4`, `EK4.1–EK4.4` <-> qty), `scope`
+    (`product` vs `external_support`), and mandatory `requires_designator=true` enforcement
+  - Assembly-manual fastener torques <-> BOM (bidirectional + optional `lube_or_locker_pn`)
+  - Optional `port_connections` (capacity vs connected count) and `routed_lengths` (cable/tube slack)
+  - Anti-tautology native source checks: SHA-256 `source_artifacts`, declarative `extract_checks`,
+    `upstream_step_sha256_path` staleness guard, `--bom-csv` external tabular cross-check, and
+    external pluggable `--standards-registry <json>` (0% hardcoded regional standards)
+  - Fail-closed ECO baseline check: non-initial `document_header.revision` requires `--baseline`
+    (or explicit `--initial-release`) to verify FFF interchangeability deltas
 
 Fail-closed exit codes:
   0  : PASS
-  1  : INCONCLUSIVE (missing mass on modeled/unmodeled_discrete rows)
-  2  : FAIL / REJECT (genuine SSOT / FFF discrepancy)
+  1  : INCONCLUSIVE (missing required mass, missing source artifact, or non-initial revision without --baseline)
+  2  : FAIL / REJECT (genuine SSOT / FFF / SHA-256 / native-source / registry discrepancy)
   3  : WARN / MARGINAL
   64 : USAGE_ERROR (invalid CLI arguments, missing file, invalid JSON, or schema error)
 
@@ -27,6 +34,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+import csv
+import difflib
 import hashlib
 import json
 import math
@@ -40,14 +49,22 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "ssot_bom"
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "ssot_package.schema.json"
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+YEAR_RE = re.compile(r"(?:[:\-]\s*(?:19|20)\d{2}\b|-\d{2}\b)")
+RANGE_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9_.-]*?)(\d+)\s*(?:-|\u2013|\.\.)\s*([A-Za-z][A-Za-z0-9_.-]*?)?(\d+)\Z")
+
 VERIFICATION_BOUNDARY = (
-    "Calculator verifies 1:1 tabular consistency across supplied JSON exports and optional SHA-256 artifact digests; "
-    "human verification that JSON tables faithfully reflect native CAD/PDF drawings remains mandatory."
+    "Calculator verifies 1:1 tabular consistency across supplied JSON/CSV exports, declarative extract_checks, "
+    "and SHA-256 artifact digests; human verification that drawings/PDFs match native geometry (incl. >=200 dpi "
+    "visual inspection of 2D sheets) remains mandatory."
 )
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 CAD_STATUSES = {"modeled", "unmodeled_discrete", "bulk_consumable"}
+DEFINITION_TYPES = {"detail_drawing", "inline_bom_dimensions", "assembly_drawing", "cots_or_standard"}
+DESIGNATOR_SCOPES = {"product", "external_support"}
+INITIAL_REVISIONS = {"0", "1", "A", "0.0", "0.1", "REV0", "REV1", "REVA", "REV 0", "REV 1", "REV A", "INITIAL", "DRAFT", "WIP"}
 
 
 class _CLIUsageError(Exception):
@@ -61,6 +78,25 @@ class _JSONFormatError(ValueError):
 class _SilentArgParser(argparse.ArgumentParser):
     def error(self, message: str) -> None:
         raise _CLIUsageError(message)
+
+
+def _validate_allowed_keys(obj: dict[str, Any], allowed: set[str], context: str) -> None:
+    extra = sorted(set(obj.keys()) - allowed)
+    if not extra:
+        return
+    allowed_sorted = sorted(allowed)
+    hints = []
+    for k in extra:
+        close = difflib.get_close_matches(k, allowed_sorted, n=1, cutoff=0.5)
+        hints.append(f"{k!r} (did you mean {close[0]!r}?)" if close else repr(k))
+    raise ValueError(f"{context}: unknown key(s) {', '.join(hints)}; allowed keys: {allowed_sorted}")
+
+
+def _print_schema() -> int:
+    if not SCHEMA_FILE.is_file():
+        raise FileNotFoundError(f"Schema file not found: {SCHEMA_FILE}")
+    print(SCHEMA_FILE.read_text(encoding="utf-8"), end="")
+    return 0
 
 
 def _is_bool_like(val: object) -> bool:
@@ -131,6 +167,41 @@ def _close_exact(a: Fraction, b: Fraction, abs_tol: Fraction, rel_tol: Fraction)
     return diff <= bound
 
 
+def _expand_designator_token(raw_des: str, context: str) -> list[str]:
+    """Expand compact designator ranges ('R1-R4', 'EK4.1-EK4.4', 'BT1..BT3') into discrete tokens."""
+    tok = raw_des.strip()
+    m = RANGE_RE.fullmatch(tok)
+    if not m:
+        return [tok]
+    p1, n1_s, p2, n2_s = m.group(1), m.group(2), m.group(3), m.group(4)
+    if p2 is not None and p2 != p1:
+        # Distinct prefixes (e.g. 'J1-P2') represent a single hyphenated designator, not a range
+        return [tok]
+    n1, n2 = int(n1_s), int(n2_s)
+    if n2 < n1:
+        raise ValueError(f"{context}: invalid descending designator range {tok!r}")
+    if n2 - n1 > 1000:
+        raise ValueError(f"{context}: designator range {tok!r} exceeds 1000 instances")
+    width = len(n1_s) if (len(n1_s) > 1 and n1_s.startswith("0")) else 0
+    return [f"{p1}{str(k).zfill(width) if width else k}" for k in range(n1, n2 + 1)]
+
+
+def _resolve_json_path(obj: Any, path_expr: str) -> Any:
+    cur = obj
+    for part in path_expr.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list):
+            try:
+                idx = int(part)
+                cur = cur[idx]
+            except (ValueError, IndexError) as exc:
+                raise KeyError(f"Path segment {part!r} not found in {path_expr!r}") from exc
+        else:
+            raise KeyError(f"Path segment {part!r} not found in {path_expr!r}")
+    return cur
+
+
 def _resolve_cad_status(row: dict[str, Any], label: str) -> str:
     has_status = "cad_status" in row and row["cad_status"] is not None
     has_legacy = "non_cad_consumable" in row and row["non_cad_consumable"] is not None
@@ -153,7 +224,6 @@ def _resolve_cad_status(row: dict[str, Any], label: str) -> str:
 
 
 def _parse_bom_qty(raw_qty: Any, cad_status: str, uom: Any, label: str) -> tuple[str | Fraction, bool]:
-    """Return (qty_val, is_ar). Exact 'AR' allowed strictly for bulk_consumable."""
     if isinstance(raw_qty, str):
         if raw_qty == "AR":
             if cad_status != "bulk_consumable":
@@ -213,14 +283,142 @@ def _validate_document_header(hdr: Any) -> dict[str, str] | None:
     return out
 
 
+def _check_bom_csv_against_bom(
+    csv_path: Path,
+    bom_by_pn: dict[str, dict[str, Any]],
+    bom_meta: dict[str, dict[str, Any]],
+    mass_abs_tol: Fraction,
+    mass_rel_tol: Fraction,
+    diffs: list[str],
+) -> dict[str, Any]:
+    """Reconcile an independent external BOM CSV file 1:1 against JSON bom_items."""
+    with csv_path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames:
+            raise ValueError(f"BOM CSV '{csv_path}' has no header row")
+        col_map = {h.strip().lower(): h for h in reader.fieldnames if h}
+        pn_col = col_map.get("part_number") or col_map.get("pn") or col_map.get("partnumber")
+        qty_col = col_map.get("qty") or col_map.get("quantity")
+        if not pn_col or not qty_col:
+            raise ValueError(
+                f"BOM CSV '{csv_path}' requires 'part_number' and 'qty' columns (found {reader.fieldnames})"
+            )
+        mass_col = col_map.get("mass_each_kg")
+        mat_col = col_map.get("material")
+
+        csv_rows: dict[str, dict[str, str]] = {}
+        for r_idx, row in enumerate(reader, start=2):
+            pn = (row.get(pn_col) or "").strip()
+            if not pn:
+                continue
+            if pn in csv_rows:
+                diffs.append(f"External BOM CSV duplicate part_number '{pn}' at row {r_idx}.")
+            else:
+                csv_rows[pn] = row
+
+    for pn, crow in sorted(csv_rows.items()):
+        if pn not in bom_by_pn:
+            diffs.append(f"External BOM CSV contains part '{pn}' missing from JSON bom_items.")
+            continue
+        q_raw = (crow.get(qty_col) or "").strip()
+        b_qty = bom_meta[pn]["qty"]
+        if q_raw == "AR":
+            if b_qty != "AR":
+                diffs.append(f"External BOM CSV qty mismatch for '{pn}': CSV='AR' vs JSON={bom_by_pn[pn]['qty']}.")
+        else:
+            q_csv = Fraction(Decimal(q_raw))
+            if b_qty == "AR" or q_csv != b_qty:
+                diffs.append(f"External BOM CSV qty mismatch for '{pn}': CSV={q_raw} vs JSON={bom_by_pn[pn]['qty']}.")
+        if mass_col and (crow.get(mass_col) or "").strip():
+            m_csv = Fraction(Decimal(crow[mass_col].strip()))
+            bm = bom_by_pn[pn].get("mass_each_kg")
+            if bm is None:
+                diffs.append(f"External BOM CSV specifies mass for '{pn}' ({float(m_csv):g} kg) missing in JSON.")
+            elif not _close_exact(m_csv, _to_fraction(bm, "bom.mass"), mass_abs_tol, mass_rel_tol):
+                diffs.append(
+                    f"External BOM CSV mass mismatch for '{pn}': CSV={float(m_csv):.6g} kg vs JSON={float(_to_fraction(bm, 'bom.mass')):.6g} kg."
+                )
+        if mat_col and (crow.get(mat_col) or "").strip():
+            mat_csv = crow[mat_col].strip()
+            bmat = bom_by_pn[pn].get("material")
+            if bmat is None or _norm_str(mat_csv) != _norm_str(bmat):
+                diffs.append(f"External BOM CSV material mismatch for '{pn}': CSV='{mat_csv}' vs JSON={bmat!r}.")
+
+    for pn in sorted(bom_by_pn):
+        if pn not in csv_rows:
+            diffs.append(f"JSON bom_items part '{pn}' missing from external BOM CSV '{csv_path.name}'.")
+
+    return {
+        "path": str(csv_path.name),
+        "rows_checked": len(csv_rows),
+        "sha256": hashlib.sha256(csv_path.read_bytes()).hexdigest(),
+    }
+
+
+def _check_standards_registry(
+    registry: dict[str, Any],
+    bom_rows: list[dict[str, Any]],
+    diffs: list[str],
+) -> int:
+    """Validate optional BOM standard_ref entries against an external pluggable standards registry JSON."""
+    if not isinstance(registry, dict) or not isinstance(registry.get("standards"), dict):
+        raise ValueError("standards registry JSON must be an object containing a 'standards' mapping")
+    require_year = _require_bool(registry.get("require_year", False), "standards_registry.require_year")
+    stds = registry["standards"]
+    checked = 0
+    for row in bom_rows:
+        sref = row.get("standard_ref")
+        if sref is None:
+            continue
+        if not isinstance(sref, str) or not sref.strip():
+            raise ValueError(f"bom_items[{row['part_number']}].standard_ref must be a non-empty string")
+        checked += 1
+        pn = str(row["part_number"]).strip()
+        s_clean = sref.strip()
+        if require_year and not YEAR_RE.search(s_clean):
+            diffs.append(f"Part '{pn}' standard_ref '{s_clean}' omits publication year/edition.")
+        entry = stds.get(s_clean)
+        if entry is None:
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"standards_registry.standards[{s_clean!r}] must be an object")
+        st = entry.get("status", "active")
+        if st in ("withdrawn", "invalid", "superseded"):
+            rep = entry.get("replaced_by")
+            hint = f" (replaced by {rep})" if rep else ""
+            diffs.append(f"Part '{pn}' cites {st} standard '{s_clean}'{hint}.")
+        if row.get("governing_size_mm") is not None:
+            sz = _to_fraction(row["governing_size_mm"], f"bom_items[{pn}].governing_size_mm")
+            if entry.get("size_min_mm") is not None and sz < _to_fraction(entry["size_min_mm"], "size_min_mm"):
+                diffs.append(
+                    f"Part '{pn}' governing_size_mm={float(sz):g} below '{s_clean}' minimum {entry['size_min_mm']} mm."
+                )
+            if entry.get("size_max_mm") is not None and sz > _to_fraction(entry["size_max_mm"], "size_max_mm"):
+                diffs.append(
+                    f"Part '{pn}' governing_size_mm={float(sz):g} exceeds '{s_clean}' maximum {entry['size_max_mm']} mm."
+                )
+        if row.get("material_family") is not None and entry.get("allowed_material_families") is not None:
+            mf = _norm_str(row["material_family"])
+            allowed_mf = {_norm_str(x) for x in entry["allowed_material_families"]}
+            if mf not in allowed_mf:
+                diffs.append(
+                    f"Part '{pn}' material_family '{row['material_family']}' conflicts with '{s_clean}' "
+                    f"(allowed: {entry['allowed_material_families']})."
+                )
+    return checked
+
+
 def check_ssot_consistency(
     spec: dict[str, Any],
     baseline: dict[str, Any] | None = None,
     *,
     base_dir: Path | None = None,
     require_source_artifacts: bool = False,
+    initial_release: bool = False,
+    bom_csv_path: Path | None = None,
+    standards_registry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile CAD, BOM, drawings, schematics, torques, ECO baseline & optional SHA-256 source artifacts."""
+    """Reconcile CAD, BOM, drawings, schematics, torques, ledger, ports, native sources & ECO baseline."""
     if not isinstance(spec, dict):
         raise ValueError("Specification must be a JSON object")
     allowed_top = {
@@ -228,12 +426,12 @@ def check_ssot_consistency(
         "source_artifacts",
         "mass_rel_tol", "mass_abs_tol_kg", "mass_rollup_rel_tol", "mass_rollup_abs_tol_kg",
         "torque_abs_tol_nm", "length_abs_tol_mm", "require_drawing_material",
+        "assembly_drawings",
         "cad_parts", "bom_items", "drawing_callouts", "schematic_designators",
         "bom_designators", "assembly_torques", "declared_total_mass_kg",
+        "mass_ledger", "port_connections", "routed_lengths",
     }
-    extra_top = set(spec.keys()) - allowed_top
-    if extra_top:
-        raise ValueError(f"Unknown top-level key(s) in SSOT spec: {sorted(extra_top)}")
+    _validate_allowed_keys(spec, allowed_top, "ssot_package")
 
     doc_header = _validate_document_header(spec.get("document_header"))
     mass_rel_tol = _to_fraction(spec.get("mass_rel_tol", Fraction(1, 100)), "mass_rel_tol")
@@ -254,15 +452,38 @@ def check_ssot_consistency(
     if not cad_rows and not bom_rows:
         raise ValueError("'cad_parts' and 'bom_items' cannot both be empty")
 
+    allowed_cad_keys = {"part_number", "qty", "mass_each_kg", "material", "length_mm"}
+    for ci, row in enumerate(cad_rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"cad_parts[{ci}] must be an object")
+        _validate_allowed_keys(row, allowed_cad_keys, f"cad_parts[{ci}]")
+
+    allowed_bom_keys = {
+        "part_number", "balloon", "drawing_id", "parent_assembly",
+        "definition_type", "envelope_dims_mm", "stock_spec", "subassembly_bom_ref",
+        "qty", "uom", "mass_each_kg", "material", "material_family", "governing_size_mm",
+        "standard_ref", "length_mm", "torque_nm",
+        "cad_status", "non_cad_consumable", "requires_designator",
+        "fff_interchangeable", "fff_rationale",
+    }
+    for bi, row in enumerate(bom_rows):
+        if not isinstance(row, dict):
+            raise ValueError(f"bom_items[{bi}] must be an object")
+        _validate_allowed_keys(row, allowed_bom_keys, f"bom_items[{bi}]")
+
     diffs: dict[str, list[str]] = {
         "duplicates": [],
         "cad_vs_bom": [],
+        "hierarchy_and_definition": [],
         "mass_rollup": [],
         "bom_vs_drawing": [],
         "schematic_vs_bom": [],
         "assembly_torques": [],
+        "ports_and_routing": [],
+        "standards_registry": [],
         "fff_baseline_delta": [],
         "source_artifacts": [],
+        "native_sources": [],
     }
     inconclusive_reasons: list[str] = []
     fff_signoffs: list[dict[str, str]] = []
@@ -272,7 +493,7 @@ def check_ssot_consistency(
     cad_by_pn = _index_unique(cad_rows, "part_number", "cad_parts", diffs["duplicates"])
     bom_by_pn = _index_unique(bom_rows, "part_number", "bom_items", diffs["duplicates"])
 
-    # 1. CAD <-> BOM 1:1 reconciliation (symmetric attribute presence + cad_status)
+    # 1. CAD <-> BOM 1:1 reconciliation + hierarchy & definition_type checks
     cad_total_mass = Fraction(0)
     bom_modeled_mass = Fraction(0)
     bom_unmodeled_mass = Fraction(0)
@@ -294,6 +515,10 @@ def check_ssot_consistency(
         if pn not in bom_by_pn:
             diffs["cad_vs_bom"].append(f"Part '{pn}' present in CAD (qty={c_qty}) but missing from BOM.")
 
+    parent_links: dict[str, str] = {}
+    children_of: dict[str, list[str]] = {}
+    top_doc_id = doc_header.get("doc_id") if doc_header else None
+
     for pn, b_row in sorted(bom_by_pn.items()):
         status = _resolve_cad_status(b_row, f"bom_items[{pn}]")
         uom = b_row.get("uom")
@@ -303,7 +528,36 @@ def check_ssot_consistency(
         req_des = _require_bool(b_row.get("requires_designator", False), f"bom_items[{pn}].requires_designator")
         if "fff_interchangeable" in b_row:
             _require_bool(b_row["fff_interchangeable"], f"bom_items[{pn}].fff_interchangeable")
-        bom_meta[pn] = {"cad_status": status, "qty": b_qty_val, "is_ar": is_ar, "uom": uom, "requires_designator": req_des}
+
+        def_type = b_row.get("definition_type")
+        if def_type is not None:
+            if not isinstance(def_type, str) or def_type not in DEFINITION_TYPES:
+                raise ValueError(f"bom_items[{pn}].definition_type must be one of {sorted(DEFINITION_TYPES)}")
+            if def_type == "inline_bom_dimensions":
+                dims = b_row.get("envelope_dims_mm")
+                stock = b_row.get("stock_spec")
+                if not isinstance(dims, str) or not dims.strip():
+                    diffs["hierarchy_and_definition"].append(
+                        f"Part '{pn}' uses definition_type='inline_bom_dimensions' without non-empty 'envelope_dims_mm' "
+                        "(prevents grouping differently sized non-drawn parts under one P/N)."
+                    )
+                if not isinstance(stock, str) or not stock.strip():
+                    diffs["hierarchy_and_definition"].append(
+                        f"Part '{pn}' uses definition_type='inline_bom_dimensions' without non-empty 'stock_spec'."
+                    )
+
+        parent_asm = b_row.get("parent_assembly")
+        if parent_asm is not None:
+            if not isinstance(parent_asm, str) or not parent_asm.strip():
+                raise ValueError(f"bom_items[{pn}].parent_assembly must be a non-empty string")
+            p_clean = parent_asm.strip()
+            parent_links[pn] = p_clean
+            children_of.setdefault(p_clean, []).append(pn)
+
+        bom_meta[pn] = {
+            "cad_status": status, "qty": b_qty_val, "is_ar": is_ar,
+            "uom": uom, "requires_designator": req_des, "definition_type": def_type,
+        }
 
         if is_ar:
             unquantified_ar_items.append(pn)
@@ -330,8 +584,7 @@ def check_ssot_consistency(
         if pn not in cad_by_pn:
             if status == "modeled":
                 diffs["cad_vs_bom"].append(
-                    f"Part '{pn}' present in BOM (qty={b_row['qty']}) but missing from CAD "
-                    "(cad_status='modeled')."
+                    f"Part '{pn}' present in BOM (qty={b_row['qty']}) but missing from CAD (cad_status='modeled')."
                 )
             continue
 
@@ -348,9 +601,7 @@ def check_ssot_consistency(
 
         c_mass, b_mass = c_row.get("mass_each_kg"), b_row.get("mass_each_kg")
         if (c_mass is None) != (b_mass is None):
-            diffs["cad_vs_bom"].append(
-                f"Mass specified on only one side for '{pn}': CAD={c_mass} vs BOM={b_mass}."
-            )
+            diffs["cad_vs_bom"].append(f"Mass specified on only one side for '{pn}': CAD={c_mass} vs BOM={b_mass}.")
         elif c_mass is not None and b_mass is not None:
             cm = _to_fraction(c_mass, f"cad_parts[{pn}].mass_each_kg")
             bm = _to_fraction(b_mass, f"bom_items[{pn}].mass_each_kg")
@@ -361,20 +612,14 @@ def check_ssot_consistency(
 
         c_mat, b_mat = c_row.get("material"), b_row.get("material")
         if (c_mat is None) != (b_mat is None):
-            diffs["cad_vs_bom"].append(
-                f"Material specified on only one side for '{pn}': CAD={c_mat!r} vs BOM={b_mat!r}."
-            )
+            diffs["cad_vs_bom"].append(f"Material specified on only one side for '{pn}': CAD={c_mat!r} vs BOM={b_mat!r}.")
         elif c_mat is not None and b_mat is not None:
             if _norm_str(c_mat) != _norm_str(b_mat):
-                diffs["cad_vs_bom"].append(
-                    f"Material mismatch for '{pn}': CAD='{c_mat}' vs BOM='{b_mat}'."
-                )
+                diffs["cad_vs_bom"].append(f"Material mismatch for '{pn}': CAD='{c_mat}' vs BOM='{b_mat}'.")
 
         c_len, b_len = c_row.get("length_mm"), b_row.get("length_mm")
         if (c_len is None) != (b_len is None):
-            diffs["cad_vs_bom"].append(
-                f"Length specified on only one side for '{pn}': CAD={c_len} vs BOM={b_len}."
-            )
+            diffs["cad_vs_bom"].append(f"Length specified on only one side for '{pn}': CAD={c_len} vs BOM={b_len}.")
         elif c_len is not None and b_len is not None:
             cl = _to_fraction(c_len, f"cad_parts[{pn}].length_mm")
             bl = _to_fraction(b_len, f"bom_items[{pn}].length_mm")
@@ -383,9 +628,35 @@ def check_ssot_consistency(
                     f"Length mismatch for '{pn}': CAD={float(cl):.3g} mm vs BOM={float(bl):.3g} mm."
                 )
 
+    # Validate hierarchy references, cycles, and subassembly child BOMs
+    if parent_links or any(m["definition_type"] is not None for m in bom_meta.values()):
+        checked_sections.append("hierarchy_and_definition")
+        for pn, parent in sorted(parent_links.items()):
+            if parent != top_doc_id and parent not in bom_by_pn:
+                diffs["hierarchy_and_definition"].append(
+                    f"BOM item '{pn}' references unknown parent_assembly '{parent}'."
+                )
+            # Cycle detection
+            seen_chain = {pn}
+            cur = parent
+            while cur in parent_links:
+                if cur in seen_chain:
+                    diffs["hierarchy_and_definition"].append(f"Cyclic parent_assembly chain involving '{pn}'.")
+                    break
+                seen_chain.add(cur)
+                cur = parent_links[cur]
+        for pn, m in sorted(bom_meta.items()):
+            if m["definition_type"] == "assembly_drawing":
+                has_kids = bool(children_of.get(pn))
+                sub_ref = bom_by_pn[pn].get("subassembly_bom_ref")
+                if not has_kids and (not isinstance(sub_ref, str) or not sub_ref.strip()):
+                    diffs["hierarchy_and_definition"].append(
+                        f"Subassembly '{pn}' (definition_type='assembly_drawing') has no child bom_items and no 'subassembly_bom_ref'."
+                    )
+
     bom_total_mass = bom_modeled_mass + bom_unmodeled_mass + bom_consumable_mass
 
-    # 2. Mass rollup consistency
+    # 2. Mass rollup consistency + optional mass_ledger
     if cad_has_all_masses and bom_has_all_required_masses:
         checked_sections.append("mass_rollup")
         if not _close_exact(cad_total_mass, bom_modeled_mass, rollup_abs_tol, rollup_rel_tol):
@@ -411,29 +682,121 @@ def check_ssot_consistency(
                 f"Declared total mass {float(decl):.6g} kg != BOM rollup {float(bom_total_mass):.6g} kg."
             )
 
-    # 3. BOM <-> Drawing balloon callouts
+    mass_ledger_out: dict[str, Any] | None = None
+    if spec.get("mass_ledger") is not None:
+        ml = spec["mass_ledger"]
+        if not isinstance(ml, dict):
+            raise ValueError("'mass_ledger' must be an object")
+        _validate_allowed_keys(
+            ml,
+            {
+                "title_block_mass_kg", "rounding_tol_kg",
+                "oem_datasheet_overrides_kg", "excluded_payload_or_tooling_kg",
+                "unmodeled_discrete_kg", "fluids_or_consumables_kg", "notes",
+            },
+            "mass_ledger",
+        )
+        if "title_block_mass_kg" not in ml:
+            raise ValueError("mass_ledger requires 'title_block_mass_kg'")
+        tb_m = _to_fraction(ml["title_block_mass_kg"], "mass_ledger.title_block_mass_kg")
+        r_tol = _to_fraction(ml.get("rounding_tol_kg", Fraction(1, 100)), "mass_ledger.rounding_tol_kg")
+        oem_d = _to_fraction(ml.get("oem_datasheet_overrides_kg", 0), "mass_ledger.oem_datasheet_overrides_kg")
+        excl = _to_fraction(ml.get("excluded_payload_or_tooling_kg", 0), "mass_ledger.excluded_payload_or_tooling_kg")
+        unmod = (
+            _to_fraction(ml["unmodeled_discrete_kg"], "mass_ledger.unmodeled_discrete_kg")
+            if ml.get("unmodeled_discrete_kg") is not None
+            else bom_unmodeled_mass
+        )
+        fluids = (
+            _to_fraction(ml["fluids_or_consumables_kg"], "mass_ledger.fluids_or_consumables_kg")
+            if ml.get("fluids_or_consumables_kg") is not None
+            else bom_consumable_mass
+        )
+        if tb_m < 0 or r_tol < 0:
+            raise ValueError("mass_ledger title_block_mass_kg and rounding_tol_kg must be >= 0")
+        if "mass_ledger" not in checked_sections:
+            checked_sections.append("mass_ledger")
+        if not cad_has_all_masses:
+            inconclusive_reasons.append("mass_ledger cannot reconcile because CAD rows omit mass_each_kg.")
+        else:
+            reconciled = cad_total_mass + oem_d + excl + unmod + fluids
+            delta = reconciled - tb_m
+            mass_ledger_out = {
+                "cad_dry_mass_kg": float(cad_total_mass),
+                "reconciled_mass_kg": float(reconciled),
+                "title_block_mass_kg": float(tb_m),
+                "delta_kg": float(delta),
+                "rounding_tol_kg": float(r_tol),
+            }
+            if abs(delta) > r_tol:
+                diffs["mass_rollup"].append(
+                    f"mass_ledger drift: cad_dry + adjustments = {float(reconciled):.6g} kg vs "
+                    f"title_block_mass_kg = {float(tb_m):.6g} kg (|delta|={float(abs(delta)):.6g} > tol {float(r_tol):g} kg)."
+                )
+
+    # 3. BOM <-> Drawing balloon callouts (supporting optional drawing_id scope & assembly_drawings 0-balloon guard)
     if "drawing_callouts" in spec and spec["drawing_callouts"] is not None:
         checked_sections.append("bom_vs_drawing")
         drw_rows = spec["drawing_callouts"]
         if not isinstance(drw_rows, list):
             raise ValueError("'drawing_callouts' must be a list")
-        any_drw_mat = req_drw_mat or any(isinstance(r, dict) and r.get("material") is not None for r in drw_rows)
-        bom_by_balloon = _index_unique(
-            [r for r in bom_rows if r.get("balloon") is not None],
-            "balloon", "bom_items", diffs["duplicates"],
+        allowed_drw_keys = {"drawing_id", "balloon", "part_number", "qty", "uom", "material", "length_mm", "torque_nm"}
+        for di, drow in enumerate(drw_rows):
+            if not isinstance(drow, dict):
+                raise ValueError(f"drawing_callouts[{di}] must be an object")
+            _validate_allowed_keys(drow, allowed_drw_keys, f"drawing_callouts[{di}]")
+
+        use_drw_scope = any(r.get("drawing_id") is not None for r in drw_rows) or any(
+            r.get("drawing_id") is not None for r in bom_rows
         )
+
+        def _bkey(row: dict[str, Any]) -> str:
+            bl = str(row["balloon"]).strip()
+            if use_drw_scope and row.get("drawing_id") is not None:
+                return f"{str(row['drawing_id']).strip()}::{bl}"
+            return bl
+
+        any_drw_mat = req_drw_mat or any(r.get("material") is not None for r in drw_rows)
+        bom_by_balloon: dict[str, dict[str, Any]] = {}
         for r in bom_rows:
             if r.get("balloon") is None:
                 diffs["bom_vs_drawing"].append(
                     f"BOM item '{r['part_number']}' has no balloon number while drawing_callouts are audited."
                 )
-        drw_by_balloon = _index_unique(drw_rows, "balloon", "drawing_callouts", diffs["duplicates"])
+                continue
+            bk = _bkey(r)
+            if bk in bom_by_balloon:
+                diffs["duplicates"].append(f"Duplicate balloon '{bk}' in bom_items.")
+            else:
+                bom_by_balloon[bk] = r
+
+        drw_by_balloon: dict[str, dict[str, Any]] = {}
+        drw_counts_by_sheet: dict[str, int] = {}
+        for i, drow in enumerate(drw_rows):
+            if drow.get("balloon") is None or not str(drow["balloon"]).strip():
+                raise ValueError(f"drawing_callouts[{i}] missing non-empty 'balloon'")
+            bk = _bkey(drow)
+            if bk in drw_by_balloon:
+                diffs["duplicates"].append(f"Duplicate balloon '{bk}' in drawing_callouts.")
+            else:
+                drw_by_balloon[bk] = drow
+            if drow.get("drawing_id") is not None:
+                did = str(drow["drawing_id"]).strip()
+                drw_counts_by_sheet[did] = drw_counts_by_sheet.get(did, 0) + 1
+
+        if spec.get("assembly_drawings") is not None:
+            asm_drws = spec["assembly_drawings"]
+            if not isinstance(asm_drws, list) or not all(isinstance(x, str) and x.strip() for x in asm_drws):
+                raise ValueError("'assembly_drawings' must be a list of non-empty drawing IDs")
+            for did in asm_drws:
+                if drw_counts_by_sheet.get(did.strip(), 0) == 0:
+                    diffs["bom_vs_drawing"].append(
+                        f"Assembly drawing '{did.strip()}' has 0 balloon callouts in drawing_callouts."
+                    )
 
         for bl, b_row in sorted(bom_by_balloon.items()):
             if bl not in drw_by_balloon:
-                diffs["bom_vs_drawing"].append(
-                    f"BOM balloon '{bl}' ({b_row['part_number']}) missing from drawing callouts."
-                )
+                diffs["bom_vs_drawing"].append(f"BOM balloon '{bl}' ({b_row['part_number']}) missing from drawing callouts.")
                 continue
             d_row = drw_by_balloon[bl]
             pn = str(b_row["part_number"]).strip()
@@ -447,7 +810,6 @@ def check_ssot_consistency(
                 diffs["bom_vs_drawing"].append(
                     f"Balloon '{bl}' ({pn}) qty mismatch: BOM={b_row['qty']} vs drawing={d_row['qty']}."
                 )
-            # UOM check when drawing specifies uom
             d_uom = d_row.get("uom")
             b_uom = bom_meta[pn]["uom"]
             if d_uom is not None:
@@ -457,7 +819,6 @@ def check_ssot_consistency(
                     diffs["bom_vs_drawing"].append(
                         f"Balloon '{bl}' ({pn}) uom mismatch: BOM={b_uom!r} vs drawing={d_uom!r}."
                     )
-            # Material check: always match if drawing specifies material; symmetric if any row/flag uses material
             b_mat, d_mat = b_row.get("material"), d_row.get("material")
             if d_mat is not None:
                 if b_mat is None:
@@ -472,12 +833,10 @@ def check_ssot_consistency(
                 diffs["bom_vs_drawing"].append(
                     f"Balloon '{bl}' ({pn}) material '{b_mat}' present in BOM but missing from drawing callout."
                 )
-
             b_tq, d_tq = b_row.get("torque_nm"), d_row.get("torque_nm")
             if (b_tq is None) != (d_tq is None):
                 diffs["bom_vs_drawing"].append(
-                    f"Balloon '{bl}' ({pn}) torque specified on only one side "
-                    f"(BOM={b_tq}, drawing={d_tq})."
+                    f"Balloon '{bl}' ({pn}) torque specified on only one side (BOM={b_tq}, drawing={d_tq})."
                 )
             elif b_tq is not None and d_tq is not None:
                 if abs(_to_fraction(b_tq, "bom.torque") - _to_fraction(d_tq, "drw.torque")) > torque_tol:
@@ -487,8 +846,7 @@ def check_ssot_consistency(
             b_len, d_len = b_row.get("length_mm"), d_row.get("length_mm")
             if (b_len is None) != (d_len is None):
                 diffs["bom_vs_drawing"].append(
-                    f"Balloon '{bl}' ({pn}) length_mm specified on only one side "
-                    f"(BOM={b_len}, drawing={d_len})."
+                    f"Balloon '{bl}' ({pn}) length_mm specified on only one side (BOM={b_len}, drawing={d_len})."
                 )
             elif b_len is not None and d_len is not None:
                 if abs(_to_fraction(b_len, "bom.length") - _to_fraction(d_len, "drw.length")) > length_tol:
@@ -498,13 +856,13 @@ def check_ssot_consistency(
 
         for bl, d_row in sorted(drw_by_balloon.items()):
             if bl not in bom_by_balloon:
-                diffs["bom_vs_drawing"].append(
-                    f"Drawing balloon '{bl}' ({d_row.get('part_number')}) missing from BOM."
-                )
+                diffs["bom_vs_drawing"].append(f"Drawing balloon '{bl}' ({d_row.get('part_number')}) missing from BOM.")
     else:
         unchecked_sections.append("bom_vs_drawing")
+        if spec.get("assembly_drawings"):
+            diffs["bom_vs_drawing"].append("assembly_drawings declared without 'drawing_callouts'.")
 
-    # 4. Schematic <-> BOM designators (honoring requires_designator=true!)
+    # 4. Schematic <-> BOM designators (range expansion + product/external_support scope + requires_designator)
     req_des_pns = sorted(pn for pn, m in bom_meta.items() if m["requires_designator"])
     has_sch_section = spec.get("schematic_designators") is not None or spec.get("bom_designators") is not None
     if has_sch_section or req_des_pns:
@@ -515,42 +873,69 @@ def check_ssot_consistency(
             diffs["schematic_vs_bom"].append(
                 f"BOM item(s) {req_des_pns} set requires_designator=true, but schematic_designators / bom_designators are missing."
             )
-            sch_rows = []
-            bdes_rows = []
+            sch_rows, bdes_rows = [], []
         else:
             sch_rows = sch_rows or []
             bdes_rows = bdes_rows or []
         if not isinstance(sch_rows, list) or not isinstance(bdes_rows, list):
             raise ValueError("'schematic_designators' and 'bom_designators' must be lists")
-        sch_by_des = _index_unique(sch_rows, "designator", "schematic_designators", diffs["duplicates"])
-        bom_by_des = _index_unique(bdes_rows, "designator", "bom_designators", diffs["duplicates"])
+
+        def _expand_des_rows(rows: list[dict[str, Any]], label: str) -> dict[str, tuple[str, str]]:
+            out_map: dict[str, tuple[str, str]] = {}
+            for i, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    raise ValueError(f"{label}[{i}] must be an object")
+                _validate_allowed_keys(row, {"designator", "part_number", "scope"}, f"{label}[{i}]")
+                raw_d = row.get("designator")
+                raw_p = row.get("part_number")
+                sc = row.get("scope", "product")
+                if not isinstance(raw_d, str) or not raw_d.strip():
+                    raise ValueError(f"{label}[{i}] missing non-empty 'designator'")
+                if not isinstance(raw_p, str) or not raw_p.strip():
+                    raise ValueError(f"{label}[{i}] missing non-empty 'part_number'")
+                if not isinstance(sc, str) or sc not in DESIGNATOR_SCOPES:
+                    raise ValueError(f"{label}[{i}].scope must be one of {sorted(DESIGNATOR_SCOPES)}")
+                for expanded_d in _expand_designator_token(raw_d, f"{label}[{i}]"):
+                    if expanded_d in out_map:
+                        diffs["duplicates"].append(f"Duplicate designator '{expanded_d}' in {label}.")
+                    else:
+                        out_map[expanded_d] = (raw_p.strip(), sc)
+            return out_map
+
+        sch_by_des = _expand_des_rows(sch_rows, "schematic_designators")
+        bom_by_des = _expand_des_rows(bdes_rows, "bom_designators")
 
         counts_by_pn: dict[str, int] = {}
-        for des, s_row in sorted(sch_by_des.items()):
-            s_pn = str(s_row.get("part_number", "")).strip()
-            if not s_pn:
-                raise ValueError(f"schematic_designators[{des}] missing part_number")
+        for des, (s_pn, s_scope) in sorted(sch_by_des.items()):
+            if s_scope == "external_support":
+                if des in bom_by_des and bom_by_des[des][0] != s_pn:
+                    diffs["schematic_vs_bom"].append(
+                        f"External-support designator '{des}' P/N mismatch: schematic='{s_pn}' vs BOM='{bom_by_des[des][0]}'."
+                    )
+                continue
             counts_by_pn[s_pn] = counts_by_pn.get(s_pn, 0) + 1
             if des not in bom_by_des:
-                diffs["schematic_vs_bom"].append(
-                    f"Schematic designator '{des}' ({s_pn}) missing from bom_designators."
-                )
+                diffs["schematic_vs_bom"].append(f"Schematic designator '{des}' ({s_pn}) missing from bom_designators.")
             else:
-                b_pn = str(bom_by_des[des].get("part_number", "")).strip()
+                b_pn, b_scope = bom_by_des[des]
                 if b_pn != s_pn:
                     diffs["schematic_vs_bom"].append(
                         f"Designator '{des}' P/N mismatch: schematic='{s_pn}' vs BOM='{b_pn}'."
+                    )
+                if b_scope != s_scope:
+                    diffs["schematic_vs_bom"].append(
+                        f"Designator '{des}' scope mismatch: schematic='{s_scope}' vs BOM='{b_scope}'."
                     )
             if s_pn not in bom_by_pn:
                 diffs["schematic_vs_bom"].append(
                     f"Schematic designator '{des}' references P/N '{s_pn}' absent from bom_items."
                 )
 
-        for des in sorted(bom_by_des):
+        for des, (b_pn, b_scope) in sorted(bom_by_des.items()):
+            if b_scope == "external_support":
+                continue
             if des not in sch_by_des:
-                diffs["schematic_vs_bom"].append(
-                    f"BOM designator '{des}' ({bom_by_des[des].get('part_number')}) missing from schematic."
-                )
+                diffs["schematic_vs_bom"].append(f"BOM designator '{des}' ({b_pn}) missing from schematic.")
 
         for pn, sch_count in sorted(counts_by_pn.items()):
             if pn in bom_by_pn and not bom_meta[pn]["is_ar"]:
@@ -574,12 +959,17 @@ def check_ssot_consistency(
     else:
         unchecked_sections.append("schematic_vs_bom")
 
-    # 5. Assembly-manual fastener/torque cross-check (BIDIRECTIONAL + lube_or_locker_pn)
+    # 5. Assembly-manual fastener/torque cross-check (bidirectional + lube_or_locker_pn)
     if spec.get("assembly_torques") is not None:
         checked_sections.append("assembly_torques")
         at_rows = spec["assembly_torques"]
         if not isinstance(at_rows, list):
             raise ValueError("'assembly_torques' must be a list")
+        allowed_at_keys = {"part_number", "qty", "torque_nm", "lube_or_locker_pn", "friction_condition", "k_factor_assumed"}
+        for ai, arow in enumerate(at_rows):
+            if not isinstance(arow, dict):
+                raise ValueError(f"assembly_torques[{ai}] must be an object")
+            _validate_allowed_keys(arow, allowed_at_keys, f"assembly_torques[{ai}]")
         at_by_pn = _index_unique(at_rows, "part_number", "assembly_torques", diffs["duplicates"])
         for pn, a_row in sorted(at_by_pn.items()):
             if pn not in bom_by_pn:
@@ -641,7 +1031,55 @@ def check_ssot_consistency(
         else:
             unchecked_sections.append("assembly_torques")
 
-    # 6. Optional baseline FFF interchangeability delta check
+    # 6. Optional port cardinality & routed cable/tube length balance
+    if spec.get("port_connections") is not None or spec.get("routed_lengths") is not None:
+        checked_sections.append("ports_and_routing")
+        for pi, pc in enumerate(spec.get("port_connections") or []):
+            if not isinstance(pc, dict):
+                raise ValueError(f"port_connections[{pi}] must be an object")
+            _validate_allowed_keys(pc, {"manifold_or_connector_id", "port_capacity", "connected_ids"}, f"port_connections[{pi}]")
+            mid = pc.get("manifold_or_connector_id")
+            if not isinstance(mid, str) or not mid.strip():
+                raise ValueError(f"port_connections[{pi}] requires non-empty 'manifold_or_connector_id'")
+            cap = _to_nonneg_int(pc.get("port_capacity"), f"port_connections[{mid}].port_capacity")
+            conns = pc.get("connected_ids")
+            if not isinstance(conns, list) or not all(isinstance(x, str) and x.strip() for x in conns):
+                raise ValueError(f"port_connections[{mid}].connected_ids must be a list of non-empty strings")
+            if len(set(conns)) != len(conns):
+                diffs["ports_and_routing"].append(f"Port manifold/connector '{mid}' has duplicate connected_ids.")
+            if len(conns) > cap:
+                diffs["ports_and_routing"].append(
+                    f"Port overflow on '{mid}': {len(conns)} connected device(s) exceed port_capacity {cap}."
+                )
+        for ri, rl in enumerate(spec.get("routed_lengths") or []):
+            if not isinstance(rl, dict):
+                raise ValueError(f"routed_lengths[{ri}] must be an object")
+            _validate_allowed_keys(rl, {"part_number", "routed_length_m", "min_slack_factor"}, f"routed_lengths[{ri}]")
+            rpn = rl.get("part_number")
+            if not isinstance(rpn, str) or not rpn.strip():
+                raise ValueError(f"routed_lengths[{ri}] requires non-empty 'part_number'")
+            rlen = _to_fraction(rl.get("routed_length_m"), f"routed_lengths[{rpn}].routed_length_m")
+            sfac = _to_fraction(rl.get("min_slack_factor", 1), f"routed_lengths[{rpn}].min_slack_factor")
+            if rlen < 0 or sfac < 1:
+                raise ValueError(f"routed_lengths[{rpn}]: require routed_length_m >= 0 and min_slack_factor >= 1")
+            if rpn not in bom_by_pn:
+                diffs["ports_and_routing"].append(f"Routed cable/tube '{rpn}' missing from bom_items.")
+            elif not bom_meta[rpn]["is_ar"]:
+                bom_q = bom_meta[rpn]["qty"]
+                assert isinstance(bom_q, Fraction)
+                req_len = rlen * sfac
+                if bom_q < req_len:
+                    diffs["ports_and_routing"].append(
+                        f"Under-ordered length for '{rpn}': BOM qty {float(bom_q):.4g} < "
+                        f"required {float(req_len):.4g} (routed {float(rlen):.4g} * slack {float(sfac):g})."
+                    )
+
+    # 7. Optional external standards registry check
+    if standards_registry is not None:
+        checked_sections.append("standards_registry")
+        _check_standards_registry(standards_registry, bom_rows, diffs["standards_registry"])
+
+    # 8. Optional baseline FFF interchangeability delta check + fail-closed non-initial revision guard
     if baseline is not None:
         if not isinstance(baseline, dict) or not isinstance(baseline.get("bom_items"), list):
             raise ValueError("Baseline SSOT must be a JSON object with a 'bom_items' list")
@@ -719,8 +1157,14 @@ def check_ssot_consistency(
                     )
     else:
         unchecked_sections.append("fff_baseline_delta")
+        rev_str = doc_header.get("revision") if doc_header else None
+        if rev_str and rev_str.strip().upper() not in INITIAL_REVISIONS and not initial_release:
+            inconclusive_reasons.append(
+                f"Non-initial revision '{rev_str}' audited without --baseline <prev_ssot.json> "
+                "(provide previous release SSOT for FFF delta audit or pass --initial-release)."
+            )
 
-    tabular_diff_count = sum(len(v) for k, v in diffs.items() if k != "source_artifacts")
+    tabular_diff_count = sum(len(v) for k, v in diffs.items() if k not in ("source_artifacts", "native_sources"))
     if tabular_diff_count > 0:
         tabular_status = "FAIL"
     elif inconclusive_reasons:
@@ -728,14 +1172,18 @@ def check_ssot_consistency(
     else:
         tabular_status = "PASS"
 
-    # 6. Optional SHA-256 source-artifact provenance pinning (STEP / PDF drawings / BOM exports)
+    # 9. SHA-256 source_artifacts + declarative extract_checks + upstream_step_sha256 + optional --bom-csv
     resolved_base = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
     verified_artifacts: dict[str, dict[str, Any]] = {}
+    native_checks_out: dict[str, Any] = {}
     sa_raw = spec.get("source_artifacts")
     provenance_status = "unpinned_json_only"
+    verified_shas: dict[str, str] = {}
+    parsed_json_artifacts: dict[str, tuple[str, Any]] = {}
+
     if sa_raw is not None:
         if not isinstance(sa_raw, dict) or not sa_raw:
-            raise ValueError("'source_artifacts' must be a non-empty object mapping role -> {path, sha256}")
+            raise ValueError("'source_artifacts' must be a non-empty object mapping role -> {path, sha256, ...}")
         checked_sections.append("source_artifacts")
         any_missing = False
         any_mismatch = False
@@ -744,9 +1192,11 @@ def check_ssot_consistency(
                 raise ValueError("source_artifacts keys must be non-empty strings")
             if not isinstance(info, dict):
                 raise ValueError(f"source_artifacts.{role} must be an object with 'path' and 'sha256'")
-            extra_sa = set(info.keys()) - {"path", "sha256"}
-            if extra_sa:
-                raise ValueError(f"source_artifacts.{role}: unknown key(s) {sorted(extra_sa)}")
+            _validate_allowed_keys(
+                info,
+                {"path", "sha256", "upstream_step_sha256_path", "extract_checks", "cad_mass_props_sync"},
+                f"source_artifacts.{role}",
+            )
             rel_p = info.get("path")
             exp_sha = info.get("sha256")
             if not isinstance(rel_p, str) or not rel_p.strip():
@@ -762,7 +1212,8 @@ def check_ssot_consistency(
                     "path": rel_p.strip(), "expected_sha256": exp_sha.strip().lower(), "status": "missing",
                 }
             else:
-                act_sha = hashlib.sha256(full_p.read_bytes()).hexdigest()
+                raw_bytes = full_p.read_bytes()
+                act_sha = hashlib.sha256(raw_bytes).hexdigest()
                 if act_sha != exp_sha.strip().lower():
                     any_mismatch = True
                     diffs["source_artifacts"].append(
@@ -776,11 +1227,103 @@ def check_ssot_consistency(
                         "status": "hash_mismatch",
                     }
                 else:
+                    verified_shas[role] = act_sha
                     verified_artifacts[role] = {
-                        "path": rel_p.strip(),
-                        "sha256": act_sha,
-                        "status": "verified",
+                        "path": rel_p.strip(), "sha256": act_sha, "status": "verified",
                     }
+                    if (
+                        info.get("upstream_step_sha256_path")
+                        or info.get("extract_checks")
+                        or info.get("cad_mass_props_sync")
+                    ):
+                        if full_p.suffix.lower() == ".json":
+                            parsed_json_artifacts[role] = (rel_p.strip(), _loads_exact(raw_bytes.decode("utf-8")))
+                        else:
+                            parsed_json_artifacts[role] = (rel_p.strip(), full_p)
+
+        # Evaluate cross-file extract_checks, upstream_step_sha256_path & cad_mass_props_sync
+        cad_step_sha = verified_shas.get("cad_step")
+        for role, info in sorted(sa_raw.items()):
+            if role not in parsed_json_artifacts:
+                continue
+            rel_p, obj = parsed_json_artifacts[role]
+            if info.get("upstream_step_sha256_path"):
+                if "native_sources" not in checked_sections:
+                    checked_sections.append("native_sources")
+                if cad_step_sha is None:
+                    inconclusive_reasons.append(
+                        f"source_artifacts.{role}.upstream_step_sha256_path requires verified source_artifacts.cad_step."
+                    )
+                elif not isinstance(obj, (dict, list)):
+                    raise ValueError(f"source_artifacts.{role}: upstream_step_sha256_path requires a JSON artifact")
+                else:
+                    up_path = str(info["upstream_step_sha256_path"])
+                    try:
+                        got_sha = str(_resolve_json_path(obj, up_path)).strip().lower()
+                    except KeyError as exc:
+                        diffs["native_sources"].append(f"source_artifacts.{role} missing upstream SHA path {up_path!r}: {exc}")
+                    else:
+                        if got_sha != cad_step_sha:
+                            diffs["native_sources"].append(
+                                f"Stale derived report '{role}' ({rel_p}): {up_path}={got_sha[:12]}... "
+                                f"!= current cad_step sha256={cad_step_sha[:12]}..."
+                            )
+
+            if info.get("cad_mass_props_sync"):
+                _require_bool(info["cad_mass_props_sync"], f"source_artifacts.{role}.cad_mass_props_sync")
+                if info["cad_mass_props_sync"]:
+                    if "native_sources" not in checked_sections:
+                        checked_sections.append("native_sources")
+                    if not isinstance(obj, dict) or "parts" not in obj:
+                        raise ValueError(f"source_artifacts.{role}: cad_mass_props_sync expects cad_dfa_audit --export-mass-props JSON")
+                    exp_count = sum(_to_nonneg_int(c["qty"], "cad.qty") for c in cad_rows)
+                    got_count = int(obj.get("part_count", len(obj["parts"])))
+                    if got_count != exp_count:
+                        diffs["native_sources"].append(
+                            f"CAD body-count drift ({role}): STEP export has {got_count} part(s) vs cad_parts total qty {exp_count}."
+                        )
+                    if obj.get("total_mass_kg") is not None and cad_has_all_masses:
+                        mp_mass = _to_fraction(obj["total_mass_kg"], "cad_mass_props.total_mass_kg")
+                        if not _close_exact(mp_mass, cad_total_mass, rollup_abs_tol, rollup_rel_tol):
+                            diffs["native_sources"].append(
+                                f"CAD mass drift ({role}): STEP export total_mass_kg={float(mp_mass):.6g} kg "
+                                f"vs cad_parts={float(cad_total_mass):.6g} kg."
+                            )
+
+            for ci, chk in enumerate(info.get("extract_checks") or []):
+                if "native_sources" not in checked_sections:
+                    checked_sections.append("native_sources")
+                if not isinstance(chk, dict):
+                    raise ValueError(f"source_artifacts.{role}.extract_checks[{ci}] must be an object")
+                _validate_allowed_keys(
+                    chk, {"json_path", "expected", "abs_tol", "rel_tol"}, f"source_artifacts.{role}.extract_checks[{ci}]"
+                )
+                jpath = chk.get("json_path")
+                if not isinstance(jpath, str) or not jpath.strip() or "expected" not in chk:
+                    raise ValueError(f"source_artifacts.{role}.extract_checks[{ci}] requires 'json_path' and 'expected'")
+                if not isinstance(obj, (dict, list)):
+                    raise ValueError(f"source_artifacts.{role}: extract_checks requires a JSON artifact")
+                try:
+                    actual_v = _resolve_json_path(obj, jpath)
+                except KeyError as exc:
+                    diffs["native_sources"].append(f"source_artifacts.{role}: missing path {jpath!r} ({exc}).")
+                    continue
+                exp_v = chk["expected"]
+                if isinstance(exp_v, str) or isinstance(actual_v, str):
+                    if str(actual_v).strip() != str(exp_v).strip():
+                        diffs["native_sources"].append(
+                            f"Cross-file mismatch in {role}.{jpath}: file={actual_v!r} vs expected={exp_v!r}."
+                        )
+                else:
+                    af = _to_fraction(actual_v, f"{role}.{jpath}")
+                    ef = _to_fraction(exp_v, f"{role}.expected")
+                    at = _to_fraction(chk.get("abs_tol", 0), "abs_tol")
+                    rt = _to_fraction(chk.get("rel_tol", 0), "rel_tol")
+                    if not _close_exact(af, ef, at, rt):
+                        diffs["native_sources"].append(
+                            f"Cross-file numeric drift in {role}.{jpath}: file={float(af):.6g} vs expected={float(ef):.6g}."
+                        )
+
         if any_mismatch:
             provenance_status = "hash_mismatch"
         elif any_missing:
@@ -794,6 +1337,13 @@ def check_ssot_consistency(
                 "--require-source-artifacts active: SSOT JSON has no SHA-256 pinned 'source_artifacts'."
             )
 
+    if bom_csv_path is not None:
+        if "native_sources" not in checked_sections:
+            checked_sections.append("native_sources")
+        native_checks_out["bom_csv"] = _check_bom_csv_against_bom(
+            bom_csv_path, bom_by_pn, bom_meta, mass_abs_tol, mass_rel_tol, diffs["native_sources"]
+        )
+
     total_diffs = sum(len(v) for v in diffs.values())
     if total_diffs > 0:
         status = "FAIL"
@@ -802,7 +1352,7 @@ def check_ssot_consistency(
     else:
         status = "PASS"
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
         "status": status,
@@ -824,6 +1374,11 @@ def check_ssot_consistency(
         "fff_interchangeability_signoffs": fff_signoffs,
         "discrepancies": diffs,
     }
+    if mass_ledger_out is not None:
+        out["mass_ledger"] = mass_ledger_out
+    if native_checks_out:
+        out["native_source_checks"] = native_checks_out
+    return out
 
 
 def _self_test() -> int:
@@ -836,37 +1391,48 @@ def _self_test() -> int:
         "bom_items": [
             {"part_number": "HSG-01", "balloon": "1", "qty": 1, "mass_each_kg": Decimal("1.2"), "material": "al 6061-t6"},
             {"part_number": "SHCS-M6x20", "balloon": "2", "qty": 6, "mass_each_kg": Decimal("0.008"), "length_mm": 20, "torque_nm": Decimal("9.5")},
-            {"part_number": "J1-CONN", "balloon": "3", "qty": 1, "mass_each_kg": Decimal("0.05"), "cad_status": "unmodeled_discrete", "requires_designator": True},
+            {"part_number": "HTR-10", "balloon": "3", "qty": 4, "mass_each_kg": Decimal("0.01"), "cad_status": "unmodeled_discrete", "requires_designator": True},
             {"part_number": "LOCK-MED-243", "balloon": "4", "qty": "AR", "uom": "mL", "cad_status": "bulk_consumable"},
         ],
         "drawing_callouts": [
             {"balloon": "1", "part_number": "HSG-01", "qty": 1, "material": "Al 6061-T6"},
             {"balloon": "2", "part_number": "SHCS-M6x20", "qty": 6, "length_mm": 20, "torque_nm": Decimal("9.5")},
-            {"balloon": "3", "part_number": "J1-CONN", "qty": 1},
+            {"balloon": "3", "part_number": "HTR-10", "qty": 4},
             {"balloon": "4", "part_number": "LOCK-MED-243", "qty": "AR", "uom": "mL"},
         ],
-        "schematic_designators": [{"designator": "J1", "part_number": "J1-CONN"}],
-        "bom_designators": [{"designator": "J1", "part_number": "J1-CONN"}],
+        "schematic_designators": [
+            {"designator": "EK4.1-EK4.4", "part_number": "HTR-10"},
+            {"designator": "PSU-BENCH", "part_number": "EXT-PSU", "scope": "external_support"},
+        ],
+        "bom_designators": [{"designator": "EK4.1-EK4.4", "part_number": "HTR-10"}],
         "assembly_torques": [
             {"part_number": "SHCS-M6x20", "qty": 6, "torque_nm": Decimal("9.5"), "lube_or_locker_pn": "LOCK-MED-243"}
         ],
-        "declared_total_mass_kg": Decimal("1.298"),
+        "declared_total_mass_kg": Decimal("1.288"),
+        "mass_ledger": {"title_block_mass_kg": Decimal("1.29"), "rounding_tol_kg": Decimal("0.01")},
     }
     assert check_ssot_consistency(clean)["status"] == "PASS"
 
-    # Tight mass tolerance catches 61% error on M6 bolt (0.008 vs 0.0032 kg)
-    bad_bolt = copy.deepcopy(clean)
-    bad_bolt["bom_items"][1]["mass_each_kg"] = Decimal("0.0032")
-    assert check_ssot_consistency(bad_bolt)["status"] == "FAIL"
+    # Non-initial revision B without baseline fails closed as INCONCLUSIVE
+    rev_b = copy.deepcopy(clean)
+    rev_b["document_header"]["revision"] = "B"
+    assert check_ssot_consistency(rev_b)["status"] == "INCONCLUSIVE"
+    assert check_ssot_consistency(rev_b, baseline=clean)["status"] == "PASS"
+
+    # inline_bom_dimensions without dimensions fails
+    bad_inline = copy.deepcopy(clean)
+    bad_inline["bom_items"][0]["definition_type"] = "inline_bom_dimensions"
+    assert check_ssot_consistency(bad_inline)["status"] == "FAIL"
 
     # Baseline FFF delta under unchanged P/N fails without fff_interchangeable sign-off
     mut = copy.deepcopy(clean)
     mut["cad_parts"][0]["mass_each_kg"] = Decimal("1.35")
     mut["bom_items"][0]["mass_each_kg"] = Decimal("1.35")
-    mut["declared_total_mass_kg"] = Decimal("1.448")
+    mut["declared_total_mass_kg"] = Decimal("1.438")
+    mut["mass_ledger"]["title_block_mass_kg"] = Decimal("1.44")
     assert check_ssot_consistency(mut, baseline=clean)["status"] == "FAIL"
 
-    print("OK: ssot_bom_check self-test passed (tiered mass, cad_status/AR, material, FFF baseline).")
+    print("OK: ssot_bom_check self-test passed (tiered mass, ledger, ranges/scope, inline-dims, FFF baseline gate).")
     return 0
 
 
@@ -890,15 +1456,28 @@ def main(argv: list[str] | None = None) -> int:
         return _self_test()
     want_json = "--json" in args_list
     p = _SilentArgParser(
-        description="1:1 SSOT reconciliation across CAD, BOM, drawings, schematics, and optional ECO baseline."
+        description="1:1 SSOT reconciliation across CAD, BOM, drawings, schematics, native sources & ECO baseline."
     )
-    p.add_argument("--input", required=True, help="JSON SSOT package file (or '-' for stdin)")
+    p.add_argument("--input", default=None, help="JSON SSOT package file (or '-' for stdin)")
+    p.add_argument("--print-schema", action="store_true", help="Print the Draft 2020-12 JSON Schema and exit 0")
     p.add_argument("--baseline", default=None, help="Optional previous-release SSOT JSON for FFF delta audit")
+    p.add_argument(
+        "--initial-release",
+        action="store_true",
+        help="Explicitly mark a non-initial revision label as having no prior baseline",
+    )
     p.add_argument("--base-dir", default=None, help="Base directory for resolving relative source_artifacts paths")
     p.add_argument(
         "--require-source-artifacts",
         action="store_true",
         help="Fail closed (INCONCLUSIVE) unless source_artifacts pins local files with verified SHA-256 digests",
+    )
+    p.add_argument("--bom-csv", type=Path, default=None, help="External tabular BOM CSV file to reconcile 1:1 with bom_items")
+    p.add_argument(
+        "--standards-registry",
+        type=Path,
+        default=None,
+        help="External pluggable standards-registry JSON for checking bom_items[].standard_ref status/size/material",
     )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
@@ -909,6 +1488,10 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
     try:
+        if ns.print_schema:
+            return _print_schema()
+        if ns.input is None:
+            return _emit_error(ns.json, "INVALID_ARGS", "Provide --input <ssot.json|-> or --print-schema")
         if ns.input == "-":
             text = sys.stdin.read()
             base_dir = Path(ns.base_dir) if ns.base_dir else Path.cwd()
@@ -918,11 +1501,17 @@ def main(argv: list[str] | None = None) -> int:
             base_dir = Path(ns.base_dir) if ns.base_dir else in_path.resolve().parent
         raw = _loads_exact(text)
         base_raw = _loads_exact(Path(ns.baseline).read_text(encoding="utf-8")) if ns.baseline else None
+        reg_raw = _loads_exact(ns.standards_registry.read_text(encoding="utf-8")) if ns.standards_registry else None
+        if ns.bom_csv is not None and not ns.bom_csv.is_file():
+            raise FileNotFoundError(f"BOM CSV file does not exist: {ns.bom_csv}")
         payload = check_ssot_consistency(
             raw,
             baseline=base_raw,
             base_dir=base_dir,
             require_source_artifacts=bool(ns.require_source_artifacts),
+            initial_release=bool(ns.initial_release),
+            bom_csv_path=ns.bom_csv,
+            standards_registry=reg_raw,
         )
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))

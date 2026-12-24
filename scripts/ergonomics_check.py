@@ -30,6 +30,8 @@ Stdlib only (Python 3.10+). Run with no arguments for a built-in self-test.
 from __future__ import annotations
 
 import argparse
+import difflib
+import inspect
 import json
 import math
 import numbers
@@ -41,11 +43,31 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "ergonomics"
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "ergonomics.schema.json"
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 ORIENTATIONS = {"top_down", "horizontal", "overhead", "inverted"}
 LIFTING_TYPES = {"swivel_hoist_ring", "eyebolt_fixed", "two_person_handle", "fixture_or_stand"}
 G_STD = Fraction(980665, 100000)
+
+
+def _validate_allowed_keys(obj: dict[str, Any], allowed: set[str], context: str) -> None:
+    extra = sorted(set(obj.keys()) - allowed)
+    if not extra:
+        return
+    allowed_sorted = sorted(allowed)
+    hints = []
+    for k in extra:
+        close = difflib.get_close_matches(k, allowed_sorted, n=1, cutoff=0.5)
+        hints.append(f"{k!r} (did you mean {close[0]!r}?)" if close else repr(k))
+    raise ValueError(f"{context}: unknown key(s) {', '.join(hints)}; allowed keys: {allowed_sorted}")
+
+
+def _print_schema() -> int:
+    if not SCHEMA_FILE.is_file():
+        raise FileNotFoundError(f"Schema file not found: {SCHEMA_FILE}")
+    print(SCHEMA_FILE.read_text(encoding="utf-8"), end="")
+    return 0
 
 
 class _CLIUsageError(Exception):
@@ -126,21 +148,30 @@ def check_part_handling(
     precision_positioning: bool = False,
     simultaneous_items: int = 1,
     has_guide_feature: bool = False,
+    guide_engagement_mm: Any = None,
+    critical_guided_stroke_mm: Any = None,
+    withdrawal_stroke_mm: Any = None,
+    available_clearance_mm: Any = None,
+    attached_tethers: list[dict[str, Any]] | None = None,
     has_lifting_provision: bool = False,
     lifting_provision_type: str | None = None,
     lifting_wll_kg: Any = None,
     lifting_point_count: int | None = None,
     sling_angle_deg: Any = 0,
     min_wll_factor: Any = 1,
+    lift_point_z_mm: Any = None,
+    cog_z_mm: Any = None,
     two_person_max_kg: Any = None,
     one_handed: bool = False,
     awkward_posture: bool = False,
     delicate_limit_kg: Any = 10,
     routine_carry_limit_kg: Any = 15,
     max_single_lift_kg: Any = 20,
+    overhead_warn_limit_kg: Any = 5,
+    overhead_fail_limit_kg: Any = 10,
     third_hand_mass_limit_kg: Any = 2,
 ) -> dict[str, Any]:
-    """Screen part handling mass/lift, verify lifting hardware WLL, and enforce third-hand gate."""
+    """Screen handling mass/overhead limits, WLL/CG stability, quantitative guides, withdrawal clearance, and tethers."""
     if not isinstance(part_id, str) or not part_id.strip():
         raise ValueError("part_id must be a non-empty string")
     if install_orientation not in ORIENTATIONS:
@@ -163,6 +194,8 @@ def check_part_handling(
     lim_del = _to_fraction(delicate_limit_kg, "delicate_limit_kg")
     lim_carry = _to_fraction(routine_carry_limit_kg, "routine_carry_limit_kg")
     lim_max = _to_fraction(max_single_lift_kg, "max_single_lift_kg")
+    lim_oh_warn = _to_fraction(overhead_warn_limit_kg, "overhead_warn_limit_kg")
+    lim_oh_fail = _to_fraction(overhead_fail_limit_kg, "overhead_fail_limit_kg")
     lim_3h = _to_fraction(third_hand_mass_limit_kg, "third_hand_mass_limit_kg")
     angle = _to_fraction(sling_angle_deg, "sling_angle_deg")
     wll_fac = _to_fraction(min_wll_factor, "min_wll_factor")
@@ -177,6 +210,8 @@ def check_part_handling(
         raise ValueError("mass_kg must be >= 0")
     if not (0 < lim_3h <= lim_del <= lim_carry <= lim_max):
         raise ValueError("Require 0 < third_hand_mass_limit <= delicate <= routine_carry <= max_single_lift")
+    if not (0 < lim_oh_warn <= lim_oh_fail <= lim_max):
+        raise ValueError("Require 0 < overhead_warn_limit_kg <= overhead_fail_limit_kg <= max_single_lift_kg")
     if not (0 <= angle < 90):
         raise ValueError("sling_angle_deg must satisfy 0 <= angle < 90")
     if wll_fac < 1:
@@ -189,7 +224,15 @@ def check_part_handling(
     statuses: list[str] = ["PASS"]
     reasons: list[str] = []
 
-    if mass <= lim_del:
+    is_overhead = install_orientation in ("overhead", "inverted")
+    if is_overhead:
+        if mass <= lim_oh_warn:
+            lift_class = "overhead_light_screening_ok"
+        elif mass <= lim_oh_fail:
+            lift_class = "overhead_borderline_requires_aid_review"
+        else:
+            lift_class = "overhead_mechanical_or_stand_required"
+    elif mass <= lim_del:
         lift_class = "single_person_delicate_screening_ok"
     elif mass <= lim_carry:
         lift_class = "single_person_routine_carry"
@@ -198,8 +241,20 @@ def check_part_handling(
     else:
         lift_class = "mechanical_or_two_person_required"
 
-    lift_relied_on = (mass > lim_max) or (prec and mass > lim_del)
-    if mass > lim_max and not lift:
+    lift_relied_on = (mass > lim_max) or (prec and mass > lim_del) or (is_overhead and mass > lim_oh_fail)
+    if is_overhead and mass > lim_oh_fail and not lift:
+        statuses.append("FAIL")
+        reasons.append(
+            f"Overhead/inverted mass {float(mass):.3g} kg exceeds manual overhead limit ({float(lim_oh_fail):.3g} kg) "
+            "without lifting provision, hoist, or assembly stand/fixture."
+        )
+    elif is_overhead and mass > lim_oh_warn and not lift:
+        statuses.append("WARN")
+        reasons.append(
+            f"Overhead/inverted mass {float(mass):.3g} kg is in borderline overhead band "
+            f"({float(lim_oh_warn):.3g}..{float(lim_oh_fail):.3g} kg) without lifting aid or fixture/stand."
+        )
+    elif mass > lim_max and not lift:
         statuses.append("FAIL")
         reasons.append(
             f"Mass {float(mass):.3g} kg exceeds single-person screening limit ({float(lim_max):.3g} kg) "
@@ -310,6 +365,114 @@ def check_part_handling(
                 "bayonet lip, or assembly fixture."
             )
 
+    # Quantitative guide engagement over critical blind/tight stroke (closes blind boolean has_guide_feature loophole)
+    g_eng = _to_fraction(guide_engagement_mm, "guide_engagement_mm") if guide_engagement_mm is not None else None
+    crit_stroke = (
+        _to_fraction(critical_guided_stroke_mm, "critical_guided_stroke_mm")
+        if critical_guided_stroke_mm is not None
+        else None
+    )
+    if g_eng is not None and g_eng < 0:
+        raise ValueError("guide_engagement_mm must be >= 0")
+    if crit_stroke is not None and crit_stroke < 0:
+        raise ValueError("critical_guided_stroke_mm must be >= 0")
+    if g_eng is not None and g_eng > 0 and not guide:
+        raise ValueError("guide_engagement_mm > 0 conflicts with has_guide_feature=false")
+    if crit_stroke is not None and crit_stroke > 0:
+        if not guide:
+            statuses.append("FAIL")
+            reasons.append(
+                f"Critical guided stroke ({float(crit_stroke):.3g} mm) requires guide feature (has_guide_feature=false)."
+            )
+        elif g_eng is None:
+            statuses.append("INCONCLUSIVE")
+            reasons.append(
+                f"has_guide_feature=true without guide_engagement_mm to verify coverage of "
+                f"critical_guided_stroke_mm ({float(crit_stroke):.3g} mm)."
+            )
+        elif g_eng < crit_stroke:
+            statuses.append("FAIL")
+            reasons.append(
+                f"Guide engagement {float(g_eng):.3g} mm < critical_guided_stroke_mm {float(crit_stroke):.3g} mm "
+                "(unguided travel across tight/blind zone risks seal or internal contact damage)."
+            )
+
+    # Withdrawal clearance along extraction vector
+    w_stroke = _to_fraction(withdrawal_stroke_mm, "withdrawal_stroke_mm") if withdrawal_stroke_mm is not None else None
+    avail_clr = (
+        _to_fraction(available_clearance_mm, "available_clearance_mm")
+        if available_clearance_mm is not None
+        else None
+    )
+    if w_stroke is not None and w_stroke < 0:
+        raise ValueError("withdrawal_stroke_mm must be >= 0")
+    if avail_clr is not None and avail_clr < 0:
+        raise ValueError("available_clearance_mm must be >= 0")
+    if w_stroke is not None and w_stroke > 0:
+        if avail_clr is None:
+            statuses.append("INCONCLUSIVE")
+            reasons.append(
+                f"withdrawal_stroke_mm ({float(w_stroke):.3g} mm) specified without available_clearance_mm."
+            )
+        elif avail_clr < w_stroke:
+            statuses.append("FAIL")
+            reasons.append(
+                f"Withdrawal blocked: available_clearance_mm {float(avail_clr):.3g} mm < "
+                f"withdrawal_stroke_mm {float(w_stroke):.3g} mm."
+            )
+
+    # Attached umbilical/harness tether slack during withdrawal/service separation
+    tether_results: list[dict[str, Any]] = []
+    if attached_tethers is not None:
+        if not isinstance(attached_tethers, list):
+            raise ValueError("attached_tethers must be a list of objects")
+        allowed_tether_keys = {"id", "slack_mm", "unmated_before_move", "min_service_margin_mm"}
+        for ti, t in enumerate(attached_tethers):
+            if not isinstance(t, dict):
+                raise ValueError(f"attached_tethers[{ti}] must be an object")
+            _validate_allowed_keys(t, allowed_tether_keys, f"{part_id}.attached_tethers[{ti}]")
+            tid = t.get("id")
+            if not isinstance(tid, str) or not tid.strip():
+                raise ValueError(f"{part_id}.attached_tethers[{ti}].id must be a non-empty string")
+            unmated = _require_bool(t.get("unmated_before_move", False), f"{tid}.unmated_before_move")
+            slack = _to_fraction(t.get("slack_mm", 0), f"{tid}.slack_mm")
+            smarg = _to_fraction(t.get("min_service_margin_mm", 0), f"{tid}.min_service_margin_mm")
+            if slack < 0 or smarg < 0:
+                raise ValueError(f"{tid}: slack_mm and min_service_margin_mm must be >= 0")
+            t_st = "PASS"
+            if not unmated:
+                if w_stroke is None:
+                    t_st = "INCONCLUSIVE"
+                    statuses.append("INCONCLUSIVE")
+                    reasons.append(
+                        f"Attached tether '{tid}' cannot be checked because withdrawal_stroke_mm is omitted."
+                    )
+                elif slack < w_stroke + smarg:
+                    t_st = "FAIL"
+                    statuses.append("FAIL")
+                    reasons.append(
+                        f"Attached tether '{tid}' slack {float(slack):.3g} mm < withdrawal_stroke + margin "
+                        f"{float(w_stroke + smarg):.3g} mm (harness will strain/rip unless unmated before move)."
+                    )
+            tether_results.append({
+                "id": tid,
+                "unmated_before_move": unmated,
+                "slack_mm": float(slack),
+                "status": t_st,
+            })
+
+    # Vertical stability of suspended lifting points (lift_point_z_mm > cog_z_mm)
+    if lift_point_z_mm is not None or cog_z_mm is not None:
+        if lift_point_z_mm is None or cog_z_mm is None:
+            raise ValueError("Provide both lift_point_z_mm and cog_z_mm together")
+        lz = _to_fraction(lift_point_z_mm, "lift_point_z_mm")
+        cz = _to_fraction(cog_z_mm, "cog_z_mm")
+        if lifting_provision_type != "fixture_or_stand" and lz <= cz:
+            statuses.append("FAIL")
+            reasons.append(
+                f"Lift point Z ({float(lz):.3g} mm) <= CoG Z ({float(cz):.3g} mm) — suspended load is unstable and may invert."
+            )
+
     return {
         "check": "part_handling",
         "part_id": part_id,
@@ -319,6 +482,11 @@ def check_part_handling(
         "lift_class": lift_class,
         "third_hand_hazard": third_hand_triggered,
         "has_guide_feature": guide,
+        "guide_engagement_mm": float(g_eng) if g_eng is not None else None,
+        "critical_guided_stroke_mm": float(crit_stroke) if crit_stroke is not None else None,
+        "withdrawal_stroke_mm": float(w_stroke) if w_stroke is not None else None,
+        "available_clearance_mm": float(avail_clr) if avail_clr is not None else None,
+        "attached_tethers": tether_results,
         "has_lifting_provision": lift,
         "lifting_provision_type": lifting_provision_type,
         "effective_lifting_wll_kg": effective_wll_out,
@@ -394,6 +562,7 @@ def check_cog_stability(
     *,
     support_polygon_mm: list[list[Any]],
     states: list[dict[str, Any]],
+    component_library: dict[str, dict[str, Any]] | None = None,
     min_margin_mm: Any = 0,
     min_tip_sf: Any = 2,
     min_tilt_angle_deg: Any = 10,
@@ -404,6 +573,29 @@ def check_cog_stability(
     default_hull, default_min_span = _parse_hull(support_polygon_mm, "support_polygon_mm")
     if not isinstance(states, list) or not states:
         raise ValueError("states must be a non-empty list")
+
+    lib: dict[str, tuple[Fraction, Fraction, Fraction, Fraction]] = {}
+    if component_library is not None:
+        if not isinstance(component_library, dict):
+            raise ValueError("component_library must be an object mapping name -> {mass_kg, cog_mm}")
+        for lname, lval in component_library.items():
+            if not isinstance(lval, dict):
+                raise ValueError(f"component_library[{lname!r}] must be an object")
+            _validate_allowed_keys(lval, {"mass_kg", "cog_mm"}, f"component_library[{lname!r}]")
+            if "mass_kg" not in lval or "cog_mm" not in lval:
+                raise ValueError(f"component_library[{lname!r}] requires mass_kg and cog_mm")
+            lm = _to_fraction(lval["mass_kg"], f"component_library[{lname!r}].mass_kg")
+            if lm < 0:
+                raise ValueError(f"Negative mass in component_library[{lname!r}]")
+            lcog = lval["cog_mm"]
+            if not isinstance(lcog, (list, tuple)) or len(lcog) != 3:
+                raise ValueError(f"component_library[{lname!r}].cog_mm must be [x, y, z]")
+            lib[lname] = (
+                lm,
+                _to_fraction(lcog[0], "cog_x"),
+                _to_fraction(lcog[1], "cog_y"),
+                _to_fraction(lcog[2], "cog_z"),
+            )
 
     min_margin = _to_fraction(min_margin_mm, "min_margin_mm")
     tip_sf_req = _to_fraction(min_tip_sf, "min_tip_sf")
@@ -425,7 +617,7 @@ def check_cog_stability(
         "name", "components", "support_polygon_mm", "support_plane_z_mm",
         "horizontal_load_n", "load_height_mm",
     }
-    allowed_comp_keys = {"name", "mass_kg", "cog_mm"}
+    allowed_comp_keys = {"name", "mass_kg", "cog_mm", "ref"}
 
     state_results = []
     overall_statuses: list[str] = []
@@ -433,15 +625,14 @@ def check_cog_stability(
     for idx, st in enumerate(states):
         if not isinstance(st, dict):
             raise ValueError(f"states[{idx}] must be an object")
-        extra_st = set(st.keys()) - allowed_state_keys
-        if extra_st:
-            raise ValueError(f"states[{idx}]: unknown key(s) {sorted(extra_st)}")
+        _validate_allowed_keys(st, allowed_state_keys, f"cog_stability.states[{idx}]")
         name = st.get("name") or f"state_{idx}"
         comps = st.get("components")
         if not isinstance(comps, list) or not comps:
             raise ValueError(f"states[{idx}] ({name}) requires non-empty 'components'")
 
-        if "support_polygon_mm" in st and st["support_polygon_mm"] is not None:
+        has_custom_hull = "support_polygon_mm" in st and st["support_polygon_mm"] is not None
+        if has_custom_hull:
             hull, min_span = _parse_hull(st["support_polygon_mm"], f"{name}.support_polygon_mm")
         else:
             hull, min_span = default_hull, default_min_span
@@ -457,20 +648,33 @@ def check_cog_stability(
         my = Fraction(0)
         mz = Fraction(0)
         for ci, c in enumerate(comps):
-            if not isinstance(c, dict):
-                raise ValueError(f"{name}.components[{ci}] must be an object")
-            extra_c = set(c.keys()) - allowed_comp_keys
-            if extra_c:
-                raise ValueError(f"{name}.components[{ci}]: unknown key(s) {sorted(extra_c)}")
-            m = _to_fraction(c["mass_kg"], f"{name}.components[{ci}].mass_kg")
-            if m < 0:
-                raise ValueError(f"Negative mass in {name}.components[{ci}]")
-            cog = c["cog_mm"]
-            if not isinstance(cog, (list, tuple)) or len(cog) != 3:
-                raise ValueError(f"{name}.components[{ci}].cog_mm must be [x, y, z]")
-            cx = _to_fraction(cog[0], "cog_x")
-            cy = _to_fraction(cog[1], "cog_y")
-            cz = _to_fraction(cog[2], "cog_z")
+            if isinstance(c, str):
+                if c not in lib:
+                    raise ValueError(f"{name}.components[{ci}]: unknown component_library ref {c!r}")
+                m, cx, cy, cz = lib[c]
+            elif isinstance(c, dict):
+                _validate_allowed_keys(c, allowed_comp_keys, f"{name}.components[{ci}]")
+                if "ref" in c:
+                    ref_k = c["ref"]
+                    if not isinstance(ref_k, str) or ref_k not in lib:
+                        raise ValueError(f"{name}.components[{ci}]: unknown component_library ref {ref_k!r}")
+                    if "mass_kg" in c or "cog_mm" in c:
+                        raise ValueError(f"{name}.components[{ci}]: cannot combine 'ref' with inline mass_kg/cog_mm")
+                    m, cx, cy, cz = lib[ref_k]
+                else:
+                    if "mass_kg" not in c or "cog_mm" not in c:
+                        raise ValueError(f"{name}.components[{ci}] requires mass_kg and cog_mm (or ref)")
+                    m = _to_fraction(c["mass_kg"], f"{name}.components[{ci}].mass_kg")
+                    if m < 0:
+                        raise ValueError(f"Negative mass in {name}.components[{ci}]")
+                    cog = c["cog_mm"]
+                    if not isinstance(cog, (list, tuple)) or len(cog) != 3:
+                        raise ValueError(f"{name}.components[{ci}].cog_mm must be [x, y, z]")
+                    cx = _to_fraction(cog[0], "cog_x")
+                    cy = _to_fraction(cog[1], "cog_y")
+                    cz = _to_fraction(cog[2], "cog_z")
+            else:
+                raise ValueError(f"{name}.components[{ci}] must be an object or component_library key")
             tot_m += m
             mx += m * cx
             my += m * cy
@@ -584,17 +788,20 @@ def check_cog_stability(
                     break
 
         overall_statuses.append(st_status)
-        state_results.append({
+        st_rec: dict[str, Any] = {
             "name": name,
             "status": st_status,
             "total_mass_kg": float(tot_m),
             "cog_mm": [float(cog_x), float(cog_y), float(cog_z)],
-            "hull_vertices_mm": [[float(x), float(y)] for x, y in hull],
+            "uses_default_hull": not has_custom_hull,
             "signed_edge_margin_mm": signed_d,
             "max_tilt_angle_deg": max_tilt_deg_val,
             "tipping_safety_factor": tip_sf_val,
             "reasons": reasons,
-        })
+        }
+        if has_custom_hull:
+            st_rec["hull_vertices_mm"] = [[float(x), float(y)] for x, y in hull]
+        state_results.append(st_rec)
 
     return {
         "check": "cog_stability",
@@ -732,15 +939,26 @@ def check_disassembly_force(
 def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise ValueError("Batch input must be a JSON object")
-    extra = set(spec.keys()) - {"handling", "cog_stability", "disassembly"}
-    if extra:
-        raise ValueError(f"Unknown top-level key(s) in ergonomics JSON: {sorted(extra)}")
+    _validate_allowed_keys(spec, {"handling", "cog_stability", "disassembly"}, "ergonomics")
+    handling_keys = set(inspect.signature(check_part_handling).parameters.keys())
+    cog_keys = set(inspect.signature(check_cog_stability).parameters.keys())
+    dis_keys = set(inspect.signature(check_disassembly_force).parameters.keys())
     results = []
-    for item in spec.get("handling", []):
+    for idx, item in enumerate(spec.get("handling", [])):
+        if not isinstance(item, dict):
+            raise ValueError(f"handling[{idx}] must be an object")
+        _validate_allowed_keys(item, handling_keys, f"handling[{idx}]")
         results.append(check_part_handling(**item))
     if "cog_stability" in spec:
-        results.append(check_cog_stability(**spec["cog_stability"]))
-    for item in spec.get("disassembly", []):
+        cs = spec["cog_stability"]
+        if not isinstance(cs, dict):
+            raise ValueError("cog_stability must be an object")
+        _validate_allowed_keys(cs, cog_keys, "cog_stability")
+        results.append(check_cog_stability(**cs))
+    for idx, item in enumerate(spec.get("disassembly", [])):
+        if not isinstance(item, dict):
+            raise ValueError(f"disassembly[{idx}] must be an object")
+        _validate_allowed_keys(item, dis_keys, f"disassembly[{idx}]")
         results.append(check_disassembly_force(**item))
     if not results:
         raise ValueError("Input JSON must include at least one of 'handling', 'cog_stability', or 'disassembly'")
@@ -757,6 +975,21 @@ def _self_test() -> int:
     assert check_part_handling(
         part_id="bottom_cover", mass_kg=Decimal("6.5"), install_orientation="overhead",
         simultaneous_items=2, has_guide_feature=False,
+    )["status"] == "FAIL"
+    # Overhead 13.84 kg with guide feature but NO hoist/stand must FAIL (closes overhead mass loophole)
+    assert check_part_handling(
+        part_id="heavy_overhead", mass_kg=Decimal("13.84"), install_orientation="overhead",
+        has_guide_feature=True, has_lifting_provision=False,
+    )["status"] == "FAIL"
+    # Short guide over critical blind stroke must FAIL
+    assert check_part_handling(
+        part_id="short_guide", mass_kg=4, install_orientation="overhead",
+        has_guide_feature=True, guide_engagement_mm=126, critical_guided_stroke_mm=400,
+    )["status"] == "FAIL"
+    # Tether shorter than withdrawal stroke fails
+    assert check_part_handling(
+        part_id="tethered", mass_kg=4, withdrawal_stroke_mm=300, available_clearance_mm=400,
+        attached_tethers=[{"id": "H1", "slack_mm": 120, "unmated_before_move": False}],
     )["status"] == "FAIL"
     assert check_part_handling(
         part_id="heavy_unrated", mass_kg=500, has_lifting_provision=True
@@ -783,7 +1016,7 @@ def _self_test() -> int:
         joint_id="flange", estimated_breakaway_force_n=400, has_jack_screws=True,
         jack_screw_count=2, jack_screw_capacity_n_each=400,
     )["status"] == "PASS"
-    print("OK: ergonomics_check self-test passed (handling/WLL, cog_stability/tilt, disassembly_force).")
+    print("OK: ergonomics_check self-test passed (handling/overhead/guides/tethers/WLL, cog_stability/tilt, disassembly_force).")
     return 0
 
 
@@ -809,7 +1042,8 @@ def main(argv: list[str] | None = None) -> int:
     p = _SilentArgParser(
         description="Ergonomics screening, third-hand handling, bench CoG tilt/stability, and disassembly audit."
     )
-    p.add_argument("--input", required=True, help="JSON specification file (or '-' for stdin)")
+    p.add_argument("--input", default=None, help="JSON specification file (or '-' for stdin)")
+    p.add_argument("--print-schema", action="store_true", help="Print the Draft 2020-12 JSON Schema and exit 0")
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
@@ -819,6 +1053,10 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
     try:
+        if ns.print_schema:
+            return _print_schema()
+        if ns.input is None:
+            return _emit_error(ns.json, "INVALID_ARGS", "Provide --input <file.json|-> or --print-schema")
         text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
         raw = _loads_exact(text)
         payload = evaluate_batch(raw)

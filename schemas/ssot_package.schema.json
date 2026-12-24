@@ -20,9 +20,29 @@
         "required": ["path", "sha256"],
         "properties": {
           "path": { "type": "string", "minLength": 1 },
-          "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" }
+          "sha256": { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+          "upstream_step_sha256_path": { "type": ["string", "null"], "minLength": 1 },
+          "cad_mass_props_sync": { "type": "boolean" },
+          "extract_checks": {
+            "type": ["array", "null"],
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["json_path", "expected"],
+              "properties": {
+                "json_path": { "type": "string", "minLength": 1 },
+                "expected": { "type": ["number", "string"] },
+                "abs_tol": { "type": "number", "minimum": 0 },
+                "rel_tol": { "type": "number", "minimum": 0 }
+              }
+            }
+          }
         }
       }
+    },
+    "assembly_drawings": {
+      "type": ["array", "null"],
+      "items": { "type": "string", "minLength": 1 }
     },
     "mass_rel_tol": { "type": "number", "minimum": 0 },
     "mass_abs_tol_kg": { "type": "number", "minimum": 0 },
@@ -32,6 +52,20 @@
     "length_abs_tol_mm": { "type": "number", "minimum": 0 },
     "require_drawing_material": { "type": "boolean" },
     "declared_total_mass_kg": { "type": ["number", "null"], "minimum": 0 },
+    "mass_ledger": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["title_block_mass_kg"],
+      "properties": {
+        "title_block_mass_kg": { "type": "number", "minimum": 0 },
+        "rounding_tol_kg": { "type": "number", "minimum": 0 },
+        "oem_datasheet_overrides_kg": { "type": "number" },
+        "excluded_payload_or_tooling_kg": { "type": "number" },
+        "unmodeled_discrete_kg": { "type": ["number", "null"] },
+        "fluids_or_consumables_kg": { "type": ["number", "null"] },
+        "notes": { "type": ["string", "null"] }
+      }
+    },
     "cad_parts": {
       "type": "array",
       "items": {
@@ -56,6 +90,17 @@
         "properties": {
           "part_number": { "type": "string", "minLength": 1 },
           "balloon": { "type": ["string", "number", "null"] },
+          "drawing_id": { "type": ["string", "null"], "minLength": 1 },
+          "parent_assembly": { "type": ["string", "null"], "minLength": 1 },
+          "definition_type": {
+            "oneOf": [
+              { "enum": ["detail_drawing", "inline_bom_dimensions", "assembly_drawing", "cots_or_standard"] },
+              { "type": "null" }
+            ]
+          },
+          "envelope_dims_mm": { "type": ["string", "null"] },
+          "stock_spec": { "type": ["string", "null"] },
+          "subassembly_bom_ref": { "type": ["string", "null"] },
           "qty": {
             "oneOf": [
               { "type": "number", "minimum": 0 },
@@ -65,6 +110,9 @@
           "uom": { "type": ["string", "null"] },
           "mass_each_kg": { "type": ["number", "null"], "minimum": 0 },
           "material": { "type": ["string", "null"] },
+          "material_family": { "type": ["string", "null"] },
+          "governing_size_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "standard_ref": { "type": ["string", "null"] },
           "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
           "torque_nm": { "type": ["number", "null"], "minimum": 0 },
           "cad_status": { "enum": ["modeled", "unmodeled_discrete", "bulk_consumable"] },
@@ -82,6 +130,7 @@
         "additionalProperties": false,
         "required": ["balloon", "part_number", "qty"],
         "properties": {
+          "drawing_id": { "type": ["string", "null"], "minLength": 1 },
           "balloon": { "type": ["string", "number"] },
           "part_number": { "type": "string", "minLength": 1 },
           "qty": {
@@ -105,7 +154,8 @@
         "required": ["designator", "part_number"],
         "properties": {
           "designator": { "type": "string", "minLength": 1 },
-          "part_number": { "type": "string", "minLength": 1 }
+          "part_number": { "type": "string", "minLength": 1 },
+          "scope": { "enum": ["product", "external_support"] }
         }
       }
     },
@@ -117,7 +167,8 @@
         "required": ["designator", "part_number"],
         "properties": {
           "designator": { "type": "string", "minLength": 1 },
-          "part_number": { "type": "string", "minLength": 1 }
+          "part_number": { "type": "string", "minLength": 1 },
+          "scope": { "enum": ["product", "external_support"] }
         }
       }
     },
@@ -134,6 +185,35 @@
           "lube_or_locker_pn": { "type": ["string", "null"] },
           "friction_condition": { "type": ["string", "null"] },
           "k_factor_assumed": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+        }
+      }
+    },
+    "port_connections": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["manifold_or_connector_id", "port_capacity", "connected_ids"],
+        "properties": {
+          "manifold_or_connector_id": { "type": "string", "minLength": 1 },
+          "port_capacity": { "type": "integer", "minimum": 1 },
+          "connected_ids": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "routed_lengths": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["part_number", "routed_length_m"],
+        "properties": {
+          "part_number": { "type": "string", "minLength": 1 },
+          "routed_length_m": { "type": "number", "minimum": 0 },
+          "min_slack_factor": { "type": "number", "minimum": 1 }
         }
       }
     }

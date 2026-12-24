@@ -31,6 +31,8 @@ from __future__ import annotations
 
 import argparse
 import collections
+import difflib
+import fnmatch
 import importlib
 import json
 import math
@@ -43,6 +45,7 @@ from typing import Any
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "cad_dfa_audit"
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "assembly_plan.schema.json"
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
 
@@ -170,9 +173,49 @@ def _worst_status(statuses: list[str]) -> str:
 
 
 def _check_keys(obj: dict[str, Any], allowed: set[str], label: str) -> None:
-    extra = set(obj.keys()) - allowed
-    if extra:
-        raise ValueError(f"{label}: unknown key(s) {sorted(extra)}")
+    extra = sorted(set(obj.keys()) - allowed)
+    if not extra:
+        return
+    allowed_sorted = sorted(allowed)
+    hints = []
+    for k in extra:
+        close = difflib.get_close_matches(k, allowed_sorted, n=1, cutoff=0.5)
+        hints.append(f"{k!r} (did you mean {close[0]!r}?)" if close else repr(k))
+    raise ValueError(f"{label}: unknown key(s) {', '.join(hints)}; allowed keys: {allowed_sorted}")
+
+
+def _print_schema() -> int:
+    if not SCHEMA_FILE.is_file():
+        raise FileNotFoundError(f"Schema file not found: {SCHEMA_FILE}")
+    print(SCHEMA_FILE.read_text(encoding="utf-8"), end="")
+    return 0
+
+
+def _is_glob_pattern(name: str) -> bool:
+    return any(ch in name for ch in ("*", "?", "["))
+
+
+def _expand_part_patterns(patterns: list[str], all_parts: list[str], context: str) -> list[str]:
+    """Expand exact names and fnmatch globs against loaded STEP parts (fail-closed on 0 matches)."""
+    part_set = set(all_parts)
+    out: list[str] = []
+    seen: set[str] = set()
+    for pat in patterns:
+        if _is_glob_pattern(pat):
+            matches = [p for p in all_parts if fnmatch.fnmatchcase(p, pat)]
+            if not matches:
+                raise ValueError(f"{context}: glob pattern {pat!r} matched 0 loaded STEP parts")
+            for m in matches:
+                if m not in seen:
+                    seen.add(m)
+                    out.append(m)
+        else:
+            if pat not in part_set:
+                raise ValueError(f"{context}: part {pat!r} absent from loaded STEP parts")
+            if pat not in seen:
+                seen.add(pat)
+                out.append(pat)
+    return out
 
 
 def _allocate_unique_labels(raw_items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -229,6 +272,9 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             "min_substep_mm",
             "kernel_tol_mm",
             "allow_static_only",
+            "check_disconnected_solids",
+            "disconnected_tol_mm",
+            "allow_multisolid_parts",
             "part_files",
             "ground_parts",
             "support_exempt_parts",
@@ -249,11 +295,19 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         raise ValueError("kernel_tol_mm must be >= 0")
     if "allow_static_only" in plan:
         _require_bool(plan["allow_static_only"], "allow_static_only")
+    if "check_disconnected_solids" in plan:
+        _require_bool(plan["check_disconnected_solids"], "check_disconnected_solids")
+    if _finite_float(plan.get("disconnected_tol_mm", 0.05), "disconnected_tol_mm") < 0:
+        raise ValueError("disconnected_tol_mm must be >= 0")
+    if "allow_multisolid_parts" in plan:
+        amp = plan["allow_multisolid_parts"]
+        if not isinstance(amp, list) or not all(isinstance(x, str) and x.strip() for x in amp):
+            raise ValueError("allow_multisolid_parts must be a list of non-empty part names or glob patterns")
 
     if "ground_parts" in plan:
         gp = plan["ground_parts"]
         if not isinstance(gp, list) or not all(isinstance(x, str) and x.strip() for x in gp):
-            raise ValueError("ground_parts must be a list of non-empty part names")
+            raise ValueError("ground_parts must be a list of non-empty part names or glob patterns")
     if "support_exempt_parts" in plan:
         ex = plan["support_exempt_parts"]
         if not isinstance(ex, list):
@@ -274,13 +328,32 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
     for i, st in enumerate(steps):
         if not isinstance(st, dict):
             raise ValueError(f"assembly_steps[{i}] must be an object")
-        _check_keys(st, {"part", "approach_vector", "distance_mm", "step_mm"}, f"assembly_steps[{i}]")
-        if not isinstance(st.get("part"), str) or not st["part"].strip():
-            raise ValueError(f"assembly_steps[{i}] requires non-empty string 'part'")
-        part = st["part"].strip()
-        if part in seen_steps:
-            raise ValueError(f"Duplicate part '{part}' in assembly_steps")
-        seen_steps.add(part)
+        _check_keys(st, {"id", "part", "parts", "approach_vector", "distance_mm", "step_mm"}, f"assembly_steps[{i}]")
+        has_single = "part" in st and st["part"] is not None
+        has_group = "parts" in st and st["parts"] is not None
+        if has_single == has_group:
+            raise ValueError(f"assembly_steps[{i}] must specify exactly one of 'part' (string) or 'parts' (list)")
+        if has_single:
+            if not isinstance(st["part"], str) or not st["part"].strip():
+                raise ValueError(f"assembly_steps[{i}].part must be a non-empty string")
+            part = st["part"].strip()
+            if not _is_glob_pattern(part):
+                if part in seen_steps:
+                    raise ValueError(f"Duplicate part '{part}' in assembly_steps")
+                seen_steps.add(part)
+        else:
+            plist = st["parts"]
+            if not isinstance(plist, list) or not plist or not all(isinstance(x, str) and x.strip() for x in plist):
+                raise ValueError(f"assembly_steps[{i}].parts must be a non-empty list of part names/globs")
+            for p_item in plist:
+                p_clean = p_item.strip()
+                if not _is_glob_pattern(p_clean):
+                    if p_clean in seen_steps:
+                        raise ValueError(f"Duplicate part '{p_clean}' in assembly_steps")
+                    seen_steps.add(p_clean)
+        if "id" in st and st["id"] is not None:
+            if not isinstance(st["id"], str) or not st["id"].strip():
+                raise ValueError(f"assembly_steps[{i}].id must be a non-empty string")
         dist = _finite_float(st.get("distance_mm", 0.0), f"assembly_steps[{i}].distance_mm")
         if dist < 0:
             raise ValueError(f"assembly_steps[{i}].distance_mm must be >= 0")
@@ -321,6 +394,37 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
                 raise ValueError(f"tool_checks[{i}].radius_mm must be > 0")
             if _finite_float(tc.get("length_mm"), "length_mm") <= 0:
                 raise ValueError(f"tool_checks[{i}].length_mm must be > 0")
+        elif kind == "stepped_cylinder":
+            _check_keys(
+                tc,
+                {"id", "kind", "stage_after_part", "origin_mm", "axis", "segments", "ignore_parts"},
+                f"tool_checks[{i}]",
+            )
+            _vec3(tc.get("origin_mm"), f"tool_checks[{i}].origin_mm")
+            _unit_vec3(_vec3(tc.get("axis"), f"tool_checks[{i}].axis"), "axis")
+            segs = tc.get("segments")
+            if not isinstance(segs, list) or not segs:
+                raise ValueError(f"tool_checks[{i}].segments must be a non-empty list of {{radius_mm, length_mm}}")
+            for si, seg in enumerate(segs):
+                if not isinstance(seg, dict):
+                    raise ValueError(f"tool_checks[{i}].segments[{si}] must be an object")
+                _check_keys(seg, {"radius_mm", "length_mm"}, f"tool_checks[{i}].segments[{si}]")
+                if _finite_float(seg.get("radius_mm"), "radius_mm") <= 0:
+                    raise ValueError(f"tool_checks[{i}].segments[{si}].radius_mm must be > 0")
+                if _finite_float(seg.get("length_mm"), "length_mm") <= 0:
+                    raise ValueError(f"tool_checks[{i}].segments[{si}].length_mm must be > 0")
+        elif kind == "line_segment_cylinder":
+            _check_keys(
+                tc,
+                {"id", "kind", "stage_after_part", "start_mm", "end_mm", "radius_mm", "ignore_parts"},
+                f"tool_checks[{i}]",
+            )
+            p0 = _vec3(tc.get("start_mm"), f"tool_checks[{i}].start_mm")
+            p1 = _vec3(tc.get("end_mm"), f"tool_checks[{i}].end_mm")
+            if math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]) <= 1e-9:
+                raise ValueError(f"tool_checks[{i}]: start_mm and end_mm must be distinct points")
+            if _finite_float(tc.get("radius_mm"), "radius_mm") <= 0:
+                raise ValueError(f"tool_checks[{i}].radius_mm must be > 0")
         elif kind == "wrench_arc":
             _check_keys(
                 tc,
@@ -343,8 +447,32 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             _finite_float(tc.get("start_angle_deg", 0.0), "start_angle_deg")
             if ri < 0 or ro <= ri or th <= 0 or hw < 0 or not (0 < arc <= 360):
                 raise ValueError(f"tool_checks[{i}] invalid wrench_arc dimensions")
+        elif kind == "full_revolution":
+            _check_keys(
+                tc,
+                {
+                    "id", "kind", "stage_after_part", "pivot_mm", "axis", "ref_dir",
+                    "inner_radius_mm", "outer_radius_mm", "thickness_mm",
+                    "handle_width_mm", "axial_travel_mm", "ignore_parts",
+                },
+                f"tool_checks[{i}]",
+            )
+            _vec3(tc.get("pivot_mm"), f"tool_checks[{i}].pivot_mm")
+            ax = _unit_vec3(_vec3(tc.get("axis"), f"tool_checks[{i}].axis"), "axis")
+            if tc.get("ref_dir") is not None:
+                _orthonormal_basis(ax, _vec3(tc["ref_dir"], f"tool_checks[{i}].ref_dir"))
+            ri = _finite_float(tc.get("inner_radius_mm", 0.0), "inner_radius_mm")
+            ro = _finite_float(tc.get("outer_radius_mm"), "outer_radius_mm")
+            th = _finite_float(tc.get("thickness_mm"), "thickness_mm")
+            hw = _finite_float(tc.get("handle_width_mm", 0.0), "handle_width_mm")
+            at = _finite_float(tc.get("axial_travel_mm", 0.0), "axial_travel_mm")
+            if ri < 0 or ro <= ri or th <= 0 or hw < 0 or at < 0:
+                raise ValueError(f"tool_checks[{i}] invalid full_revolution dimensions")
         else:
-            raise ValueError(f"tool_checks[{i}].kind must be 'cylinder' or 'wrench_arc'")
+            raise ValueError(
+                f"tool_checks[{i}].kind must be one of "
+                "['cylinder', 'full_revolution', 'line_segment_cylinder', 'stepped_cylinder', 'wrench_arc']"
+            )
 
     for i, sc in enumerate(plan.get("support_checks", [])):
         if not isinstance(sc, dict):
@@ -503,6 +631,14 @@ class _FreeCADBackend:
 
     def load_step(self, step_path: Path) -> dict[str, Any]:
         doc_name = f"mechdfx_step_{abs(hash(str(step_path))) % 10_000_000}"
+        doc_pref = None
+        old_dup_labels = None
+        try:
+            doc_pref = self.FreeCAD.ParamGet("User parameter:BaseApp/Preferences/Document")
+            old_dup_labels = bool(doc_pref.GetBool("DuplicateLabels", False))
+            doc_pref.SetBool("DuplicateLabels", True)
+        except Exception:
+            doc_pref = None
         doc = self.FreeCAD.newDocument(doc_name)
         try:
             self.Import.insert(str(step_path), doc.Name)
@@ -569,6 +705,31 @@ class _FreeCADBackend:
             return _allocate_unique_labels(raw_items)
         finally:
             self.FreeCAD.closeDocument(doc.Name)
+            if doc_pref is not None and old_dup_labels is not None:
+                try:
+                    doc_pref.SetBool("DuplicateLabels", old_dup_labels)
+                except Exception:
+                    pass
+
+    def extract_solids(self, shape: Any) -> list[Any]:
+        return list(shape.Solids) if (shape is not None and not shape.isNull()) else []
+
+    def mass_properties(self, shape: Any) -> dict[str, Any]:
+        solids = self.extract_solids(shape)
+        if not solids:
+            raise OCCTKernelError("Shape contains no solids for mass properties")
+        vol = sum(float(s.Volume) for s in solids)
+        if not math.isfinite(vol) or vol <= 0.0:
+            raise OCCTKernelError(f"Non-positive volume for mass properties: {vol}")
+        cx = sum(float(s.CenterOfMass.x) * float(s.Volume) for s in solids) / vol
+        cy = sum(float(s.CenterOfMass.y) * float(s.Volume) for s in solids) / vol
+        cz = sum(float(s.CenterOfMass.z) * float(s.Volume) for s in solids) / vol
+        return {
+            "volume_mm3": round(vol, 6),
+            "cog_mm": [round(cx, 4), round(cy, 4), round(cz, 4)],
+            "bbox_mm": [round(v, 4) for v in self.bbox(shape)],
+            "solid_count": len(solids),
+        }
 
     def load_single_step_shape(self, step_path: Path) -> Any:
         sh = self.Part.Shape()
@@ -955,6 +1116,31 @@ class _OCPBackend:
             n += 1
             exp.Next()
         return n
+
+    def extract_solids(self, shape: Any) -> list[Any]:
+        out = []
+        exp = self._Explorer(shape, self._TopAbs_SOLID)
+        while exp.More():
+            out.append(exp.Current())
+            exp.Next()
+        return out
+
+    def mass_properties(self, shape: Any) -> dict[str, Any]:
+        solids = self.extract_solids(shape)
+        if not solids:
+            raise OCCTKernelError("Shape contains no solids for mass properties")
+        props = self._GProps()
+        self._BRepGProp.VolumeProperties_s(shape, props)
+        vol = float(props.Mass())
+        if not math.isfinite(vol) or vol <= 0.0:
+            raise OCCTKernelError(f"OCCT VolumeProperties returned invalid volume: {vol}")
+        com = props.CentreOfMass()
+        return {
+            "volume_mm3": round(vol, 6),
+            "cog_mm": [round(float(com.X()), 4), round(float(com.Y()), 4), round(float(com.Z()), 4)],
+            "bbox_mm": [round(v, 4) for v in self.bbox(shape)],
+            "solid_count": len(solids),
+        }
 
     def _validate_solid(self, shape: Any, label: str) -> Any:
         if not self._has_solids(shape):
@@ -1406,8 +1592,8 @@ class _OCPBackend:
 
 
 def load_occt_backend(preferred: str = "auto") -> Any | None:
-    """Return an active OCCT backend (FreeCAD or OCP/nanocct), or None if unavailable."""
-    order = ["freecad", "ocp"] if preferred == "auto" else [preferred]
+    """Return an active OCCT backend (prefers OCP/nanocct direct XCAF, then FreeCAD Part), or None."""
+    order = ["ocp", "freecad"] if preferred == "auto" else [preferred]
     for kind in order:
         if kind == "freecad":
             extra = [p for p in (os.environ.get("FREECAD_LIB"), *FREECAD_PROBE_PATHS) if p and os.path.isdir(p)]
@@ -1444,12 +1630,155 @@ def _extent_along_axis(bb: tuple[float, float, float, float, float, float], ax: 
     return abs(ax[0]) * (bb[3] - bb[0]) + abs(ax[1]) * (bb[4] - bb[1]) + abs(ax[2]) * (bb[5] - bb[2])
 
 
+def _check_disconnected_solids(backend: Any, shape: Any, contact_tol: float = 0.05) -> dict[str, Any]:
+    """Detect if a single named STEP body splits into >1 geometrically disconnected solids."""
+    solids = backend.extract_solids(shape)
+    n = len(solids)
+    if n <= 1:
+        return {"solid_count": n, "component_count": n, "disconnected": False, "min_component_gap_mm": None}
+    sbbs = [backend.bbox(s) for s in solids]
+    adj: list[list[int]] = [[] for _ in range(n)]
+    pair_gaps: dict[tuple[int, int], float] = {}
+    pad = contact_tol + 1e-4
+    for i in range(n):
+        for j in range(i + 1, n):
+            if _aabb_overlap(sbbs[i], sbbs[j], pad):
+                d_val, _, _ = backend.min_distance(solids[i], solids[j])
+                pair_gaps[(i, j)] = d_val
+                if d_val <= contact_tol:
+                    adj[i].append(j)
+                    adj[j].append(i)
+    comp_id = [-1] * n
+    n_comp = 0
+    for i in range(n):
+        if comp_id[i] != -1:
+            continue
+        q = collections.deque([i])
+        comp_id[i] = n_comp
+        while q:
+            u = q.popleft()
+            for v in adj[u]:
+                if comp_id[v] == -1:
+                    comp_id[v] = n_comp
+                    q.append(v)
+        n_comp += 1
+    if n_comp <= 1:
+        return {"solid_count": n, "component_count": 1, "disconnected": False, "min_component_gap_mm": 0.0}
+    min_gap = float("inf")
+    for i in range(n):
+        for j in range(i + 1, n):
+            if comp_id[i] == comp_id[j]:
+                continue
+            d_val = pair_gaps.get((i, j))
+            if d_val is None:
+                d_val, _, _ = backend.min_distance(solids[i], solids[j])
+            if d_val < min_gap:
+                min_gap = d_val
+    return {
+        "solid_count": n,
+        "component_count": n_comp,
+        "disconnected": True,
+        "min_component_gap_mm": round(min_gap, 6) if math.isfinite(min_gap) else None,
+    }
+
+
+def _make_stepped_cylinder(
+    backend: Any,
+    origin: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    segments: list[dict[str, Any]],
+) -> Any:
+    """Build coaxial stepped-cylinder probe (e.g. hex bit + socket + driver handle) sequentially along axis."""
+    u = _unit_vec3(axis, "axis")
+    offset = 0.0
+    solid = None
+    for seg in segments:
+        r = float(seg["radius_mm"])
+        ln = float(seg["length_mm"])
+        seg_org = (origin[0] + u[0] * offset, origin[1] + u[1] * offset, origin[2] + u[2] * offset)
+        cyl = backend.make_cylinder(seg_org, u, r, ln)
+        solid = cyl if solid is None else backend.fuse(solid, cyl)
+        offset += ln
+    assert solid is not None
+    return solid
+
+
+def _make_line_segment_cylinder(
+    backend: Any,
+    start_mm: tuple[float, float, float],
+    end_mm: tuple[float, float, float],
+    radius_mm: float,
+) -> Any:
+    dx, dy, dz = end_mm[0] - start_mm[0], end_mm[1] - start_mm[1], end_mm[2] - start_mm[2]
+    ln = math.hypot(dx, dy, dz)
+    if ln <= 1e-9:
+        raise ValueError("line_segment_cylinder requires distinct start_mm and end_mm")
+    return backend.make_cylinder(start_mm, (dx / ln, dy / ln, dz / ln), radius_mm, ln)
+
+
+def _match_density(part_name: str, densities: dict[str, Any]) -> float | None:
+    if part_name in densities:
+        return _finite_float(densities[part_name], f"densities[{part_name!r}]")
+    for pat, val in densities.items():
+        if _is_glob_pattern(pat) and fnmatch.fnmatchcase(part_name, pat):
+            return _finite_float(val, f"densities[{pat!r}]")
+    if "default" in densities:
+        return _finite_float(densities["default"], "densities['default']")
+    return None
+
+
+def export_mass_properties(
+    shapes: dict[str, Any],
+    backend: Any,
+    densities_kg_m3: dict[str, Any] | None = None,
+    disconnected_tol_mm: float = 0.05,
+) -> dict[str, Any]:
+    """Export exact B-Rep volume, centroid CoG, bbox, solid count, and optional mass_kg for ergonomics/SSOT."""
+    parts_out: dict[str, dict[str, Any]] = {}
+    comp_lib: dict[str, dict[str, Any]] = {}
+    total_vol = 0.0
+    total_mass = 0.0
+    all_have_mass = bool(densities_kg_m3)
+    for name in sorted(shapes):
+        mp = backend.mass_properties(shapes[name])
+        dc = _check_disconnected_solids(backend, shapes[name], disconnected_tol_mm)
+        rec = dict(mp)
+        rec["disconnected"] = dc["disconnected"]
+        rec["component_count"] = dc["component_count"]
+        total_vol += mp["volume_mm3"]
+        if densities_kg_m3 is not None:
+            rho = _match_density(name, densities_kg_m3)
+            if rho is not None:
+                if rho <= 0:
+                    raise ValueError(f"Density for {name!r} must be > 0 kg/m^3")
+                m_kg = round(mp["volume_mm3"] * rho * 1e-9, 6)
+                rec["density_kg_m3"] = rho
+                rec["mass_kg"] = m_kg
+                comp_lib[name] = {"mass_kg": m_kg, "cog_mm": mp["cog_mm"]}
+                total_mass += m_kg
+            else:
+                all_have_mass = False
+        parts_out[name] = rec
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "check": CHECK_NAME,
+        "mode": "export_mass_props",
+        "backend": backend.name,
+        "status": "PASS",
+        "part_count": len(parts_out),
+        "total_volume_mm3": round(total_vol, 6),
+        "total_mass_kg": round(total_mass, 6) if all_have_mass else None,
+        "parts": parts_out,
+        "ergonomics_component_library": comp_lib if comp_lib else None,
+    }
+
+
 def audit_assembly(
     shapes: dict[str, Any],
     plan: dict[str, Any],
     backend: Any,
 ) -> dict[str, Any]:
-    """Run all 5 deterministic 3D checks on loaded OCCT solid shapes + validated assembly plan."""
+    """Run all deterministic 3D checks on loaded OCCT solid shapes + validated assembly plan."""
     validate_assembly_plan(plan)
     if not shapes:
         raise ValueError("No solid bodies loaded from STEP input")
@@ -1458,43 +1787,74 @@ def audit_assembly(
     min_substep = float(plan.get("min_substep_mm", DEFAULT_MIN_SUBSTEP_MM))
     kernel_tol = float(plan.get("kernel_tol_mm", DEFAULT_KERNEL_TOL_MM))
     allow_static_only = bool(plan.get("allow_static_only", False))
+    check_disc = bool(plan.get("check_disconnected_solids", True))
+    disc_tol = float(plan.get("disconnected_tol_mm", 0.05))
     sliver_vol = min(1e-12, 0.01 * vol_tol)
 
-    missing_parts: set[str] = set()
-    for pname in plan.get("ground_parts", []):
-        if pname not in shapes:
-            missing_parts.add(pname)
+    part_names = sorted(shapes)
+
+    # Expand exact names & globs fail-closed before running geometry
+    ground_parts = _expand_part_patterns(list(plan.get("ground_parts", [])), part_names, "ground_parts")
+    allow_multisolid = set(
+        _expand_part_patterns(list(plan.get("allow_multisolid_parts", [])), part_names, "allow_multisolid_parts")
+    )
+
+    exempt_map: dict[str, str] = {}
     for ex in plan.get("support_exempt_parts", []):
-        if ex["part"] not in shapes:
-            missing_parts.add(ex["part"])
+        for ep in _expand_part_patterns([ex["part"]], part_names, "support_exempt_parts"):
+            exempt_map[ep] = ex["reason"]
+
+    allowed_pairs: dict[frozenset[str], dict[str, Any]] = {}
     for ai in plan.get("allowed_interferences", []):
-        for pname in ai["parts"]:
-            if pname not in shapes:
-                missing_parts.add(pname)
-    for st in plan.get("assembly_steps", []):
-        if st["part"] not in shapes:
-            missing_parts.add(st["part"])
-    for tc in plan.get("tool_checks", []):
-        if tc.get("stage_after_part") and tc["stage_after_part"] not in shapes:
-            missing_parts.add(tc["stage_after_part"])
-        for ign in tc.get("ignore_parts", []):
-            if ign not in shapes:
-                missing_parts.add(ign)
-    for sc in plan.get("support_checks", []):
-        if sc["part"] not in shapes:
-            missing_parts.add(sc["part"])
-        for sup in sc["supported_by"]:
-            if sup not in shapes:
-                missing_parts.add(sup)
-    for cp in plan.get("clearance_profiles", []):
-        for name in cp["group_a"] + cp["group_b"]:
-            if name not in shapes:
-                missing_parts.add(name)
-    if missing_parts:
-        raise ValueError(
-            f"assembly_plan references part(s) absent from STEP ({sorted(missing_parts)}); "
-            f"loaded parts: {sorted(shapes)}"
-        )
+        p0_list = _expand_part_patterns([ai["parts"][0]], part_names, "allowed_interferences.parts[0]")
+        p1_list = _expand_part_patterns([ai["parts"][1]], part_names, "allowed_interferences.parts[1]")
+        for a in p0_list:
+            for b in p1_list:
+                if a != b:
+                    allowed_pairs[frozenset((a, b))] = {
+                        "reason": ai["reason"],
+                        "allow_during_sweep": bool(ai.get("allow_during_sweep", False)),
+                    }
+
+    # Resolve assembly_steps (supporting single "part" or group "parts" + globs)
+    resolved_steps: list[dict[str, Any]] = []
+    seen_scheduled: set[str] = set()
+    for si, st in enumerate(plan.get("assembly_steps", [])):
+        raw_list = [st["part"]] if ("part" in st and st["part"] is not None) else list(st["parts"])
+        expanded = _expand_part_patterns(raw_list, part_names, f"assembly_steps[{si}]")
+        for p in expanded:
+            if p in seen_scheduled:
+                raise ValueError(f"Duplicate part '{p}' across assembly_steps after glob expansion")
+            seen_scheduled.add(p)
+        resolved_steps.append({
+            "step_index": si,
+            "id": st.get("id") or (expanded[0] if len(expanded) == 1 else f"group_{si}"),
+            "parts": expanded,
+            "distance_mm": float(st.get("distance_mm", 0.0)),
+            "approach_vector": st.get("approach_vector"),
+            "step_mm": float(st.get("step_mm", 2.0)),
+        })
+
+    # Pre-validate tool_checks, support_checks, clearance_profiles names/globs
+    resolved_tools: list[tuple[dict[str, Any], set[str]]] = []
+    for ti, tc in enumerate(plan.get("tool_checks", [])):
+        sp = tc.get("stage_after_part")
+        if sp is not None and sp not in shapes:
+            raise ValueError(f"tool_checks[{ti}].stage_after_part {sp!r} absent from STEP")
+        ign_set = set(_expand_part_patterns(list(tc.get("ignore_parts", [])), part_names, f"tool_checks[{ti}].ignore_parts"))
+        resolved_tools.append((tc, ign_set))
+
+    resolved_supports: list[tuple[dict[str, Any], list[str], list[str]]] = []
+    for sci, sc in enumerate(plan.get("support_checks", [])):
+        p_exp = _expand_part_patterns([sc["part"]], part_names, f"support_checks[{sci}].part")
+        s_exp = _expand_part_patterns(list(sc["supported_by"]), part_names, f"support_checks[{sci}].supported_by")
+        resolved_supports.append((sc, p_exp, s_exp))
+
+    resolved_profiles: list[tuple[dict[str, Any], list[str], list[str]]] = []
+    for cpi, cp in enumerate(plan.get("clearance_profiles", [])):
+        ga = _expand_part_patterns(list(cp["group_a"]), part_names, f"clearance_profiles[{cpi}].group_a")
+        gb = _expand_part_patterns(list(cp["group_b"]), part_names, f"clearance_profiles[{cpi}].group_b")
+        resolved_profiles.append((cp, ga, gb))
 
     bboxes = {name: backend.bbox(sh) for name, sh in shapes.items()}
     shape_tols = {name: (backend.max_tolerance(sh) if hasattr(backend, "max_tolerance") else 1e-7) for name, sh in shapes.items()}
@@ -1502,20 +1862,32 @@ def audit_assembly(
     def pair_pad(na: str, nb: str) -> float:
         return max(1e-4, kernel_tol + shape_tols[na] + shape_tols[nb])
 
-    allowed_pairs: dict[frozenset[str], dict[str, Any]] = {}
-    for ai in plan.get("allowed_interferences", []):
-        allowed_pairs[frozenset(ai["parts"])] = {
-            "reason": ai["reason"],
-            "allow_during_sweep": bool(ai.get("allow_during_sweep", False)),
-        }
-
     checks_evaluated = ["static_collisions"]
     checks_not_configured: list[str] = []
 
     # ------------------------------------------------------------------
+    # 0. Automatic fail-closed disconnected multisolid body check
+    # ------------------------------------------------------------------
+    disconnected_parts: list[dict[str, Any]] = []
+    disc_status = "PASS"
+    if check_disc and hasattr(backend, "extract_solids"):
+        for pname in part_names:
+            if pname in allow_multisolid:
+                continue
+            dc = _check_disconnected_solids(backend, shapes[pname], disc_tol)
+            if dc["disconnected"]:
+                disconnected_parts.append({
+                    "part": pname,
+                    "solid_count": dc["solid_count"],
+                    "component_count": dc["component_count"],
+                    "min_component_gap_mm": dc["min_component_gap_mm"],
+                })
+        if disconnected_parts:
+            disc_status = "FAIL"
+
+    # ------------------------------------------------------------------
     # 1. Static final-state collision check
     # ------------------------------------------------------------------
-    part_names = sorted(shapes)
     static_collisions = []
     allowed_hits = []
     for i in range(len(part_names)):
@@ -1538,157 +1910,163 @@ def audit_assembly(
 
     # ------------------------------------------------------------------
     # 2. Ordered linear trajectory sweep T_i(s) on FULL [0, distance_mm]
-    #    - Pre-seeds ground_parts omitted from assembly_steps
-    #    - Swept-AABB broad-phase culling (whole-step & sub-interval)
-    #    - Per-obstacle eval budgets (no starvation across obstacles)
-    #    - Tolerance-scaled Lipschitz + exact fused swept-volume certification
+    #    Supports both single-part and subassembly group steps (parts: [...])
     # ------------------------------------------------------------------
-    ground_parts = list(plan.get("ground_parts", []))
-    steps_cfg = plan.get("assembly_steps", [])
-    scheduled_set = {st["part"] for st in steps_cfg}
-    installed: list[str] = [gp for gp in ground_parts if gp not in scheduled_set]
+    installed: list[str] = [gp for gp in ground_parts if gp not in seen_scheduled]
     unscheduled_non_ground = sorted(
-        p for p in part_names if steps_cfg and p not in scheduled_set and p not in ground_parts
+        p for p in part_names if resolved_steps and p not in seen_scheduled and p not in ground_parts
     )
     sweep_results = []
     sweep_statuses: list[str] = []
-    if steps_cfg:
+    if resolved_steps:
         checks_evaluated.append("trajectory_sweep")
         if unscheduled_non_ground:
             sweep_statuses.append("INCONCLUSIVE")
     else:
         checks_not_configured.append("trajectory_sweep")
 
-    for step_idx, st in enumerate(steps_cfg):
-        pname = st["part"]
-        dist_total = float(st.get("distance_mm", 0.0))
+    for st in resolved_steps:
+        step_idx = st["step_index"]
+        step_parts = st["parts"]
+        step_label = st["id"]
+        dist_total = st["distance_mm"]
         if dist_total == 0.0 or not installed:
-            installed.append(pname)
-            sweep_results.append({
-                "step_index": step_idx, "part": pname, "status": "PASS",
-                "distance_mm": dist_total, "collisions": [], "unresolved_intervals": [],
-            })
+            installed.extend(step_parts)
+            rec = {
+                "step_index": step_idx,
+                "part": step_parts[0] if len(step_parts) == 1 else step_label,
+                "parts": step_parts,
+                "status": "PASS",
+                "distance_mm": dist_total,
+                "collisions": [],
+                "unresolved_intervals": [],
+            }
+            sweep_results.append(rec)
             sweep_statuses.append("PASS")
             continue
 
         ax = _unit_vec3(_vec3(st["approach_vector"], "approach_vector"), "approach_vector")
-        step_mm = float(st.get("step_mm", 2.0))
-        base_shape = shapes[pname]
-        base_bb = bboxes[pname]
-
-        # Whole-step swept-AABB broad-phase culling
-        full_swept_bb = _swept_aabb(base_bb, ax, 0.0, dist_total)
-        obstacles = [
-            obs for obs in installed
-            if not (frozenset((pname, obs)) in allowed_pairs and allowed_pairs[frozenset((pname, obs))]["allow_during_sweep"])
-            and _aabb_overlap(full_swept_bb, bboxes[obs], pair_pad(pname, obs))
-        ]
-
-        n_steps = max(1, int(math.ceil(dist_total / step_mm)))
-        stations = [0.0] + [dist_total * (k / n_steps) for k in range(1, n_steps + 1)]
-
-        cache_dists: dict[float, dict[str, float]] = {}
-        cache_shapes: dict[float, tuple[Any, tuple[float, float, float, float, float, float]]] = {}
-        obs_evals: dict[str, int] = {obs: 0 for obs in obstacles}
+        step_mm = st["step_mm"]
         step_collisions: list[dict[str, Any]] = []
         unresolved: list[dict[str, Any]] = []
+        total_samples = 0
 
-        def get_moved(s_val: float) -> tuple[Any, tuple[float, float, float, float, float, float]]:
-            if s_val not in cache_shapes:
-                if s_val == 0.0:
-                    cache_shapes[s_val] = (base_shape, base_bb)
-                else:
-                    dx, dy, dz = ax[0] * s_val, ax[1] * s_val, ax[2] * s_val
-                    moved = backend.translate(base_shape, dx, dy, dz)
-                    cache_shapes[s_val] = (moved, _translate_bb(base_bb, dx, dy, dz))
-            return cache_shapes[s_val]
+        for pname in step_parts:
+            base_shape = shapes[pname]
+            base_bb = bboxes[pname]
+            full_swept_bb = _swept_aabb(base_bb, ax, 0.0, dist_total)
+            obstacles = [
+                obs for obs in installed
+                if not (frozenset((pname, obs)) in allowed_pairs and allowed_pairs[frozenset((pname, obs))]["allow_during_sweep"])
+                and _aabb_overlap(full_swept_bb, bboxes[obs], pair_pad(pname, obs))
+            ]
 
-        def eval_at(s_val: float, target_obs: list[str]) -> tuple[dict[str, float], list[dict[str, Any]]]:
-            dists = cache_dists.setdefault(s_val, {})
-            missing = [o for o in target_obs if o not in dists]
-            hits: list[dict[str, Any]] = []
-            if missing:
-                moved, m_bb = get_moved(s_val)
-                for obs in missing:
-                    obs_evals[obs] = obs_evals.get(obs, 0) + 1
-                    if _aabb_overlap(m_bb, bboxes[obs], pair_pad(pname, obs)):
-                        vol = backend.common_volume(moved, shapes[obs])
-                        if vol > vol_tol:
-                            hits.append({"obstacle": obs, "s_mm": s_val, "overlap_volume_mm3": vol})
-                            dists[obs] = 0.0
+            n_steps = max(1, int(math.ceil(dist_total / step_mm)))
+            stations = [0.0] + [dist_total * (k / n_steps) for k in range(1, n_steps + 1)]
+
+            cache_dists: dict[float, dict[str, float]] = {}
+            cache_shapes: dict[float, tuple[Any, tuple[float, float, float, float, float, float]]] = {}
+            obs_evals: dict[str, int] = {obs: 0 for obs in obstacles}
+            part_collisions: list[dict[str, Any]] = []
+
+            def get_moved(s_val: float, _bs=base_shape, _bbb=base_bb, _cs=cache_shapes) -> tuple[Any, tuple[float, float, float, float, float, float]]:
+                if s_val not in _cs:
+                    if s_val == 0.0:
+                        _cs[s_val] = (_bs, _bbb)
+                    else:
+                        dx, dy, dz = ax[0] * s_val, ax[1] * s_val, ax[2] * s_val
+                        moved = backend.translate(_bs, dx, dy, dz)
+                        _cs[s_val] = (moved, _translate_bb(_bbb, dx, dy, dz))
+                return _cs[s_val]
+
+            def eval_at(s_val: float, target_obs: list[str], _pn=pname, _cd=cache_dists, _oe=obs_evals) -> tuple[dict[str, float], list[dict[str, Any]]]:
+                dists = _cd.setdefault(s_val, {})
+                missing = [o for o in target_obs if o not in dists]
+                hits: list[dict[str, Any]] = []
+                if missing:
+                    moved, m_bb = get_moved(s_val)
+                    for obs in missing:
+                        _oe[obs] = _oe.get(obs, 0) + 1
+                        if _aabb_overlap(m_bb, bboxes[obs], pair_pad(_pn, obs)):
+                            vol = backend.common_volume(moved, shapes[obs])
+                            if vol > vol_tol:
+                                hits.append({"part": _pn, "obstacle": obs, "s_mm": s_val, "overlap_volume_mm3": vol})
+                                dists[obs] = 0.0
+                                continue
+                        d_val, _, _ = backend.min_distance(moved, shapes[obs])
+                        dists[obs] = d_val
+                return dists, hits
+
+            if obstacles:
+                for s_val in stations:
+                    _, hits = eval_at(s_val, obstacles)
+                    if s_val > 0.0 or hits:
+                        part_collisions.extend(hits)
+
+            if obstacles and not part_collisions:
+                queue = collections.deque(
+                    (stations[k], stations[k + 1], list(obstacles)) for k in range(len(stations) - 1)
+                )
+                while queue and not part_collisions:
+                    s_lo, s_hi, active_obs = queue.popleft()
+                    ds = s_hi - s_lo
+                    sub_swept_bb = _swept_aabb(base_bb, ax, s_lo, s_hi)
+                    d_lo_map = cache_dists[s_lo]
+                    d_hi_map = cache_dists[s_hi]
+
+                    uncertified_obs = []
+                    for obs in active_obs:
+                        if not _aabb_overlap(sub_swept_bb, bboxes[obs], pair_pad(pname, obs)):
                             continue
-                    d_val, _, _ = backend.min_distance(moved, shapes[obs])
-                    dists[obs] = d_val
-            return dists, hits
-
-        if obstacles:
-            for s_val in stations:
-                _, hits = eval_at(s_val, obstacles)
-                if s_val > 0.0 or hits:
-                    step_collisions.extend(hits)
-
-        if obstacles and not step_collisions:
-            queue = collections.deque(
-                (stations[k], stations[k + 1], list(obstacles)) for k in range(len(stations) - 1)
-            )
-            while queue and not step_collisions:
-                s_lo, s_hi, active_obs = queue.popleft()
-                ds = s_hi - s_lo
-                sub_swept_bb = _swept_aabb(base_bb, ax, s_lo, s_hi)
-                d_lo_map = cache_dists[s_lo]
-                d_hi_map = cache_dists[s_hi]
-
-                uncertified_obs = []
-                for obs in active_obs:
-                    # Exact sub-interval swept-AABB culling
-                    if not _aabb_overlap(sub_swept_bb, bboxes[obs], pair_pad(pname, obs)):
+                        lip_margin = 2.0 * (kernel_tol + shape_tols[pname] + shape_tols[obs]) + 1e-7
+                        if d_lo_map[obs] + d_hi_map[obs] > ds + lip_margin:
+                            continue
+                        uncertified_obs.append(obs)
+                    if not uncertified_obs:
                         continue
-                    lip_margin = 2.0 * (kernel_tol + shape_tols[pname] + shape_tols[obs]) + 1e-7
-                    if d_lo_map[obs] + d_hi_map[obs] > ds + lip_margin:
-                        continue
-                    uncertified_obs.append(obs)
-                if not uncertified_obs:
-                    continue
 
-                # Split per-obstacle by individual eval budget (no obstacle starves another!)
-                to_subdivide = [o for o in uncertified_obs if ds > min_substep and obs_evals[o] < MAX_SWEEP_EVALS]
-                to_certify = [o for o in uncertified_obs if o not in to_subdivide]
+                    to_subdivide = [o for o in uncertified_obs if ds > min_substep and obs_evals[o] < MAX_SWEEP_EVALS]
+                    to_certify = [o for o in uncertified_obs if o not in to_subdivide]
 
-                if to_subdivide:
-                    s_mid = 0.5 * (s_lo + s_hi)
-                    _, hits = eval_at(s_mid, to_subdivide)
-                    if hits:
-                        step_collisions.extend(hits)
-                        break
-                    queue.append((s_lo, s_mid, to_subdivide))
-                    queue.append((s_mid, s_hi, to_subdivide))
+                    if to_subdivide:
+                        s_mid = 0.5 * (s_lo + s_hi)
+                        _, hits = eval_at(s_mid, to_subdivide)
+                        if hits:
+                            part_collisions.extend(hits)
+                            break
+                        queue.append((s_lo, s_mid, to_subdivide))
+                        queue.append((s_mid, s_hi, to_subdivide))
 
-                if to_certify and not step_collisions:
-                    moved_lo, _ = get_moved(s_lo)
-                    still_unresolved = []
-                    for obs in to_certify:
-                        ov = backend.exact_swept_common_volume(
-                            moved_lo, shapes[obs], ax, ds, vol_tol,
-                            obs_bb=bboxes[obs], pad=pair_pad(pname, obs),
-                        )
-                        if ov is None:
-                            still_unresolved.append(obs)
-                        elif ov > vol_tol:
-                            step_collisions.append({
-                                "obstacle": obs,
-                                "s_mm": 0.5 * (s_lo + s_hi),
+                    if to_certify and not part_collisions:
+                        moved_lo, _ = get_moved(s_lo)
+                        still_unresolved = []
+                        for obs in to_certify:
+                            ov = backend.exact_swept_common_volume(
+                                moved_lo, shapes[obs], ax, ds, vol_tol,
+                                obs_bb=bboxes[obs], pad=pair_pad(pname, obs),
+                            )
+                            if ov is None:
+                                still_unresolved.append(obs)
+                            elif ov > vol_tol:
+                                part_collisions.append({
+                                    "part": pname,
+                                    "obstacle": obs,
+                                    "s_mm": 0.5 * (s_lo + s_hi),
+                                    "s_range_mm": [s_lo, s_hi],
+                                    "overlap_volume_mm3": ov,
+                                })
+                        if still_unresolved and not part_collisions:
+                            unresolved.append({
+                                "part": pname,
                                 "s_range_mm": [s_lo, s_hi],
-                                "overlap_volume_mm3": ov,
+                                "obstacles": still_unresolved,
+                                "reason": (
+                                    f"Interval [{s_lo:.6g}, {s_hi:.6g}] mm could not be Lipschitz-certified "
+                                    f"or exact-swept-certified (non-planar curved face at min_substep={min_substep})."
+                                ),
                             })
-                    if still_unresolved and not step_collisions:
-                        unresolved.append({
-                            "s_range_mm": [s_lo, s_hi],
-                            "obstacles": still_unresolved,
-                            "reason": (
-                                f"Interval [{s_lo:.6g}, {s_hi:.6g}] mm could not be Lipschitz-certified "
-                                f"or exact-swept-certified (non-planar curved face at min_substep={min_substep})."
-                            ),
-                        })
+            total_samples += len(cache_dists)
+            step_collisions.extend(part_collisions)
 
         if step_collisions:
             st_status = "FAIL"
@@ -1700,33 +2078,67 @@ def audit_assembly(
         sweep_statuses.append(st_status)
         sweep_results.append({
             "step_index": step_idx,
-            "part": pname,
+            "part": step_parts[0] if len(step_parts) == 1 else step_label,
+            "parts": step_parts,
             "status": st_status,
             "distance_mm": dist_total,
-            "samples_evaluated": len(cache_dists),
+            "samples_evaluated": total_samples,
             "collisions": step_collisions,
             "unresolved_intervals": unresolved,
         })
-        installed.append(pname)
+        installed.extend(step_parts)
 
     # ------------------------------------------------------------------
-    # 3. 3D Tool-envelope clearance (exact finite-width swept handle)
+    # 3. 3D Tool-envelope clearance (cylinder, stepped_cylinder, line_segment_cylinder, wrench_arc, full_revolution)
     # ------------------------------------------------------------------
-    order_list = [st["part"] for st in steps_cfg]
+    order_list = [p for st in resolved_steps for p in st["parts"]]
     tool_results = []
     tool_statuses: list[str] = []
-    if plan.get("tool_checks"):
+    if resolved_tools:
         checks_evaluated.append("tool_checks")
     else:
         checks_not_configured.append("tool_checks")
 
-    for tc in plan.get("tool_checks", []):
-        if tc["kind"] == "cylinder":
+    for tc, ignore in resolved_tools:
+        kind = tc["kind"]
+        if kind == "cylinder":
             tool_shape = backend.make_cylinder(
                 _vec3(tc["origin_mm"], "origin_mm"),
                 _unit_vec3(_vec3(tc["axis"], "axis"), "axis"),
                 float(tc["radius_mm"]),
                 float(tc["length_mm"]),
+            )
+        elif kind == "stepped_cylinder":
+            tool_shape = _make_stepped_cylinder(
+                backend,
+                _vec3(tc["origin_mm"], "origin_mm"),
+                _unit_vec3(_vec3(tc["axis"], "axis"), "axis"),
+                tc["segments"],
+            )
+        elif kind == "line_segment_cylinder":
+            tool_shape = _make_line_segment_cylinder(
+                backend,
+                _vec3(tc["start_mm"], "start_mm"),
+                _vec3(tc["end_mm"], "end_mm"),
+                float(tc["radius_mm"]),
+            )
+        elif kind == "full_revolution":
+            ax = _unit_vec3(_vec3(tc["axis"], "axis"), "axis")
+            if tc.get("ref_dir") is not None:
+                ref = _vec3(tc["ref_dir"], "ref_dir")
+            else:
+                ref, _, _ = _orthonormal_basis(ax)
+            th = float(tc["thickness_mm"]) + float(tc.get("axial_travel_mm", 0.0))
+            tool_shape = backend.make_wrench_arc(
+                _vec3(tc["pivot_mm"], "pivot_mm"),
+                ax,
+                ref,
+                float(tc.get("inner_radius_mm", 0.0)),
+                float(tc["outer_radius_mm"]),
+                th,
+                0.0,
+                360.0,
+                float(tc.get("handle_width_mm", 0.0)),
             )
         else:
             tool_shape = backend.make_wrench_arc(
@@ -1747,7 +2159,6 @@ def audit_assembly(
             present = [p for p in part_names if p not in later_parts]
         else:
             present = part_names
-        ignore = set(tc.get("ignore_parts", []))
 
         t_bb = backend.bbox(tool_shape)
         t_tol = backend.max_tolerance(tool_shape) if hasattr(backend, "max_tolerance") else 1e-7
@@ -1765,7 +2176,7 @@ def audit_assembly(
         tool_statuses.append(t_status)
         tool_results.append({
             "id": tc["id"],
-            "kind": tc["kind"],
+            "kind": kind,
             "status": t_status,
             "collisions": t_hits,
         })
@@ -1775,7 +2186,6 @@ def audit_assembly(
     # ------------------------------------------------------------------
     support_results = []
     support_statuses: list[str] = []
-    exempt_map = {e["part"]: e["reason"] for e in plan.get("support_exempt_parts", [])}
     support_graph_summary: dict[str, Any] = {
         "ground_parts": ground_parts,
         "grounded_parts": [],
@@ -1783,86 +2193,85 @@ def audit_assembly(
         "unverified_parts": [],
     }
 
-    if plan.get("support_checks"):
+    if resolved_supports:
         checks_evaluated.append("support_checks")
         adj: dict[str, list[str]] = {p: [] for p in part_names}
         checked_parts: set[str] = set()
 
-        for sc in plan["support_checks"]:
-            pname = sc["part"]
-            checked_parts.add(pname)
+        for sc, p_exp, s_exp in resolved_supports:
             tol = float(sc.get("contact_tol_mm", 0.05))
             d_ax = _unit_vec3(_vec3(sc.get("drop_axis", [0, 0, -1]), "drop_axis"), "drop_axis")
             max_settle = float(sc.get("max_settling_mm", max(2.0 * tol, 0.05)))
-            part_ext = _extent_along_axis(bboxes[pname], d_ax)
+            for pname in p_exp:
+                checked_parts.add(pname)
+                part_ext = _extent_along_axis(bboxes[pname], d_ax)
+                reasons = []
+                sup_details: dict[str, dict[str, Any]] = {}
+                valid_supporters: list[str] = []
 
-            reasons = []
-            sup_details: dict[str, dict[str, Any]] = {}
-            valid_supporters: list[str] = []
+                for sup in s_exp:
+                    if sup == pname:
+                        reasons.append(f"Invalid self-support: '{pname}' cannot support itself.")
+                        continue
+                    d_val, _, _ = backend.min_distance(shapes[pname], shapes[sup])
+                    sup_ext = _extent_along_axis(bboxes[sup], d_ax)
+                    min_char = max(1e-4, min(part_ext, sup_ext))
 
-            for sup in sc["supported_by"]:
-                if sup == pname:
-                    reasons.append(f"Invalid self-support: '{pname}' cannot support itself.")
-                    continue
-                d_val, _, _ = backend.min_distance(shapes[pname], shapes[sup])
-                sup_ext = _extent_along_axis(bboxes[sup], d_ax)
-                min_char = max(1e-4, min(part_ext, sup_ext))
+                    probes = sorted({
+                        min(0.005, max_settle * 0.1, min_char * 0.25),
+                        min(0.02, max_settle * 0.4, min_char * 0.4),
+                        min(max_settle * 0.5, min_char * 0.5),
+                        max_settle,
+                    })
+                    probes = [p for p in probes if p > 1e-6]
 
-                probes = sorted({
-                    min(0.005, max_settle * 0.1, min_char * 0.25),
-                    min(0.02, max_settle * 0.4, min_char * 0.4),
-                    min(max_settle * 0.5, min_char * 0.5),
-                    max_settle,
+                    engaged = False
+                    first_engage_mm = None
+                    if d_val <= tol:
+                        for delta in probes:
+                            dx, dy, dz = d_ax[0] * delta, d_ax[1] * delta, d_ax[2] * delta
+                            m_bb = _translate_bb(bboxes[pname], dx, dy, dz)
+                            if _aabb_overlap(m_bb, bboxes[sup], pair_pad(pname, sup)):
+                                moved = backend.translate(shapes[pname], dx, dy, dz)
+                                if backend.common_volume(moved, shapes[sup]) > vol_tol:
+                                    engaged = True
+                                    first_engage_mm = delta
+                                    break
+
+                    sup_details[sup] = {
+                        "min_distance_mm": d_val,
+                        "within_contact_tol": d_val <= tol,
+                        "load_direction_engaged": engaged,
+                        "first_engage_mm": first_engage_mm,
+                    }
+                    if d_val <= tol and engaged:
+                        valid_supporters.append(sup)
+                        adj[sup].append(pname)
+
+                min_d = min((v["min_distance_mm"] for v in sup_details.values()), default=None)
+                drop_blocked = bool(valid_supporters)
+                if not valid_supporters and not reasons:
+                    if min_d is not None and min_d > tol:
+                        reasons.append(
+                            f"Floating part '{pname}': min distance to {s_exp} is "
+                            f"{min_d:.4f} mm > contact_tol_mm ({tol:.4f} mm)."
+                        )
+                    else:
+                        reasons.append(
+                            f"No immediate load-direction bearing contact for '{pname}' along {list(d_ax)} "
+                            f"within max_settling_mm={max_settle:.4g} mm (bore drop-through or lateral-only proximity)."
+                        )
+
+                support_results.append({
+                    "part": pname,
+                    "supported_by": s_exp,
+                    "valid_supporters": valid_supporters,
+                    "status": "PASS" if (valid_supporters and not reasons) else "FAIL",
+                    "min_distance_mm": min_d,
+                    "drop_blocked": drop_blocked,
+                    "details": sup_details,
+                    "reasons": reasons,
                 })
-                probes = [p for p in probes if p > 1e-6]
-
-                engaged = False
-                first_engage_mm = None
-                if d_val <= tol:
-                    for delta in probes:
-                        dx, dy, dz = d_ax[0] * delta, d_ax[1] * delta, d_ax[2] * delta
-                        m_bb = _translate_bb(bboxes[pname], dx, dy, dz)
-                        if _aabb_overlap(m_bb, bboxes[sup], pair_pad(pname, sup)):
-                            moved = backend.translate(shapes[pname], dx, dy, dz)
-                            if backend.common_volume(moved, shapes[sup]) > vol_tol:
-                                engaged = True
-                                first_engage_mm = delta
-                                break
-
-                sup_details[sup] = {
-                    "min_distance_mm": d_val,
-                    "within_contact_tol": d_val <= tol,
-                    "load_direction_engaged": engaged,
-                    "first_engage_mm": first_engage_mm,
-                }
-                if d_val <= tol and engaged:
-                    valid_supporters.append(sup)
-                    adj[sup].append(pname)
-
-            min_d = min((v["min_distance_mm"] for v in sup_details.values()), default=None)
-            drop_blocked = bool(valid_supporters)
-            if not valid_supporters and not reasons:
-                if min_d is not None and min_d > tol:
-                    reasons.append(
-                        f"Floating part '{pname}': min distance to {sc['supported_by']} is "
-                        f"{min_d:.4f} mm > contact_tol_mm ({tol:.4f} mm)."
-                    )
-                else:
-                    reasons.append(
-                        f"No immediate load-direction bearing contact for '{pname}' along {list(d_ax)} "
-                        f"within max_settling_mm={max_settle:.4g} mm (bore drop-through or lateral-only proximity)."
-                    )
-
-            support_results.append({
-                "part": pname,
-                "supported_by": sc["supported_by"],
-                "valid_supporters": valid_supporters,
-                "status": "PASS" if (valid_supporters and not reasons) else "FAIL",
-                "min_distance_mm": min_d,
-                "drop_blocked": drop_blocked,
-                "details": sup_details,
-                "reasons": reasons,
-            })
 
         if not ground_parts:
             support_statuses.append("INCONCLUSIVE")
@@ -1907,12 +2316,12 @@ def audit_assembly(
     axis_map = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
     eps_fp = 1e-12
 
-    if plan.get("clearance_profiles"):
+    if resolved_profiles:
         checks_evaluated.append("clearance_profiles")
     else:
         checks_not_configured.append("clearance_profiles")
 
-    for cp in plan.get("clearance_profiles", []):
+    for cp, ga, gb in resolved_profiles:
         raw_ax = cp.get("axis", "z")
         ax = axis_map[raw_ax.lower()] if isinstance(raw_ax, str) and raw_ax.lower() in axis_map else _unit_vec3(
             _vec3(raw_ax, "axis"), "axis"
@@ -1922,7 +2331,7 @@ def audit_assembly(
         step_z = float(cp["step_mm"])
         req_gap = float(cp["min_required_gap_mm"])
 
-        involved = cp["group_a"] + cp["group_b"]
+        involved = ga + gb
         xmin = min(bboxes[n][0] for n in involved)
         ymin = min(bboxes[n][1] for n in involved)
         zmin_b = min(bboxes[n][2] for n in involved)
@@ -1944,8 +2353,8 @@ def audit_assembly(
 
         full_slab = backend.make_slab(ax, z_min, z_max, half_ext, center)
         full_slab_bb = backend.bbox(full_slab)
-        win_a = clip_group(cp["group_a"], full_slab, full_slab_bb)
-        win_b = clip_group(cp["group_b"], full_slab, full_slab_bb)
+        win_a = clip_group(ga, full_slab, full_slab_bb)
+        win_b = clip_group(gb, full_slab, full_slab_bb)
 
         global_min_gap = float("inf")
         global_min_info: dict[str, Any] | None = None
@@ -1989,8 +2398,8 @@ def audit_assembly(
                 continue
             slab = backend.make_slab(ax, z_cur, z_next, half_ext, center)
             slab_bb = backend.bbox(slab)
-            slabs_a = clip_group(cp["group_a"], slab, slab_bb)
-            slabs_b = clip_group(cp["group_b"], slab, slab_bb)
+            slabs_a = clip_group(ga, slab, slab_bb)
+            slabs_b = clip_group(gb, slab, slab_bb)
             if slabs_a and slabs_b:
                 st_min = float("inf")
                 st_pair = None
@@ -2061,7 +2470,7 @@ def audit_assembly(
         })
 
     partial_audit = bool(checks_not_configured)
-    section_statuses = [static_status, *sweep_statuses, *tool_statuses, *support_statuses, *profile_statuses]
+    section_statuses = [disc_status, static_status, *sweep_statuses, *tool_statuses, *support_statuses, *profile_statuses]
     if len(checks_evaluated) == 1 and not allow_static_only:
         section_statuses.append("INCONCLUSIVE")
 
@@ -2078,6 +2487,12 @@ def audit_assembly(
         "unscheduled_parts": unscheduled_non_ground,
         "parts_loaded": part_names,
         "vol_tol_mm3": vol_tol,
+        "disconnected_solids": {
+            "status": disc_status,
+            "enabled": check_disc,
+            "tol_mm": disc_tol,
+            "disconnected_parts": disconnected_parts,
+        },
         "static_collisions": {
             "status": static_status,
             "collisions": static_collisions,
@@ -2190,7 +2605,20 @@ def main(argv: list[str] | None = None) -> int:
     want_json = "--json" in args_list
     p = _SilentArgParser(description="Deterministic 3D CAD DfA, tool-envelope, support-graph & gap(z) audit.")
     p.add_argument("--step", type=Path, default=None, help="Multi-body STEP assembly file")
-    p.add_argument("--plan", required=True, help="assembly_plan.json file (or '-' for stdin)")
+    p.add_argument("--plan", default=None, help="assembly_plan.json file (or '-' for stdin)")
+    p.add_argument("--print-schema", action="store_true", help="Print the Draft 2020-12 JSON Schema and exit 0")
+    p.add_argument("--list-parts", action="store_true", help="List loaded STEP part names, solid counts, volumes & bboxes")
+    p.add_argument(
+        "--export-mass-props",
+        action="store_true",
+        help="Export exact B-Rep volume, CoG, bbox & optional mass_kg JSON for ergonomics/SSOT",
+    )
+    p.add_argument(
+        "--densities-json",
+        type=Path,
+        default=None,
+        help="Optional JSON mapping part name/glob (or 'default') -> density in kg/m^3 for --export-mass-props",
+    )
     p.add_argument("--backend", default="auto", choices=("auto", "freecad", "ocp"))
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
@@ -2199,6 +2627,56 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if exc.code == 0 else _emit_error(want_json, "INVALID_ARGS", "Invalid CLI arguments")
     except _CLIUsageError as exc:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
+
+    if ns.print_schema:
+        try:
+            return _print_schema()
+        except FileNotFoundError as exc:
+            return _emit_error(ns.json, "MISSING_FILE", str(exc))
+
+    if ns.list_parts or ns.export_mass_props:
+        if ns.step is None:
+            return _emit_error(ns.json, "INVALID_ARGS", "--list-parts / --export-mass-props requires --step <assembly.step>")
+        if not ns.step.is_file():
+            return _emit_error(ns.json, "MISSING_FILE", f"STEP file does not exist: {ns.step}")
+        densities: dict[str, Any] | None = None
+        if ns.densities_json is not None:
+            try:
+                densities = _loads_exact(ns.densities_json.read_text(encoding="utf-8"))
+                if not isinstance(densities, dict):
+                    raise ValueError("--densities-json must contain a JSON object mapping part/glob -> kg/m^3")
+            except FileNotFoundError as exc:
+                return _emit_error(ns.json, "MISSING_FILE", str(exc))
+            except (_JSONFormatError, ValueError) as exc:
+                return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
+        backend = load_occt_backend(ns.backend)
+        if backend is None:
+            return _emit_error(
+                ns.json, "OCCT_UNAVAILABLE",
+                "No OCCT Python kernel found (tried OCP/build123d and FreeCAD Part).",
+                status="INCONCLUSIVE",
+            )
+        try:
+            shapes = backend.load_step(ns.step)
+            payload = export_mass_properties(shapes, backend, densities_kg_m3=densities)
+        except OCCTKernelError as exc:
+            return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
+        except ValueError as exc:
+            return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
+        if ns.json or ns.export_mass_props:
+            print(json.dumps(payload, indent=2, allow_nan=False))
+        else:
+            print(f"PARTS ({payload['part_count']}, backend={payload['backend']}):")
+            for pname, info in payload["parts"].items():
+                flag = " [DISCONNECTED!]" if info["disconnected"] else ""
+                print(
+                    f"  - {pname}: solids={info['solid_count']}, vol={info['volume_mm3']:.2f} mm^3, "
+                    f"cog={info['cog_mm']}{flag}"
+                )
+        return 0
+
+    if ns.plan is None:
+        return _emit_error(ns.json, "INVALID_ARGS", "Provide --plan <assembly_plan.json|->, --list-parts, --export-mass-props, or --print-schema")
 
     try:
         if ns.plan == "-":

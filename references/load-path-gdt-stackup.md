@@ -76,12 +76,12 @@ Run `scripts/tolerance_bearing_check.py oring-groove` across worst-case extremes
   section `CS' = CS / sqrt(1 + ε)` and `A' = A / (1 + ε)` (note: Parker ORD 5700 Fig. 3-3 empirical curve
   shows slightly greater thinning at `1–5%` stretch than constant-volume theory). Include hot thermal
   expansion, cold shrinkage (`(1 + ΔV_th)^(1/3)` on `CS_min`), and chemical swell in `oring-groove`.
-- **Groove geometry & surface finish:** bottom **concave fillets** `0.10–0.40 mm` subtract groove area
-  (`corner_count=2` standard flat-lid groove; `corner_count=4` ONLY for two-piece split grooves with 4
-  concave fillets); top **convex mouth edge breaks** (`<= 0.25 mm`) *add* cavity volume (never subtracted;
-  oversized breaks invite extrusion); side-wall draft `0°–5°`. Static sealing faces `Ra <= 1.6 µm`
-  (dynamic `0.1–0.4 µm` with `Rmr 50–80%`, governed by `ISO 21920-1` / `ASME B46.1`); lead-in chamfer
-  `15°–20°` at `Ra <= 0.8 µm`.
+- **Groove geometry & surface finish:** `oring-groove` supports all 5 gland types (`face`, `radial`,
+  `piston`, `rod`, `dovetail`) and `corner_count ∈ {0, 2, 4}` (`2` standard flat-lid groove, `4` two-piece
+  split groove, `0` sharp/undercut reference). Bottom **concave fillets** `0.10–0.40 mm` subtract groove area;
+  top **convex mouth edge breaks** (`<= 0.25 mm`) *add* cavity volume (never subtracted; oversized breaks
+  invite extrusion); side-wall draft `0°–5°`. Static sealing faces `Ra <= 1.6 µm` (dynamic `0.1–0.4 µm` with
+  `Rmr 50–80%`, governed by `ISO 21920-1` / `ASME B46.1`); lead-in chamfer `15°–20°` at `Ra <= 0.8 µm`.
 - **Pressure extrusion gap:** use **worst-case eccentric diametral clearance** (not concentric radial);
   allowable gap drops sharply with pressure and lower hardness (`70` vs `90` Shore A) and drops by **`60%`**
   for silicone/fluorosilicone. Above datasheet limits, tighten fit, increase Shore A, or install **`ISO 3601-4`**
@@ -113,10 +113,14 @@ Every drawing MUST declare its governing GD&T standard explicitly — NEVER sile
 | **Pure RSS** | `√ΣT_i²` | **ONLY** high-volume SPC-controlled centered normal processes (`Cpk >= 1.33`, `>= 1.67` critical) + ASME `(ST)` note |
 | **Monte Carlo** | Numerical sampling | Nonlinear geometry, skewed/non-normal distributions, or coupled 2D/3D chains |
 
-- **Blind taps, CTE & brittle isolation:** check blind-tap cone, `DIN 2197-1` runout, chip room, wall,
-  and venting via `blind-tap`; check CTE preload shift `ΔF ≈ k_eff·L·Δα·ΔT` at `T_min`/`T_max`; **never**
-  clamp bare metal directly onto brittle elements (glass, ceramic, sapphire, magnets) — interpose compliant
-  pads or spring preload with hard-stop.
+- **Blind taps, spring stacks, CTE & brittle isolation:** check blind/through taps (STI inserts, stack
+  bottoming, radial wall, venting) via `blind-tap`; verify catalog fasteners (`ISO 4762`), disc springs
+  (`DIN 2093` real catalog `D_e >= 8 mm`, exact `DIN 2092` Almen–Laszlo `<= 0.75·h_0` & `<= 0.80·F_flat`,
+  multi-disc `has_guide_element`), helical solid-height clash, leaf-beam boundary-condition stiffness
+  (`clamped_clamped` = `4×` `simply_supported`), and `head <-> washer <-> spring <-> hole` radial bearing
+  overlap via `scripts/tolerance_bearing_check.py fastener-spring-stack`; check CTE preload shift
+  `ΔF ≈ k_eff·L·Δα·ΔT` at `T_min`/`T_max`; **never** clamp bare metal directly onto brittle elements
+  (glass, ceramic, sapphire, magnets) — interpose compliant pads or spring preload with hard-stop.
 
 ## 6. Gate 4 sign-off checklist
 

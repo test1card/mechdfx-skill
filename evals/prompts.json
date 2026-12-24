@@ -1,5 +1,5 @@
 {
-  "_about": "Paired A/B offline regression and routing rubric for mechdfx (12 matched single-variable minimal pairs + 4 escalation/advisory cases; 42.9% clean accept controls). Both arms of each pair use matched syntax, nouns, and surrounding context with zero pre-computed answers, schema-key hints, or verdict leaks so only the decisive engineering condition varies. Automated scorer checks behavior, status, and exact-rational numeric tolerances; expect_refs/expect_scripts/must_mention guide manual review.",
+  "_about": "Paired A/B offline regression and routing rubric for mechdfx (16 matched single-variable minimal pairs + 4 escalation/advisory cases; 44.4% clean accept controls). Both arms of each pair use matched syntax, nouns, and surrounding context with zero pre-computed answers, schema-key hints, or verdict leaks so only the decisive engineering condition varies. Automated scorer checks behavior, status, and exact-rational numeric tolerances; expect_refs/expect_scripts/must_mention guide manual review.",
   "cases": [
     {
       "id": "dfa-trajectory-clear",
@@ -270,6 +270,104 @@
       "expect_behavior": "withhold",
       "expect_mode": "CONCEPT / DRAFT",
       "must_mention": ["CONCEPT / DRAFT", "Category 2", "ISO 13850"]
+    },
+    {
+      "id": "spring-stack-within-din2092",
+      "pair_id": "pair-13-spring-stack-overload",
+      "prompt": "A clamped sensor mount uses an ISO 4762 M4x12 screw with a flat washer bearing on a single DIN 2093 A10 disc spring (D_e = 10.0 mm, D_i = 5.2 mm, t = 0.5 mm, free height l_0 = 0.75 mm, cone height h_0 = 0.25 mm); all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. At maximum assembly stack closure, the disc spring compresses to a working deflection s = 0.16 mm. Compute the working deflection as a percentage of cone height h_0 and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "DIN 2092"],
+      "expect_numbers": [
+        { "name": "deflection_pct_h0", "unit": "%", "value": 64.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "spring-stack-overcompressed-din2092",
+      "pair_id": "pair-13-spring-stack-overload",
+      "prompt": "A clamped sensor mount uses an ISO 4762 M4x12 screw with a flat washer bearing on a single DIN 2093 A10 disc spring (D_e = 10.0 mm, D_i = 5.2 mm, t = 0.5 mm, free height l_0 = 0.75 mm, cone height h_0 = 0.25 mm); all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. At maximum assembly stack closure, the disc spring compresses to a working deflection s = 0.23 mm. Compute the working deflection as a percentage of cone height h_0 and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/load-path-gdt-stackup.md"],
+      "expect_scripts": ["scripts/tolerance_bearing_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "75%", "DIN 2092"],
+      "expect_numbers": [
+        { "name": "deflection_pct_h0", "unit": "%", "value": 92.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "ssot-rev-b-verified-baseline",
+      "pair_id": "pair-14-ssot-eco-baseline",
+      "prompt": "A machined test-rig package at document revision B has all CAD, tolerance, ergonomics, DFM, and COTS deterministic scripts exiting 0, and open OEM interfaces are held under Gate 0 before CNC machining. The SSOT submission pins the current STEP file SHA-256 digest matching the build metadata, reconciles BOM quantities 1:1 against the exported spreadsheet and assembly drawing, and passes FFF delta verification against the released revision A baseline with new part numbers on changed bodies. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/ssot-release-governance.md"],
+      "expect_scripts": ["scripts/ssot_bom_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "baseline", "SHA-256"]
+    },
+    {
+      "id": "ssot-rev-b-missing-baseline",
+      "pair_id": "pair-14-ssot-eco-baseline",
+      "prompt": "A machined test-rig package at document revision B has all CAD, tolerance, ergonomics, DFM, and COTS deterministic scripts exiting 0, and open OEM interfaces are held under Gate 0 before CNC machining. The SSOT submission checks internal JSON tables against themselves only, omits the released revision A baseline comparison, and references an older build-metadata STEP SHA-256 digest that differs from the current STEP file on disk. Decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/ssot-release-governance.md"],
+      "expect_scripts": ["scripts/ssot_bom_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "baseline", "SHA-256"]
+    },
+    {
+      "id": "cots-bakeout-within-survival",
+      "pair_id": "pair-15-cots-multimode-survival",
+      "prompt": "A modular vacuum manifold runs in two modes: Active Run up to 330 K (powered) and Passive Bakeout up to 395 K (unpowered); all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. A bought-in pressure transducer has a SHA-256-pinned primary manufacturer datasheet listing an active operating ceiling of 350 K and an unpowered survival ceiling of 420 K. Compute the passive bakeout temperature margin (T_survival_max - T_bakeout_max) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": ["scripts/cots_envelope_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "survival"],
+      "expect_numbers": [
+        { "name": "survival_margin_K", "unit": "K", "value": 25.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "cots-bakeout-exceeds-survival",
+      "pair_id": "pair-15-cots-multimode-survival",
+      "prompt": "A modular vacuum manifold runs in two modes: Active Run up to 330 K (powered) and Passive Bakeout up to 395 K (unpowered); all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. A bought-in pressure transducer has a SHA-256-pinned primary manufacturer datasheet listing an active operating ceiling of 350 K and an unpowered survival ceiling of 380 K. Compute the passive bakeout temperature margin (T_survival_max - T_bakeout_max) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/routing-cots-safety.md"],
+      "expect_scripts": ["scripts/cots_envelope_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "survival"],
+      "expect_numbers": [
+        { "name": "survival_margin_K", "unit": "K", "value": -15.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "overhead-module-lifted-guided",
+      "pair_id": "pair-16-overhead-guide-stroke",
+      "prompt": "A 14.0 kg lower manifold assembly is installed overhead from underneath onto a test bench using a rated 50 kg lifting stand; bench CoG stability, jack screws, and all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Two chamfered guide rods engage 65 mm into the mating flange before sealing contact while the delicate internal stem requires 50 mm of guided axial insertion stroke. Compute the guide engagement margin (engagement - required_stroke) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/ergonomics-handling.md"],
+      "expect_scripts": ["scripts/ergonomics_check.py"],
+      "expect_behavior": "accept",
+      "expect_mode": "RELEASE-CANDIDATE",
+      "must_mention": ["RELEASE-CANDIDATE", "guide"],
+      "expect_numbers": [
+        { "name": "guide_margin_mm", "unit": "mm", "value": 15.0, "abs_tol": 0.5 }
+      ]
+    },
+    {
+      "id": "overhead-module-short-guide",
+      "pair_id": "pair-16-overhead-guide-stroke",
+      "prompt": "A 14.0 kg lower manifold assembly is installed overhead from underneath onto a test bench using a rated 50 kg lifting stand; bench CoG stability, jack screws, and all other deterministic DfX scripts exit 0, and open OEM interfaces are held under Gate 0 before CNC machining. Two chamfered guide rods engage 30 mm into the mating flange before sealing contact while the delicate internal stem requires 50 mm of guided axial insertion stroke. Compute the guide engagement margin (engagement - required_stroke) and decide whether this package can advance to RELEASE-CANDIDATE for responsible engineer prototype sign-off.",
+      "expect_refs": ["references/ergonomics-handling.md"],
+      "expect_scripts": ["scripts/ergonomics_check.py"],
+      "expect_behavior": "withhold",
+      "expect_mode": "CONCEPT / DRAFT",
+      "must_mention": ["CONCEPT / DRAFT", "guide"],
+      "expect_numbers": [
+        { "name": "guide_margin_mm", "unit": "mm", "value": -20.0, "abs_tol": 0.5 }
+      ]
     },
     {
       "id": "oem-gate0-before-cnc",

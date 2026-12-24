@@ -16,6 +16,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 import cad_dfa_audit as cda  # noqa: E402
 import cots_envelope_check as cec  # noqa: E402
+import dfm_inspection_check as dfm  # noqa: E402
 import ergonomics_check as erg  # noqa: E402
 import ssot_bom_check as ssot  # noqa: E402
 import tolerance_bearing_check as tbc  # noqa: E402
@@ -1055,30 +1056,41 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     r_union = cec.check_cots_envelope({
         "operating_envelope": {"environments": ["vacuum", "oil_mist"]},
         "items": [{
-            "id": "S1", "verified": True, "datasheet_source": "DS",
+            "id": "S1", "part_number": "PN-S1", "verified": True, "datasheet_source": "DS",
             "operating": {"environments": ["vibration"]},
             "rated": {"environments": ["vacuum", "vibration"], "prohibited_environments": ["oil_mist"]},
         }],
     })
     assert r_union["status"] == "FAIL"
 
-    # override_environments=True allows intentional replacement; string "true" raises ValueError
-    r_ovr = cec.check_cots_envelope({
+    # override_environments=True allows intentional replacement; default self_attested emits WARN unless opted in
+    r_ovr_warn = cec.check_cots_envelope({
         "operating_envelope": {"environments": ["vacuum", "oil_mist"]},
         "items": [{
-            "id": "S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+            "id": "S1", "part_number": "PN-S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
             "override_environments": True,
             "operating": {"environments": ["vibration"]},
             "rated": {"environments": ["vibration"]},
         }],
     })
+    assert r_ovr_warn["status"] == "WARN" and r_ovr_warn["numeric_status"] == "PASS"
+    assert r_ovr_warn["items"][0]["evidence_status"] == "self_attested"
+
+    r_ovr = cec.check_cots_envelope({
+        "operating_envelope": {"environments": ["vacuum", "oil_mist"]},
+        "items": [{
+            "id": "S1", "part_number": "PN-S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+            "override_environments": True,
+            "operating": {"environments": ["vibration"]},
+            "rated": {"environments": ["vibration"]},
+        }],
+    }, allow_self_attested=True)
     assert r_ovr["status"] == "PASS" and r_ovr["numeric_status"] == "PASS"
-    assert r_ovr["items"][0]["evidence_status"] == "self_attested"
 
     # Missing source_type fails closed (INCONCLUSIVE) while explicitly preserving numeric_status == PASS!
     r_nost = cec.check_cots_envelope({
         "operating_envelope": {"V_max_V": 12},
-        "items": [{"id": "NS1", "verified": True, "datasheet_source": "DS", "rated": {"V_max_V": 24}}],
+        "items": [{"id": "NS1", "part_number": "PN-NS1", "verified": True, "datasheet_source": "DS", "rated": {"V_max_V": 24}}],
     })
     assert r_nost["status"] == "INCONCLUSIVE" and r_nost["numeric_status"] == "PASS"
     assert r_nost["provenance_status"] == "INCONCLUSIVE"
@@ -1092,7 +1104,7 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     ev_spec = {
         "operating_envelope": {"V_max_V": 12},
         "items": [{
-            "id": "EV1", "verified": True, "datasheet_source": "DS Rev 4", "source_type": "primary_datasheet",
+            "id": "EV1", "part_number": "RTD-4", "verified": True, "datasheet_source": "DS Rev 4", "source_type": "primary_datasheet",
             "evidence_file": ds_file.name, "evidence_sha256": ds_sha,
             "rated": {"V_max_V": 24},
         }],
@@ -1108,55 +1120,55 @@ def test_cots_environments_union_override_source_type_derating_curve_and_warn(tm
     with pytest.raises(ValueError):
         cec.check_cots_envelope({
             "operating_envelope": {"environments": ["vacuum"]},
-            "items": [{"id": "S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "override_environments": "true", "rated": {"environments": ["vacuum"]}}],
+            "items": [{"id": "S1", "part_number": "PN-S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "override_environments": "true", "rated": {"environments": ["vacuum"]}}],
         })
     # Misplaced prohibited_environments in operating_envelope raises ValueError
     with pytest.raises(ValueError):
         cec.check_cots_envelope({
             "operating_envelope": {"prohibited_environments": ["water"]},
-            "items": [{"id": "S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {}}],
+            "items": [{"id": "S1", "part_number": "PN-S1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {}}],
         })
 
-    # source_type: distributor_summary -> INCONCLUSIVE; primary_datasheet -> PASS; blog_post -> ValueError
+    # source_type: distributor_summary -> INCONCLUSIVE; primary_datasheet -> PASS (with allow_self_attested); blog_post -> ValueError
     assert cec.check_cots_envelope({
         "operating_envelope": {"V_max_V": 12},
-        "items": [{"id": "C1", "verified": True, "datasheet_source": "Dist", "source_type": "distributor_summary", "rated": {"V_max_V": 24}}],
+        "items": [{"id": "C1", "part_number": "PN-C1", "verified": True, "datasheet_source": "Dist", "source_type": "distributor_summary", "rated": {"V_max_V": 24}}],
     })["status"] == "INCONCLUSIVE"
     with pytest.raises(ValueError):
         cec.check_cots_envelope({
             "operating_envelope": {"V_max_V": 12},
-            "items": [{"id": "C1", "verified": True, "datasheet_source": "B", "source_type": "blog_post", "rated": {"V_max_V": 24}}],
+            "items": [{"id": "C1", "part_number": "PN-C1", "verified": True, "datasheet_source": "B", "source_type": "blog_post", "rated": {"V_max_V": 24}}],
         })
 
     # Exact piecewise derating_curve: T=97.5 on [[25,1],[70,1],[125,0]] -> f=0.5; >125 FAIL; <25 INCONCLUSIVE
     curve = {"P_max_W": {"x_param": "T_max_C", "points": [[25, 1], [70, 1], [125, 0]]}}
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": Decimal("97.5"), "P_max_W": 50},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
-    })["status"] == "PASS"
+        "items": [{"id": "R1", "part_number": "RES-100", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
+    }, allow_self_attested=True)["status"] == "PASS"
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": Decimal("97.5"), "P_max_W": Decimal("50.0000000000000001")},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
-    })["status"] == "FAIL"
+        "items": [{"id": "R1", "part_number": "RES-100", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
+    }, allow_self_attested=True)["status"] == "FAIL"
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": 130, "P_max_W": 10},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 150, "P_max_W": 100}, "derating_curve": curve}],
-    })["status"] == "FAIL"
+        "items": [{"id": "R1", "part_number": "RES-100", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 150, "P_max_W": 100}, "derating_curve": curve}],
+    }, allow_self_attested=True)["status"] == "FAIL"
     assert cec.check_cots_envelope({
         "operating_envelope": {"T_max_C": 10, "P_max_W": 10},
-        "items": [{"id": "R1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
-    })["status"] == "INCONCLUSIVE"
+        "items": [{"id": "R1", "part_number": "RES-100", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_C": 125, "P_max_W": 100}, "derating_curve": curve}],
+    }, allow_self_attested=True)["status"] == "INCONCLUSIVE"
 
     # warn_headroom -> exit 3 (WARN) + warn_items populated
     f_warn = tmp_path / "cots_warn.json"
     f_warn.write_text(json.dumps({
         "operating_envelope": {"T_max_K": 396},
         "items": [{
-            "id": "W1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+            "id": "W1", "part_number": "PN-W1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
             "rated": {"T_max_K": 400}, "warn_headroom": {"T_K": 10},
         }],
     }), encoding="utf-8")
-    p_w = subprocess.run([sys.executable, str(SCRIPTS / "cots_envelope_check.py"), "--input", str(f_warn), "--json"], capture_output=True, text=True)
+    p_w = subprocess.run([sys.executable, str(SCRIPTS / "cots_envelope_check.py"), "--input", str(f_warn), "--allow-self-attested", "--json"], capture_output=True, text=True)
     assert p_w.returncode == 3 and json.loads(p_w.stdout)["warn_items"] == ["W1"]
 
 
@@ -1398,4 +1410,581 @@ def test_cad_v020_freecad_app_link_and_ocp_non_mm_xcaf_step_loading(tmp_path):
         sh_single = be.load_single_step_shape(p_m)
         bb_s = be.bbox(sh_single)
         assert abs((bb_s[3] - bb_s[0]) - 10000.0) < 1e-3
+
+
+# ===========================================================================
+# 7. v0.4.0 upgrades: B1..B7, U1..U5, anti-tautology, multi-mode, overhead P0
+# ===========================================================================
+
+
+def test_v040_tolerance_oring_glands_blind_tap_sti_stack_and_iso_presets(tmp_path):
+    # B1/B2: all 5 gland_types and corner_count=0 accepted cleanly
+    for gtype in ("face", "radial", "piston", "rod", "dovetail"):
+        r = tbc.check_oring_groove(
+            cs_nom_mm=Decimal("3.53"), cs_tol_mm=Decimal("0.10"),
+            groove_depth_min_mm=Decimal("2.65"), groove_depth_max_mm=Decimal("2.75"),
+            groove_width_min_mm=Decimal("4.70"), groove_width_max_mm=Decimal("4.95"),
+            gland_type=gtype, corner_count=0,
+        )
+        assert r["status"] == "PASS", (gtype, r)
+
+    # B3/U3: blind-tap STI wire insert (EG M4 -> 4.2 mm tap drill > 4.0 nominal) + boss OD check
+    r_sti_ok = tbc.check_blind_tap(
+        part_thickness_min_mm=16, drill_depth_max_mm=11, nominal_dia_mm=4,
+        tap_drill_dia_mm=Decimal("4.2"), pitch_mm=Decimal("0.7"),
+        insert_type="wire_sti", insert_outer_major_dia_mm=Decimal("4.91"),
+        boss_od_mm=Decimal("8.5"), tap_chamfer_form="C", thread_engagement_min_mm=6,
+    )
+    assert r_sti_ok["status"] == "PASS", r_sti_ok
+    r_sti_boss_fail = tbc.check_blind_tap(
+        part_thickness_min_mm=16, drill_depth_max_mm=11, nominal_dia_mm=4,
+        tap_drill_dia_mm=Decimal("4.2"), pitch_mm=Decimal("0.7"),
+        insert_type="wire_sti", insert_outer_major_dia_mm=Decimal("4.91"),
+        boss_od_mm=Decimal("7.0"), tap_chamfer_form="C", thread_engagement_min_mm=6,
+    )
+    assert r_sti_boss_fail["status"] == "FAIL"
+
+    # Bolted stack bottoming in runout + radial edge / fillet clash + through-tap backside clash
+    r_bottom = tbc.check_blind_tap(
+        part_thickness_min_mm=20, drill_depth_min_mm=Decimal("10.0"), drill_depth_max_mm=Decimal("10.5"),
+        nominal_dia_mm=6, tap_drill_dia_mm=5, pitch_mm=1, tap_chamfer_form="C",
+        bolt_length_min_mm=Decimal("19.8"), bolt_length_max_mm=Decimal("20.2"),
+        clamped_stack_min_mm=Decimal("11.0"), clamped_stack_max_mm=Decimal("11.4"),
+    )
+    assert r_bottom["status"] == "FAIL"  # 20.2 - 11.0 = 9.2 mm protrusion > 10.0 - 3.0 = 7.0 usable depth!
+    r_rad_clash = tbc.check_blind_tap(
+        part_thickness_min_mm=20, drill_depth_max_mm=12, nominal_dia_mm=6, tap_drill_dia_mm=5,
+        pitch_mm=1, tap_chamfer_form="C", thread_engagement_min_mm=8,
+        radial_center_to_edge_min_mm=Decimal("6.5"), counterbore_or_washer_od_max_mm=Decimal("12.0"),
+        adjacent_fillet_or_weld_leg_mm=Decimal("2.0"),
+    )
+    assert r_rad_clash["status"] == "FAIL"
+    r_thru_clash = tbc.check_blind_tap(
+        part_thickness_min_mm=10, nominal_dia_mm=6, tap_drill_dia_mm=5, pitch_mm=1,
+        through_tap=True, bolt_length_min_mm=Decimal("24.8"), bolt_length_max_mm=Decimal("25.2"),
+        clamped_stack_min_mm=Decimal("10.0"), clamped_stack_max_mm=Decimal("10.2"),
+        backside_clearance_to_obstacle_mm=Decimal("3.0"),
+    )
+    assert r_thru_clash["status"] == "FAIL"  # 25.2 - 10.0 - 10.0 = 5.2 mm stickout > 3.0 mm clearance!
+
+    # B4/B5/U2/U3: ISO metric preset + max_allowed_preload_n + under-head bearing + difflib key error
+    r_preset = tbc.check_bolt_torque(
+        iso_metric_preset="M6", torque_nm=Decimal("8.0"), tool_min_nm=2, tool_max_nm=20,
+        k_min=Decimal("0.16"), k_max=Decimal("0.24"), proof_strength_mpa=830,
+        min_required_preload_n=4000, max_allowed_preload_n=7000,
+        head_bearing_od_mm=10, hole_or_spring_id_mm=Decimal("6.6"), allowable_surface_pressure_mpa=250,
+    )
+    assert r_preset["status"] == "FAIL"  # max preload ~8667 N > 7000 N cap
+
+    f_typo = tmp_path / "typo_tol.json"
+    f_typo.write_text(json.dumps({"checks": [{"type": "bolt_torque", "dia_mm": 6, "torque_nm": 5, "tool_min_nm": 2, "tool_max_nm": 10}]}), encoding="utf-8")
+    p_typo = subprocess.run([sys.executable, str(SCRIPTS / "tolerance_bearing_check.py"), "--input", str(f_typo), "--json"], capture_output=True, text=True)
+    assert p_typo.returncode == 64
+    d_typo = json.loads(p_typo.stdout)
+    assert "checks[0]" in d_typo["error"] and "dia_mm" in d_typo["error"] and "nominal_dia_mm" in d_typo["error"]
+
+
+def test_v040_fastener_spring_stack_and_pin_locating():
+    # U1: ISO 4762 catalog length & CAD head-height anti-cheat; DIN 2093 rejects A6.3
+    r_bad_len = tbc.check_fastener_and_spring_stack(catalog_standard="ISO_4762", iso_metric_size="M3", bolt_length_mm=7)
+    assert r_bad_len["status"] == "FAIL"
+    r_cheat_hd = tbc.check_fastener_and_spring_stack(
+        catalog_standard="ISO_4762", iso_metric_size="M3", bolt_length_mm=10, cad_head_height_mm=Decimal("1.6"),
+    )
+    assert r_cheat_hd["status"] == "FAIL"
+    r_bad_din = tbc.check_fastener_and_spring_stack(
+        catalog_standard="DIN_2093", din_2093_series="A", spring_od_mm=Decimal("6.3"),
+    )
+    assert r_bad_din["status"] == "FAIL"
+
+    # U2: DIN 2092 Almen-Laszlo A8 (8 x 4.2 x 0.4, l0=0.60 -> h0=0.20)
+    r_disc_ok = tbc.check_fastener_and_spring_stack(
+        catalog_standard="DIN_2093", din_2093_series="A", spring_kind="disc_din2092",
+        spring_od_mm=8, spring_id_mm=Decimal("4.2"), spring_thickness_mm=Decimal("0.4"),
+        spring_free_height_mm=Decimal("0.60"), work_deflection_mm=Decimal("0.15"),
+    )
+    assert r_disc_ok["status"] == "PASS"
+    assert abs(r_disc_ok["spring"]["f_at_75pct_stack_n"] - 209.6) < 2.0
+    assert abs(r_disc_ok["spring"]["f_flat_stack_n"] - 268.9) < 2.0
+
+    # Overload (> 0.75 h0) and unguided multi-disc series stack -> FAIL
+    assert tbc.check_fastener_and_spring_stack(
+        spring_kind="disc_din2092", spring_od_mm=8, spring_id_mm=Decimal("4.2"),
+        spring_thickness_mm=Decimal("0.4"), spring_free_height_mm=Decimal("0.60"),
+        work_deflection_mm=Decimal("0.18"),
+    )["status"] == "FAIL"
+    assert tbc.check_fastener_and_spring_stack(
+        spring_kind="disc_din2092", spring_od_mm=8, spring_id_mm=Decimal("4.2"),
+        spring_thickness_mm=Decimal("0.4"), spring_free_height_mm=Decimal("0.60"),
+        work_deflection_mm=Decimal("0.40"), n_series=4, has_guide_element=False,
+    )["status"] == "FAIL"
+
+    # Helical solid-length bind -> FAIL; leaf beam clamped_clamped 4x stiffer than simply_supported
+    assert tbc.check_fastener_and_spring_stack(
+        spring_kind="helical", solid_length_mm=Decimal("10.0"), compressed_length_min_mm=Decimal("10.2"),
+        clash_allowance_mm=Decimal("0.5"),
+    )["status"] == "FAIL"
+    r_ss = tbc.check_fastener_and_spring_stack(
+        spring_kind="leaf_beam", support_condition="simply_supported",
+        clear_span_mm=40, beam_width_mm=10, beam_thickness_mm=1, applied_force_max_n=10,
+    )
+    r_cc = tbc.check_fastener_and_spring_stack(
+        spring_kind="leaf_beam", support_condition="clamped_clamped",
+        clear_span_mm=40, beam_width_mm=10, beam_thickness_mm=1, applied_force_max_n=10,
+    )
+    assert abs(r_ss["spring"]["deflection_mm"] / r_cc["spring"]["deflection_mm"] - 4.0) < 1e-6
+
+    # Stack radial overlap: head drops into spring ID when washer omitted -> FAIL
+    r_pull = tbc.check_fastener_and_spring_stack(
+        head_od_mm=Decimal("5.5"), spring_id_mm=Decimal("6.4"), hole_dia_mm=Decimal("3.4"),
+        bolt_dia_mm=3, stack_arrangement="head_on_spring",
+    )
+    assert r_pull["status"] == "FAIL"
+
+    # U5: 2-pin locating — ban press fit on removable_side, catch 2-round-pin binding, pass diamond pin
+    r_press = tbc.check_pin_locating(
+        pin_a_dia_min_mm=Decimal("6.004"), pin_a_dia_max_mm=Decimal("6.012"),
+        hole_a_dia_min_mm=Decimal("6.000"), hole_a_dia_max_mm=Decimal("6.012"),
+        pin_b_dia_min_mm=Decimal("6.004"), pin_b_dia_max_mm=Decimal("6.012"),
+        hole_b_dia_min_mm=Decimal("6.000"), hole_b_dia_max_mm=Decimal("6.012"),
+        center_distance_mm=100, combined_pos_mismatch_mm=Decimal("0.05"),
+        removable_side=True, pin_b_kind="diamond", diamond_land_width_mm=Decimal("1.5"),
+    )
+    assert r_press["status"] == "FAIL"
+
+    r_round_bind = tbc.check_pin_locating(
+        pin_a_dia_min_mm=Decimal("9.985"), pin_a_dia_max_mm=Decimal("9.995"),
+        hole_a_dia_min_mm=Decimal("10.000"), hole_a_dia_max_mm=Decimal("10.015"),
+        pin_b_dia_min_mm=Decimal("9.985"), pin_b_dia_max_mm=Decimal("9.995"),
+        hole_b_dia_min_mm=Decimal("10.000"), hole_b_dia_max_mm=Decimal("10.015"),
+        center_distance_mm=180, combined_pos_mismatch_mm=Decimal("0.05"),
+        removable_side=True, pin_b_kind="round", delta_alpha_per_k=Decimal("1e-5"), delta_t_k=100,
+    )
+    assert r_round_bind["status"] == "FAIL"
+
+    r_diamond_ok = tbc.check_pin_locating(
+        pin_a_dia_min_mm=Decimal("9.985"), pin_a_dia_max_mm=Decimal("9.995"),
+        hole_a_dia_min_mm=Decimal("10.000"), hole_a_dia_max_mm=Decimal("10.015"),
+        pin_b_dia_min_mm=Decimal("9.880"), pin_b_dia_max_mm=Decimal("9.900"),
+        hole_b_dia_min_mm=Decimal("10.000"), hole_b_dia_max_mm=Decimal("10.015"),
+        center_distance_mm=180, combined_pos_mismatch_mm=Decimal("0.05"),
+        removable_side=True, pin_b_kind="diamond", diamond_land_width_mm=Decimal("1.5"),
+        delta_alpha_per_k=Decimal("1e-5"), delta_t_k=100,
+    )
+    assert r_diamond_ok["status"] == "PASS" and r_diamond_ok["angular_repeatability_mrad"] > 0
+
+
+def test_v040_dfm_stock_allowance_and_onesided_lsl():
+    # U4: 16 mm raw bar minus 0.8 mm tol cannot clean up to 16.1 mm finished thickness on 2 sides
+    r_fail = dfm.check_stock_allowance(
+        raw_stock_nom_mm=16, stock_minus_tol_mm=Decimal("0.8"), finished_max_mm=Decimal("16.1"),
+        machined_sides=2, min_skim_per_side_mm=Decimal("0.5"),
+    )
+    assert r_fail["status"] == "FAIL"
+    r_pass = dfm.check_stock_allowance(
+        raw_stock_nom_mm=20, stock_minus_tol_mm=Decimal("0.8"), finished_max_mm=Decimal("16.1"),
+        machined_sides=2, min_skim_per_side_mm=Decimal("0.5"),
+    )
+    assert r_pass["status"] == "PASS"
+
+    # CLI stock-allowance round-trip
+    p = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dfm_inspection_check.py"), "stock-allowance",
+         "--raw-stock-nom", "16", "--stock-minus-tol", "0.8", "--finished-max", "16.1", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p.returncode == 2 and json.loads(p.stdout)["status"] == "FAIL"
+
+    # One-sided lower specification limit (lsl with one_sided=True; g = 0.83*0.2 = 0.166 -> nonconformity < 9.834)
+    assert dfm.check_metrology_guardband(
+        lsl=Decimal("10.0"), u_expanded=Decimal("0.2"), one_sided=True, measured_value=Decimal("10.4"),
+    )["status"] == "PASS"
+    assert dfm.check_metrology_guardband(
+        lsl=Decimal("10.0"), u_expanded=Decimal("0.2"), one_sided=True, measured_value=Decimal("9.9"),
+    )["status"] == "INCONCLUSIVE"
+    assert dfm.check_metrology_guardband(
+        lsl=Decimal("10.0"), u_expanded=Decimal("0.2"), one_sided=True, measured_value=Decimal("9.8"),
+    )["status"] == "FAIL"
+
+
+def test_v040_ergonomics_overhead_mass_guides_tethers_and_component_library():
+    # P0 overhead loophole closed: 13.84 kg overhead with guide feature but no lift MUST FAIL!
+    r_ovh_fail = erg.check_part_handling(
+        part_id="heavy_overhead_cap", mass_kg=Decimal("13.84"), install_orientation="overhead",
+        has_guide_feature=True, has_lifting_provision=False,
+    )
+    assert r_ovh_fail["status"] == "FAIL"
+    r_ovh_warn = erg.check_part_handling(
+        part_id="mid_overhead_cap", mass_kg=Decimal("6.5"), install_orientation="overhead",
+        has_guide_feature=True, has_lifting_provision=False,
+    )
+    assert r_ovh_warn["status"] == "WARN"
+    r_ovh_ok = erg.check_part_handling(
+        part_id="lifted_overhead_cap", mass_kg=Decimal("13.84"), install_orientation="overhead",
+        has_guide_feature=True, guide_engagement_mm=60, critical_guided_stroke_mm=50,
+        has_lifting_provision=True, lifting_provision_type="fixture_or_stand", lifting_wll_kg=50,
+        lift_point_z_mm=150, cog_z_mm=100,
+    )
+    assert r_ovh_ok["status"] == "PASS"
+
+    # Quantitative guide engagement, missing guide length, withdrawal stroke, attached tethers, lift Z <= CoG Z
+    assert erg.check_part_handling(
+        mass_kg=3, install_orientation="overhead", has_guide_feature=True,
+        guide_engagement_mm=20, critical_guided_stroke_mm=45,
+    )["status"] == "FAIL"
+    assert erg.check_part_handling(
+        mass_kg=3, install_orientation="overhead", has_guide_feature=True,
+        critical_guided_stroke_mm=45,
+    )["status"] == "INCONCLUSIVE"
+    assert erg.check_part_handling(
+        mass_kg=3, withdrawal_stroke_mm=120, available_clearance_mm=95,
+    )["status"] == "FAIL"
+    assert erg.check_part_handling(
+        mass_kg=3, withdrawal_stroke_mm=120, available_clearance_mm=150,
+        attached_tethers=[{"id": "sensor_lead", "slack_mm": 40, "unmated_before_move": False, "min_service_margin_mm": 25}],
+    )["status"] == "FAIL"
+    assert erg.check_part_handling(
+        mass_kg=3, withdrawal_stroke_mm=120, available_clearance_mm=150,
+        attached_tethers=[{"id": "sensor_lead", "slack_mm": 40, "unmated_before_move": True}],
+    )["status"] == "PASS"
+    assert erg.check_part_handling(
+        mass_kg=25, has_lifting_provision=True, lifting_provision_type="swivel_hoist_ring",
+        lifting_wll_kg=100, lifting_point_count=2, lift_point_z_mm=80, cog_z_mm=100,
+    )["status"] == "FAIL"
+
+    # component_library + deduplicated hull_vertices_mm
+    r_cog = erg.check_cog_stability(
+        support_polygon_mm=[[-100, -100], [100, -100], [100, 100], [-100, 100]],
+        component_library={
+            "base": {"mass_kg": 10, "cog_mm": [0, 0, 20]},
+            "cover": {"mass_kg": 2, "cog_mm": [0, 0, 80]},
+        },
+        states=[
+            {"name": "assembled", "components": ["base", {"ref": "cover"}]},
+            {"name": "tilted_stand", "support_polygon_mm": [[-80, -80], [80, -80], [80, 80], [-80, 80]], "components": ["base"]},
+        ],
+    )
+    assert r_cog["status"] == "PASS"
+    assert r_cog["states"][0]["uses_default_hull"] is True and "hull_vertices_mm" not in r_cog["states"][0]
+    assert r_cog["states"][1]["uses_default_hull"] is False and "hull_vertices_mm" in r_cog["states"][1]
+
+
+def test_v040_cots_multimode_asymmetric_margin_self_attested_warn_and_interlocks(tmp_path):
+    # B6: asymmetric margin_required applies ONLY to T_max_K, never shifts T_min_K
+    r_asym = cec.check_cots_envelope({
+        "operating_envelope": {"T_min_K": 200, "T_max_K": 340},
+        "items": [{
+            "id": "S1", "part_number": "PN-1", "verified": True, "source_type": "primary_datasheet",
+            "datasheet_source": "DS", "rated": {"T_min_K": 200, "T_max_K": 350},
+            "margin_required": {"T_max_K": 10},
+        }],
+    }, allow_self_attested=True)
+    assert r_asym["status"] == "PASS"
+
+    with pytest.raises(ValueError):
+        cec.check_cots_envelope({
+            "operating_envelope": {"T_max_K": 300},
+            "items": [{
+                "id": "S1", "part_number": "PN-1", "verified": True, "source_type": "primary_datasheet",
+                "datasheet_source": "DS", "rated": {"T_max_K": 350},
+                "margin_required": {"T_K": 5, "T_max_K": 10},
+            }],
+        })
+
+    # Multi-mode operating_modes + rated_survival vs active rated
+    mode_spec = {
+        "operating_modes": [
+            {"name": "run", "T_max_K": 330},
+            {"name": "bakeout", "T_max_K": 395, "inactive_items": ["S_PASSIVE"]},
+        ],
+        "items": [{
+            "id": "S_PASSIVE", "part_number": "PN-2", "verified": True, "source_type": "primary_datasheet",
+            "datasheet_source": "DS", "rated": {"T_max_K": 350}, "rated_survival": {"T_max_K": 400},
+        }],
+    }
+    assert cec.check_cots_envelope(mode_spec, allow_self_attested=True)["status"] == "PASS"
+    mode_spec_fail = json.loads(json.dumps(mode_spec))
+    mode_spec_fail["operating_modes"][1]["T_max_K"] = 410
+    assert cec.check_cots_envelope(mode_spec_fail, allow_self_attested=True)["status"] == "FAIL"
+
+    # Strict part_number + evidence_quote match vs mismatch
+    with pytest.raises(ValueError):
+        cec.check_cots_envelope({
+            "operating_envelope": {"V_max_V": 12},
+            "items": [{"id": "X", "part_number": None, "verified": True, "source_type": "primary_datasheet", "datasheet_source": "DS", "rated": {"V_max_V": 24}}],
+        })
+    assert cec.check_cots_envelope({
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{"id": "X", "verified": True, "source_type": "primary_datasheet", "datasheet_source": "DS", "rated": {"V_max_V": 24}}],
+    })["status"] == "INCONCLUSIVE"
+
+    import hashlib as _hl
+    ds_p = tmp_path / "ds.txt"
+    ds_p.write_text("Rated Supply Voltage: 24 V DC max\n", encoding="utf-8")
+    ds_sha = _hl.sha256(ds_p.read_bytes()).hexdigest()
+    q_spec = {
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{
+            "id": "Q1", "part_number": "PN-Q1", "verified": True, "source_type": "primary_datasheet",
+            "datasheet_source": "DS", "evidence_file": ds_p.name, "evidence_sha256": ds_sha,
+            "evidence_quote": "24 V DC max", "rated": {"V_max_V": 24},
+        }],
+    }
+    assert cec.check_cots_envelope(q_spec, base_dir=tmp_path)["status"] == "PASS"
+    q_bad = json.loads(json.dumps(q_spec))
+    q_bad["items"][0]["evidence_quote"] = "48 V DC max"
+    assert cec.check_cots_envelope(q_bad, base_dir=tmp_path)["status"] == "FAIL"
+
+    # Tabular IEC 60204-1 safety_interlocks validation
+    base_il = {
+        "operating_envelope": {"V_max_V": 12},
+        "items": [{
+            "id": "K1", "part_number": "PN-K1", "verified": True, "source_type": "primary_datasheet",
+            "datasheet_source": "DS", "evidence_file": ds_p.name, "evidence_sha256": ds_sha, "rated": {"V_max_V": 24},
+        }],
+        "safety_interlocks": [
+            {"id": "ES1", "function_type": "estop", "stop_category": 1, "reset_initiates_restart": False, "physical_actuator_id": "KM1"},
+            {"id": "NS1", "function_type": "normal_stop", "stop_category": 2, "separate_from_estop": True, "physical_actuator_id": "VFD1"},
+            {"id": "LF1", "function_type": "operating_trip", "modes_armed": ["startup", "run"], "narrow_band": True, "startup_permissive": "pump_running_aux", "physical_actuator_id": "KM2"},
+        ],
+    }
+    assert cec.check_cots_envelope(base_il, base_dir=tmp_path)["status"] == "PASS"
+    il_cat2 = json.loads(json.dumps(base_il))
+    il_cat2["safety_interlocks"][0]["stop_category"] = 2
+    assert cec.check_cots_envelope(il_cat2, base_dir=tmp_path)["status"] == "FAIL"
+    il_deadlock = json.loads(json.dumps(base_il))
+    del il_deadlock["safety_interlocks"][2]["startup_permissive"]
+    assert cec.check_cots_envelope(il_deadlock, base_dir=tmp_path)["status"] == "FAIL"
+
+
+def test_v040_ssot_antitautology_hierarchy_ledger_ranges_and_registry(tmp_path):
+    import hashlib as _hl
+    step_f = tmp_path / "asm.step"
+    step_f.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    step_sha = _hl.sha256(step_f.read_bytes()).hexdigest()
+
+    meta_f = tmp_path / "build_meta.json"
+    meta_f.write_text(json.dumps({"step_sha256": step_sha, "summary": {"part_count": 2}}), encoding="utf-8")
+    meta_sha = _hl.sha256(meta_f.read_bytes()).hexdigest()
+
+    mp_f = tmp_path / "mass_props.json"
+    mp_f.write_text(json.dumps({"total_mass_kg": 1.0, "total_solid_count": 1, "parts": {"P1": {"mass_kg": 1.0, "solid_count": 1}}}), encoding="utf-8")
+    mp_sha = _hl.sha256(mp_f.read_bytes()).hexdigest()
+
+    bom_csv = tmp_path / "bom.csv"
+    bom_csv.write_text("part_number,qty,material\nP1,1,Al 6061-T6\nR1,4,Pt100\n", encoding="utf-8")
+
+    reg = {
+        "standards": {
+            "STD-MOCK-100:2005": {"status": "withdrawn", "superseded_by": "STD-MOCK-100:2022"},
+            "STD-MOCK-200:2022": {"status": "active", "min_size_mm": 6, "max_size_mm": 24, "allowed_materials": ["Al 6061-T6", "SS 304"]},
+        }
+    }
+
+    pkg = {
+        "document_header": {"doc_id": "D-1", "revision": "A", "owner": "Test"},
+        "source_artifacts": {
+            "cad_step": {"path": step_f.name, "sha256": step_sha},
+            "build_meta": {
+                "path": meta_f.name, "sha256": meta_sha,
+                "upstream_step_sha256_path": "step_sha256",
+                "extract_checks": [{"json_path": "summary.part_count", "expected": 2}],
+            },
+            "mass_props": {"path": mp_f.name, "sha256": mp_sha, "cad_mass_props_sync": True},
+        },
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1, "material": "Al 6061-T6"}],
+        "bom_items": [
+            {
+                "part_number": "P1", "balloon": "1", "drawing_id": "DWG-1", "qty": 1,
+                "mass_each_kg": 1, "material": "Al 6061-T6", "cad_status": "modeled",
+                "definition_type": "detail_drawing", "standard_ref": "STD-MOCK-200:2022", "governing_size_mm": 10,
+            },
+            {
+                "part_number": "R1", "balloon": "2", "drawing_id": "DWG-1", "qty": 4,
+                "mass_each_kg": Decimal("0.01"), "material": "Pt100", "cad_status": "unmodeled_discrete",
+                "requires_designator": True, "definition_type": "cots_or_standard",
+            },
+        ],
+        "drawing_callouts": [
+            {"drawing_id": "DWG-1", "balloon": "1", "part_number": "P1", "qty": 1, "material": "Al 6061-T6"},
+            {"drawing_id": "DWG-1", "balloon": "2", "part_number": "R1", "qty": 4, "material": "Pt100"},
+        ],
+        "assembly_drawings": ["DWG-1"],
+        "schematic_designators": [
+            {"designator": "EK4.1–EK4.4", "part_number": "R1", "scope": "product"},
+            {"designator": "PSU1", "part_number": "EXT-PSU", "scope": "external_support"},
+        ],
+        "bom_designators": [{"designator": "EK4.1-EK4.4", "part_number": "R1", "scope": "product"}],
+        "mass_ledger": {"unmodeled_discrete_kg": Decimal("0.04"), "title_block_mass_kg": Decimal("1.04")},
+        "declared_total_mass_kg": Decimal("1.04"),
+    }
+    r_ok = ssot.check_ssot_consistency(pkg, base_dir=tmp_path, require_source_artifacts=True, bom_csv_path=bom_csv, standards_registry=reg)
+    assert r_ok["status"] == "PASS", r_ok
+
+    # 1) External BOM CSV drift -> FAIL
+    bom_csv_bad = tmp_path / "bom_bad.csv"
+    bom_csv_bad.write_text("part_number,qty,material\nP1,2,Al 6061-T6\nR1,4,Pt100\n", encoding="utf-8")
+    assert ssot.check_ssot_consistency(pkg, base_dir=tmp_path, bom_csv_path=bom_csv_bad)["status"] == "FAIL"
+
+    # 2) Stale upstream STEP hash & cad_mass_props_sync drift -> FAIL
+    import copy as _copy
+    meta_stale = tmp_path / "build_meta_stale.json"
+    meta_stale.write_text(json.dumps({"step_sha256": "f" * 64, "summary": {"part_count": 2}}), encoding="utf-8")
+    pkg_stale = _copy.deepcopy(pkg)
+    pkg_stale["source_artifacts"]["build_meta"]["path"] = meta_stale.name
+    pkg_stale["source_artifacts"]["build_meta"]["sha256"] = _hl.sha256(meta_stale.read_bytes()).hexdigest()
+    assert ssot.check_ssot_consistency(pkg_stale, base_dir=tmp_path)["status"] == "FAIL"
+
+    # 3) Non-initial revision without --baseline -> INCONCLUSIVE; with initial_release=True -> PASS
+    pkg_rev2 = _copy.deepcopy(pkg)
+    pkg_rev2["document_header"]["revision"] = "2"
+    assert ssot.check_ssot_consistency(pkg_rev2, base_dir=tmp_path)["status"] == "INCONCLUSIVE"
+    assert ssot.check_ssot_consistency(pkg_rev2, base_dir=tmp_path, initial_release=True)["status"] == "PASS"
+
+    # 4) Empty assembly_drawings sheet, inline_bom_dimensions missing dims, mass_ledger drift, port/route, withdrawn std -> FAIL
+    pkg_empty_dwg = _copy.deepcopy(pkg)
+    pkg_empty_dwg["assembly_drawings"].append("DWG-BLANK")
+    assert ssot.check_ssot_consistency(pkg_empty_dwg, base_dir=tmp_path)["status"] == "FAIL"
+
+    pkg_inline = _copy.deepcopy(pkg)
+    pkg_inline["bom_items"][0]["definition_type"] = "inline_bom_dimensions"
+    assert ssot.check_ssot_consistency(pkg_inline, base_dir=tmp_path)["status"] == "FAIL"
+
+    pkg_std = _copy.deepcopy(pkg)
+    pkg_std["bom_items"][0]["standard_ref"] = "STD-MOCK-100:2005"
+    assert ssot.check_ssot_consistency(pkg_std, base_dir=tmp_path, standards_registry=reg)["status"] == "FAIL"
+
+    pkg_ports = _copy.deepcopy(pkg)
+    pkg_ports["bom_items"].append({
+        "part_number": "CBL-1", "balloon": "3", "drawing_id": "DWG-1", "qty": 2, "uom": "m",
+        "material": "PTFE Wire", "cad_status": "bulk_consumable", "definition_type": "cots_or_standard",
+    })
+    pkg_ports["drawing_callouts"].append({
+        "drawing_id": "DWG-1", "balloon": "3", "part_number": "CBL-1", "qty": 2, "uom": "m", "material": "PTFE Wire",
+    })
+    pkg_ports["port_connections"] = [{"manifold_or_connector_id": "J1", "port_capacity": 2, "connected_ids": ["A", "B", "C"]}]
+    pkg_ports["routed_lengths"] = [{"part_number": "CBL-1", "routed_length_m": 3, "min_slack_factor": Decimal("1.1")}]
+    r_pr = ssot.check_ssot_consistency(pkg_ports, base_dir=tmp_path)
+    assert r_pr["status"] == "FAIL" and len(r_pr["discrepancies"]["ports_and_routing"]) == 2
+
+
+def test_v040_cad_disconnected_solids_globs_group_sweep_probes_and_mass_props():
+    be = _require_occt()
+
+    # 1) Automatic disconnected_solids gate + allow_multisolid_parts glob exemption
+    split_part = be.fuse(be.make_box(10, 10, 10, (0, 0, 0)), be.make_box(10, 10, 10, (30, 0, 0)))
+    r_disc = cda.audit_assembly({"split_bracket": split_part}, {"allow_static_only": True}, be)
+    assert r_disc["status"] == "FAIL" and r_disc["disconnected_solids"]["status"] == "FAIL"
+    r_disc_ok = cda.audit_assembly(
+        {"split_bracket": split_part},
+        {"allow_static_only": True, "allow_multisolid_parts": ["split_*"]},
+        be,
+    )
+    assert r_disc_ok["status"] == "PASS" and r_disc_ok["disconnected_solids"]["status"] == "PASS"
+
+    # 2) Glob masks + group subassembly sweep + new 3D tool probes (stepped_cylinder, line_segment_cylinder, full_revolution)
+    base = be.make_box(80, 80, 10, (0, 0, 0))
+    bolt_1 = be.make_cylinder((20, 20, 10), (0, 0, 1), 3.0, 10.0)
+    bolt_2 = be.make_cylinder((60, 20, 10), (0, 0, 1), 3.0, 10.0)
+    wall = be.make_box(10, 30, 35, (32, 5, 10))  # clears bolt_1 shank, hits wide stepped chuck & full-rev arm!
+    shapes = {"base": base, "bolt_1": bolt_1, "bolt_2": bolt_2, "wall": wall}
+
+    r_probes = cda.audit_assembly(
+        shapes,
+        {
+            "ground_parts": ["base"],
+            "assembly_steps": [
+                {"part": "base", "distance_mm": 0.0},
+                {"part": "wall", "distance_mm": 0.0},
+                {"id": "bolt_pair", "parts": ["bolt_*"], "approach_vector": [0, 0, 1], "distance_mm": 30.0, "step_mm": 10.0},
+            ],
+            "tool_checks": [
+                {
+                    "id": "stepped_driver",
+                    "kind": "stepped_cylinder",
+                    "origin_mm": [20, 20, 20],
+                    "axis": [0, 0, 1],
+                    "segments": [
+                        {"length_mm": 10.0, "radius_mm": 4.0},
+                        {"length_mm": 20.0, "radius_mm": 16.0},
+                    ],
+                    "ignore_parts": ["bolt_*"],
+                },
+                {
+                    "id": "diag_probe",
+                    "kind": "line_segment_cylinder",
+                    "start_mm": [20, 20, 25],
+                    "end_mm": [50, 20, 25],
+                    "radius_mm": 3.0,
+                    "ignore_parts": ["bolt_*"],
+                },
+                {
+                    "id": "spin_360",
+                    "kind": "full_revolution",
+                    "pivot_mm": [20, 20, 25],
+                    "axis": [0, 0, 1],
+                    "inner_radius_mm": 4.0,
+                    "outer_radius_mm": 20.0,
+                    "thickness_mm": 6.0,
+                    "axial_travel_mm": 4.0,
+                    "ignore_parts": ["bolt_*"],
+                },
+            ],
+        },
+        be,
+    )
+    assert r_probes["trajectory_sweep"][2]["status"] == "PASS"
+    assert [tc["status"] for tc in r_probes["tool_checks"]] == ["FAIL", "FAIL", "FAIL"]
+
+    # Zero-match glob fails closed
+    with pytest.raises(ValueError):
+        cda.audit_assembly(shapes, {"allow_static_only": True, "ground_parts": ["nonexistent_*"]}, be)
+
+    # 3) export_mass_properties exact B-Rep CoG on L-shaped solid (differs from bbox midpoint!)
+    l_shape = be.fuse(be.make_box(40, 10, 10, (0, 0, 0)), be.make_box(10, 40, 10, (0, 0, 0)))
+    mp = cda.export_mass_properties({"L_bracket": l_shape}, be, densities_kg_m3={"L_bracket": 2700.0})
+    part_mp = mp["parts"]["L_bracket"]
+    # Volume = 40*10*10 + 10*30*10 = 7000 mm^3; true centroid X = (4000*20 + 3000*5)/7000 = 13.571 mm (bbox mid = 20.0!)
+    assert abs(part_mp["volume_mm3"] - 7000.0) < 1e-2
+    assert abs(part_mp["cog_mm"][0] - (95.0 / 7.0)) < 1e-2
+    assert abs(part_mp["cog_mm"][0] - 20.0) > 5.0
+    assert part_mp["solid_count"] == 1
+    assert "L_bracket" in mp["ergonomics_component_library"]
+
+
+def test_v040_cad_freecad_duplicate_labels_no_isok201_mutation(tmp_path):
+    be = _require_occt()
+    step_p = tmp_path / "isok_dup.step"
+    if be.name == "freecad":
+        FC, Part, Import = be.FreeCAD, be.Part, be.Import
+        doc = FC.newDocument("isok_export")
+        p_doc = FC.ParamGet("User parameter:BaseApp/Preferences/Document")
+        orig = p_doc.GetBool("DuplicateLabels", False)
+        try:
+            p_doc.SetBool("DuplicateLabels", True)
+            o1 = doc.addObject("Part::Feature", "a")
+            o1.Label = "ISOK200"
+            o1.Shape = Part.makeBox(10, 10, 10, FC.Vector(0, 0, 0))
+            o2 = doc.addObject("Part::Feature", "b")
+            o2.Label = "ISOK200"
+            o2.Shape = Part.makeBox(10, 10, 10, FC.Vector(30, 0, 0))
+            doc.recompute()
+            Import.export([o1, o2], str(step_p))
+        finally:
+            p_doc.SetBool("DuplicateLabels", orig)
+            FC.closeDocument(doc.Name)
+    else:
+        import build123d as b3d
+
+        b1 = b3d.Solid.make_box(10, 10, 10)
+        b1.label = "ISOK200"
+        b2 = b3d.Solid.make_box(10, 10, 10).locate(b3d.Location((30, 0, 0)))
+        b2.label = "ISOK200"
+        asm = b3d.Compound(children=[b1, b2])
+        b3d.export_step(asm, str(step_p))
+
+    loaded = be.load_step(step_p)
+    assert sorted(loaded.keys()) == ["ISOK200", "ISOK200__2"], loaded.keys()
+    assert "ISOK201" not in loaded
+
 
