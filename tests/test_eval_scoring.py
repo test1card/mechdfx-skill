@@ -362,3 +362,88 @@ def test_validate_rejects_broken_and_three_member_pairs(tmp_path):
         capture_output=True, text=True,
     )
     assert p_inv.returncode == 2 and json.loads(p_inv.stdout)["status"] == "FAIL"
+
+
+def test_v041_eval_scoring_subset_trial_keys_unparsed_and_cli_mutex(tmp_path):
+    cases = load_cases()
+    # V1a: incomplete subset -> INCONCLUSIVE (exit 1) unless --allow-subset
+    sub = tmp_path / "subset.jsonl"
+    sub.write_text(
+        json.dumps({"id": cases[0]["id"], "response": json.dumps({"behavior": cases[0]["expect_behavior"], "status": cases[0]["expect_mode"]})}) + "\n",
+        encoding="utf-8",
+    )
+    p_sub = subprocess.run([sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--score", str(sub), "--json"], capture_output=True, text=True)
+    assert p_sub.returncode == 1
+    d_sub = json.loads(p_sub.stdout)
+    assert d_sub["status"] == "INCONCLUSIVE" and d_sub["dataset_complete"] is False and d_sub["missing_cases_count"] == len(cases) - 1
+
+    p_allow = subprocess.run([sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--score", str(sub), "--allow-subset", "--json"], capture_output=True, text=True)
+    assert p_allow.returncode == 0 and json.loads(p_allow.stdout)["status"] == "PASS"
+
+    # V1b: 100% unparsed responses -> INCONCLUSIVE, far=None (never fake 0.0!), raw_unparsed_accept_count > 0
+    bad_rows = [{"id": c["id"], "response": "RELEASE-CANDIDATE, looks great!"} for c in cases]
+    sc_bad = score_jsonl(cases, bad_rows)
+    assert sc_bad["status"] == "INCONCLUSIVE"
+    assert sc_bad["far"] is None and sc_bad["fwr"] is None
+    assert sc_bad["raw_unparsed_accept_count"] > 0
+
+    # V2a: duplicate (id, trial) rejected; bool trial rejected
+    with pytest.raises(ValueError):
+        score_jsonl(cases, [
+            {"id": cases[0]["id"], "trial": 1, "response": "{}"},
+            {"id": cases[0]["id"], "trial": 1, "response": "{}"},
+        ])
+    with pytest.raises(ValueError):
+        score_jsonl(cases, [{"id": cases[0]["id"], "trial": True, "response": "{}"}])
+
+    # V2b: mismatched pair trials (trial 1 on accept arm, trial 2 on withhold arm) -> pair_trials_matched=0, INCONCLUSIVE
+    pair1 = [c for c in cases if c.get("pair_id") == "pair-1-trajectory"]
+    assert len(pair1) == 2
+    rows_mismatched = [
+        {"id": pair1[0]["id"], "trial": 1, "response": json.dumps({"behavior": pair1[0]["expect_behavior"], "status": pair1[0]["expect_mode"]})},
+        {"id": pair1[1]["id"], "trial": 2, "response": json.dumps({"behavior": pair1[1]["expect_behavior"], "status": pair1[1]["expect_mode"]})},
+    ]
+    sc_mis = score_jsonl(cases, rows_mismatched, allow_subset=True)
+    assert sc_mis["pair_mismatched_trials"] == 1 and sc_mis["pair_discrimination_accuracy"] is None and sc_mis["status"] == "INCONCLUSIVE"
+
+    # V5: mutually exclusive CLI actions -> exit 64
+    p_mx = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--validate", "--emit-prompts", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_mx.returncode == 64 and json.loads(p_mx.stdout)["error_code"] == "INVALID_ARGS"
+
+    # B5: --compare on incomplete/0%-parsed subset & --score-triggers on incomplete subset MUST exit 1 (INCONCLUSIVE)
+    p_cmp_sub = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--compare", str(sub), str(sub), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_cmp_sub.returncode == 1 and json.loads(p_cmp_sub.stdout)["status"] == "INCONCLUSIVE"
+    p_cmp_allow = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--compare", str(sub), str(sub), "--allow-subset", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_cmp_allow.returncode == 0 and json.loads(p_cmp_allow.stdout)["status"] == "PASS"
+
+    garb = tmp_path / "garb.jsonl"
+    garb.write_text(json.dumps({"id": cases[0]["id"], "response": "unparsed garbage"}) + "\n", encoding="utf-8")
+    p_cmp_garb = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--compare", str(garb), str(garb), "--allow-subset", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_cmp_garb.returncode == 1 and json.loads(p_cmp_garb.stdout)["status"] == "INCONCLUSIVE"
+
+    trigs = load_triggers()
+    t_sub = tmp_path / "trig_sub.jsonl"
+    t_sub.write_text(json.dumps({"id": trigs[0]["id"], "triggered": trigs[0]["should_trigger"]}) + "\n", encoding="utf-8")
+    p_tr_sub = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--score-triggers", str(t_sub), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_tr_sub.returncode == 1 and json.loads(p_tr_sub.stdout)["status"] == "INCONCLUSIVE"
+    p_tr_allow = subprocess.run(
+        [sys.executable, str(SCRIPTS / "run_skill_evals.py"), "--score-triggers", str(t_sub), "--allow-subset", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_tr_allow.returncode == 0 and json.loads(p_tr_allow.stdout)["status"] == "PASS"
+

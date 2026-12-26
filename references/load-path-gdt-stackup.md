@@ -76,17 +76,17 @@ Run `scripts/tolerance_bearing_check.py oring-groove` across worst-case extremes
   section `CS' = CS / sqrt(1 + ε)` and `A' = A / (1 + ε)` (note: Parker ORD 5700 Fig. 3-3 empirical curve
   shows slightly greater thinning at `1–5%` stretch than constant-volume theory). Include hot thermal
   expansion, cold shrinkage (`(1 + ΔV_th)^(1/3)` on `CS_min`), and chemical swell in `oring-groove`.
-- **Groove geometry & surface finish:** `oring-groove` supports all 5 gland types (`face`, `radial`,
-  `piston`, `rod`, `dovetail`) and `corner_count ∈ {0, 2, 4}` (`2` standard flat-lid groove, `4` two-piece
-  split groove, `0` sharp/undercut reference). Bottom **concave fillets** `0.10–0.40 mm` subtract groove area;
+- **Groove geometry & surface finish:** `oring-groove` screens rectangular glands (`face`, `radial`,
+  `piston`, `rod`; undercut `dovetail` fails closed `INCONCLUSIVE` pending CAD cross-section verification) with `corner_count ∈ {0, 2, 4}` (`2` standard flat-lid groove, `4` two-piece
+  split groove, `0` sharp reference). Bottom **concave fillets** `0.10–0.40 mm` subtract groove area;
   top **convex mouth edge breaks** (`<= 0.25 mm`) *add* cavity volume (never subtracted; oversized breaks
-  invite extrusion); side-wall draft `0°–5°`. Static sealing faces `Ra <= 1.6 µm` (dynamic `0.1–0.4 µm` with
+  invite extrusion); side-wall draft `0°–5°` tapers bottom width. Static sealing faces `Ra <= 1.6 µm` (dynamic `0.1–0.4 µm` with
   `Rmr 50–80%`, governed by `ISO 21920-1` / `ASME B46.1`); lead-in chamfer `15°–20°` at `Ra <= 0.8 µm`.
 - **Pressure extrusion gap:** use **worst-case eccentric diametral clearance** (not concentric radial);
   allowable gap drops sharply with pressure and lower hardness (`70` vs `90` Shore A) and drops by **`60%`**
   for silicone/fluorosilicone. Above datasheet limits, tighten fit, increase Shore A, or install **`ISO 3601-4`**
   backup rings (`oring-groove` fails closed `INCONCLUSIVE` when `pressure_mpa > 0` and `extrusion_gap_max_mm > 0`
-  without `has_backup_ring=true` or an explicit `max_allowable_extrusion_gap_mm`).
+  without `max_allowable_extrusion_gap_mm`, or emits `WARN` when `has_backup_ring=true` omits the explicit backup-ring gap limit).
 
 ## 5. Drawing standards (`ASME` vs `ISO`), fastener GD&T & stack-up selection
 

@@ -14,7 +14,7 @@
       "part_number": "RTD-WIDE-100",
       "verified": true,
       "source_type": "primary_datasheet",
-      "datasheet_source": "Generic Wide-Range RTD Datasheet Rev 4, Table 1",
+      "datasheet_source": "Synthetic Training Fixture \u2014 Generic Wide-Range RTD Datasheet Rev 4, Table 1",
       "rated": {
         "T_min_K": 200.0,
         "T_max_K": 450.0,
@@ -26,7 +26,7 @@
         ]
       },
       "evidence_file": "rtd_wide_100_datasheet.txt",
-      "evidence_sha256": "d66a7152ad0fc643ebfab259f07420d18f9973548a354045fe76f29025555774",
+      "evidence_sha256": "930d4cb0a8e3a949085d24f8604cac895b4019d3371ce9f248bbd727aec58631",
       "evidence_quote": "Operating Temperature Range: 200.0 K to 450.0 K"
     }
   ]

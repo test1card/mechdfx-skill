@@ -817,13 +817,18 @@ def test_oring_groove_stretch_thermal_swell_top_edge_and_pressure_extrusion():
     assert r_top["status"] == "WARN"
     assert r_top["fill_max_pct"] == tbc.check_oring_groove(**base)["fill_max_pct"]
 
-    # Pressure extrusion gate: fail-closed INCONCLUSIVE when limit omitted, FAIL when exceeded, PASS with backup ring
+    # Pressure extrusion gate: fail-closed INCONCLUSIVE when limit omitted, FAIL when exceeded,
+    # WARN if backup ring declared without explicit gap limit, PASS with explicit limit
     assert tbc.check_oring_groove(**base, extrusion_gap_max_mm=Decimal("0.08"), pressure_mpa=10)["status"] == "INCONCLUSIVE"
     assert tbc.check_oring_groove(
         **base, extrusion_gap_max_mm=Decimal("0.08"), pressure_mpa=10, max_allowable_extrusion_gap_mm=Decimal("0.05"),
     )["status"] == "FAIL"
     assert tbc.check_oring_groove(
         **base, extrusion_gap_max_mm=Decimal("0.08"), pressure_mpa=10, has_backup_ring=True,
+    )["status"] == "WARN"
+    assert tbc.check_oring_groove(
+        **base, extrusion_gap_max_mm=Decimal("0.08"), pressure_mpa=10,
+        has_backup_ring=True, max_allowable_extrusion_gap_mm=Decimal("0.20"),
     )["status"] == "PASS"
 
 
@@ -1225,11 +1230,14 @@ def test_ssot_tight_mass_cad_status_ar_drawing_material_designator_and_baseline_
     bad_lube["assembly_torques"][0]["lube_or_locker_pn"] = "MISSING-LUBE"
     assert ssot.check_ssot_consistency(bad_lube)["status"] == "FAIL"
 
-    # FFF baseline delta: mutated mass under same P/N -> FAIL; waiver without rationale -> FAIL; waiver + rationale -> PASS
+    # FFF baseline delta: same-rev self-baseline fails closed; next-rev mutated mass under same P/N -> FAIL;
+    # waiver without rationale -> FAIL; waiver + rationale -> PASS
     mut = json.loads(json.dumps(pkg, default=float), parse_float=Decimal)
     mut["cad_parts"][0]["mass_each_kg"] = Decimal("1.2")
     mut["bom_items"][0]["mass_each_kg"] = Decimal("1.2")
     mut["declared_total_mass_kg"] = Decimal("2.42")
+    assert ssot.check_ssot_consistency(mut, baseline=pkg)["status"] == "FAIL"
+    mut["document_header"]["revision"] = "B"
     assert ssot.check_ssot_consistency(mut, baseline=pkg)["status"] == "FAIL"
     mut["bom_items"][0]["fff_interchangeable"] = True
     assert ssot.check_ssot_consistency(mut, baseline=pkg)["status"] == "FAIL"
@@ -1418,7 +1426,7 @@ def test_cad_v020_freecad_app_link_and_ocp_non_mm_xcaf_step_loading(tmp_path):
 
 
 def test_v040_tolerance_oring_glands_blind_tap_sti_stack_and_iso_presets(tmp_path):
-    # B1/B2: all 5 gland_types and corner_count=0 accepted cleanly
+    # B1/B2: rectangular gland_types pass cleanly; dovetail fails closed as INCONCLUSIVE
     for gtype in ("face", "radial", "piston", "rod", "dovetail"):
         r = tbc.check_oring_groove(
             cs_nom_mm=Decimal("3.53"), cs_tol_mm=Decimal("0.10"),
@@ -1426,7 +1434,8 @@ def test_v040_tolerance_oring_glands_blind_tap_sti_stack_and_iso_presets(tmp_pat
             groove_width_min_mm=Decimal("4.70"), groove_width_max_mm=Decimal("4.95"),
             gland_type=gtype, corner_count=0,
         )
-        assert r["status"] == "PASS", (gtype, r)
+        expected = "INCONCLUSIVE" if gtype == "dovetail" else "PASS"
+        assert r["status"] == expected, (gtype, r)
 
     # B3/U3: blind-tap STI wire insert (EG M4 -> 4.2 mm tap drill > 4.0 nominal) + boss OD check
     r_sti_ok = tbc.check_blind_tap(
@@ -1768,7 +1777,10 @@ def test_v040_ssot_antitautology_hierarchy_ledger_ranges_and_registry(tmp_path):
     meta_sha = _hl.sha256(meta_f.read_bytes()).hexdigest()
 
     mp_f = tmp_path / "mass_props.json"
-    mp_f.write_text(json.dumps({"total_mass_kg": 1.0, "total_solid_count": 1, "parts": {"P1": {"mass_kg": 1.0, "solid_count": 1}}}), encoding="utf-8")
+    mp_f.write_text(json.dumps({
+        "step_sha256": step_sha, "total_mass_kg": 1.0, "total_solid_count": 1,
+        "parts": {"P1": {"mass_kg": 1.0, "solid_count": 1}},
+    }), encoding="utf-8")
     mp_sha = _hl.sha256(mp_f.read_bytes()).hexdigest()
 
     bom_csv = tmp_path / "bom.csv"
@@ -1986,5 +1998,600 @@ def test_v040_cad_freecad_duplicate_labels_no_isok201_mutation(tmp_path):
     loaded = be.load_step(step_p)
     assert sorted(loaded.keys()) == ["ISOK200", "ISOK200__2"], loaded.keys()
     assert "ISOK201" not in loaded
+
+
+# ===========================================================================
+# 8. v0.4.1 P0/P1 regression tests (Astra 6.3 review hardening)
+# ===========================================================================
+
+
+def test_v041_cad_group_stage_trivial_sweep_overlap_support_thin_plate_and_full_rev(tmp_path):
+    be = _require_occt()
+
+    # G1: stage_after_part on member 0 of a simultaneous group step MUST still include member 1!
+    base = be.make_box(60, 60, 10, (0, 0, 0))
+    bolt_a = be.make_cylinder((15, 15, 10), (0, 0, 1), 3.0, 10.0)
+    blocker_b = be.make_box(12, 12, 20, (10, 10, 22))  # directly blocks tool above bolt_a!
+    r_g1 = cda.audit_assembly(
+        {"base": base, "bolt_a": bolt_a, "blocker_b": blocker_b},
+        {
+            "ground_parts": ["base"],
+            "assembly_steps": [
+                {"part": "base", "distance_mm": 0.0},
+                {"id": "pair", "parts": ["bolt_a", "blocker_b"], "approach_vector": [0, 0, 1], "distance_mm": 30.0, "step_mm": 10.0},
+            ],
+            "tool_checks": [{
+                "id": "sock_a", "kind": "cylinder",
+                "origin_mm": [15, 15, 20], "axis": [0, 0, 1], "radius_mm": 4.0, "length_mm": 25.0,
+                "stage_after_part": "bolt_a", "ignore_parts": ["bolt_a"],
+            }],
+        },
+        be,
+    )
+    assert r_g1["tool_checks"][0]["status"] == "FAIL"
+    assert r_g1["status"] == "FAIL"
+
+    # G2: trivial distance_mm=0 / whole-assembly '*' / all-ground / omitted-ground bypasses MUST fail closed!
+    r_g2 = cda.audit_assembly(
+        {"base": base, "bolt_a": bolt_a},
+        {
+            "ground_parts": ["base"],
+            "assembly_steps": [{"id": "cheat", "parts": ["*"], "distance_mm": 0.0}],
+        },
+        be,
+    )
+    assert r_g2["status"] == "INCONCLUSIVE" and r_g2["partial_audit"] is True
+    # B2-1: ground_parts=["*"] with 0-distance sweep on multi-part assembly -> INCONCLUSIVE
+    r_g2_allg = cda.audit_assembly(
+        {"base": base, "bolt_a": bolt_a},
+        {"ground_parts": ["*"], "assembly_steps": [{"parts": ["*"], "distance_mm": 0.0}]},
+        be,
+    )
+    assert r_g2_allg["status"] == "INCONCLUSIVE" and r_g2_allg["partial_audit"] is True
+    # B2-2: omitted ground_parts + multiple 0-distance steps + 1 clean positive step -> INCONCLUSIVE (not PASS!)
+    bolt_c = be.make_cylinder((45, 45, 10), (0, 0, 1), 3.0, 10.0)
+    r_g2_nog = cda.audit_assembly(
+        {"base": base, "blocker_b": blocker_b, "bolt_c": bolt_c},
+        {
+            "assembly_steps": [
+                {"part": "base", "distance_mm": 0.0},
+                {"part": "blocker_b", "distance_mm": 0.0},
+                {"part": "bolt_c", "approach_vector": [0, 0, 1], "distance_mm": 20.0},
+            ]
+        },
+        be,
+    )
+    assert r_g2_nog["status"] == "INCONCLUSIVE" and r_g2_nog["partial_audit"] is True
+    # B2-3: omitted ground_parts + single "*" group with distance_mm=10 -> INCONCLUSIVE
+    r_g2_star = cda.audit_assembly(
+        {"base": base, "bolt_a": bolt_a},
+        {"assembly_steps": [{"parts": ["*"], "approach_vector": [0, 0, 1], "distance_mm": 10.0}]},
+        be,
+    )
+    assert r_g2_star["status"] == "INCONCLUSIVE" and r_g2_star["partial_audit"] is True
+
+    # G3: pre-existing allowed static overlap MUST NOT prove geometric contact support without explicit bearing_mechanism
+    plug = be.make_cylinder((30, 30, 5), (0, 0, 1), 3.0, 10.0)  # overlaps base Z=0..10 by 5 mm
+    r_g3_no_mech = cda.audit_assembly(
+        {"base": base, "plug": plug},
+        {
+            "ground_parts": ["base"],
+            "allowed_interferences": [{"parts": ["base", "plug"], "reason": "schematic thread overlap", "allow_during_sweep": True}],
+            "assembly_steps": [
+                {"part": "base", "distance_mm": 0.0},
+                {"part": "plug", "approach_vector": [0, 0, 1], "distance_mm": 20.0, "step_mm": 10.0},
+            ],
+            "support_checks": [{"part": "plug", "supported_by": ["base"], "drop_axis": [0, 0, -1]}],
+        },
+        be,
+    )
+    assert r_g3_no_mech["support_checks"][0]["status"] == "FAIL"
+    assert r_g3_no_mech["status"] == "FAIL"
+
+    r_g3_with_mech = cda.audit_assembly(
+        {"base": base, "plug": plug},
+        {
+            "ground_parts": ["base"],
+            "allowed_interferences": [{"parts": ["base", "plug"], "reason": "schematic thread overlap", "allow_during_sweep": True}],
+            "assembly_steps": [
+                {"part": "base", "distance_mm": 0.0},
+                {"part": "plug", "approach_vector": [0, 0, 1], "distance_mm": 20.0, "step_mm": 10.0},
+            ],
+            "support_checks": [{
+                "part": "plug", "supported_by": ["base"], "drop_axis": [0, 0, -1],
+                "bearing_mechanism": "threaded_fastener", "verification_ref": "tol.json#m6_tap",
+            }],
+        },
+        be,
+    )
+    assert r_g3_with_mech["support_checks"][0]["status"] == "PASS"
+
+    # G4: thin 0.02 mm shim supporting a block (gap 0.005 mm) MUST NOT be skipped by settling probes!
+    shim = be.make_box(40, 40, 0.02, (0, 0, 0))
+    block = be.make_box(10, 10, 10, (15, 15, 0.025))
+    r_g4 = cda.audit_assembly(
+        {"shim": shim, "block": block},
+        {
+            "ground_parts": ["shim"],
+            "assembly_steps": [
+                {"part": "shim", "distance_mm": 0.0},
+                {"part": "block", "approach_vector": [0, 0, 1], "distance_mm": 10.0, "step_mm": 5.0},
+            ],
+            "support_checks": [{
+                "part": "block", "supported_by": ["shim"], "drop_axis": [0, 0, -1], "max_settling_mm": 0.1,
+            }],
+        },
+        be,
+    )
+    assert r_g4["support_checks"][0]["status"] == "PASS" and r_g4["support_checks"][0]["drop_blocked"] is True
+
+    # P1-5a: full_revolution sweeps axial_travel_mm strictly along +axis (pivot at Z=20, thickness=6, travel=10 -> Z=[17, 33])
+    # Obstacle at Z=[10, 16] (-axis side, missed!) vs obstacle at Z=[29, 32] (+axis side, HIT!)
+    obs_neg = be.make_box(10, 10, 6, (25, 0, 10))
+    obs_pos = be.make_box(10, 10, 3, (25, 0, 29))
+    r_p15a = cda.audit_assembly(
+        {"base": base, "obs_neg": obs_neg, "obs_pos": obs_pos},
+        {
+            "allow_static_only": True,
+            "tool_checks": [
+                {
+                    "id": "rev_neg_clear", "kind": "full_revolution",
+                    "pivot_mm": [20, 5, 20], "axis": [0, 0, 1],
+                    "inner_radius_mm": 4.0, "outer_radius_mm": 20.0,
+                    "thickness_mm": 6.0, "axial_travel_mm": 10.0,
+                    "ignore_parts": ["base", "obs_pos"],
+                },
+                {
+                    "id": "rev_pos_hit", "kind": "full_revolution",
+                    "pivot_mm": [20, 5, 20], "axis": [0, 0, 1],
+                    "inner_radius_mm": 4.0, "outer_radius_mm": 20.0,
+                    "thickness_mm": 6.0, "axial_travel_mm": 10.0,
+                    "ignore_parts": ["base", "obs_neg"],
+                },
+            ],
+        },
+        be,
+    )
+    assert r_p15a["tool_checks"][0]["status"] == "PASS"
+    assert r_p15a["tool_checks"][1]["status"] == "FAIL"
+
+    # G5 / B1: corrupt STEP over subprocess pipe MUST emit strictly valid JSON on stdout (no C++ ANSI bleed!)
+    bad_step = tmp_path / "corrupt.step"
+    bad_step.write_text("NOT STEP AT ALL\n", encoding="utf-8")
+    p_corrupt = subprocess.run(
+        [sys.executable, str(SCRIPTS / "cad_dfa_audit.py"), "--step", str(bad_step), "--export-mass-props", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_corrupt.returncode in (1, 64)
+    corrupt_json = json.loads(p_corrupt.stdout)
+    assert corrupt_json["schema_version"] == "1.0" and corrupt_json["status"] in ("INCONCLUSIVE", "USAGE_ERROR")
+
+    # O1: thin 0.01 mm stepped ledge next to a closer lateral guide wall caught via continuous drop-prism fallback
+    stepped_sup = be.fuse(be.make_box(10, 10, 0.01, (0, 0, 0)), be.make_box(2, 10, 15, (10.005, 0, 0)))
+    drop_blk = be.make_box(10, 10, 10, (0, 0, 0.048))  # dz=0.038 to shim, dx=0.005 to lateral wall!
+    r_o1 = cda.audit_assembly(
+        {"sup": stepped_sup, "blk": drop_blk},
+        {
+            "ground_parts": ["sup"],
+            "assembly_steps": [
+                {"part": "sup", "distance_mm": 0.0},
+                {"part": "blk", "approach_vector": [0, 0, 1], "distance_mm": 10.0, "step_mm": 5.0},
+            ],
+            "support_checks": [{
+                "part": "blk", "supported_by": ["sup"], "drop_axis": [0, 0, -1], "max_settling_mm": 1.0,
+            }],
+        },
+        be,
+    )
+    assert r_o1["support_checks"][0]["status"] == "PASS" and r_o1["support_checks"][0]["drop_blocked"] is True
+
+    # G5: literal bracket part name "Part[1]" matches literally (not as glob!); overlapping clearance_profiles rejected
+    r_g5_lit = cda.audit_assembly(
+        {"Part[1]": base},
+        {"allow_static_only": True, "ground_parts": ["Part[1]"]},
+        be,
+    )
+    assert r_g5_lit["status"] == "PASS"
+    with pytest.raises(ValueError):
+        cda.audit_assembly(
+            {"base": base},
+            {"clearance_profiles": [{
+                "id": "bad", "group_a": ["base"], "group_b": ["base"],
+                "axis": "z", "z_min_mm": 0, "z_max_mm": 10, "step_mm": 5, "min_required_gap_mm": 1.0,
+            }]},
+            be,
+        )
+
+
+def test_v041_tolerance_p0_p1_regressions_and_new_cli_subcommands():
+    # T1: blind-tap rejects optimistic manual thread_engagement_min_mm when bolted stack yields only 2 mm < 6 mm
+    r_t1 = tbc.check_blind_tap(
+        part_thickness_min_mm=20, drill_depth_min_mm=12, drill_depth_max_mm=12,
+        nominal_dia_mm=6, tap_drill_dia_mm=5, pitch_mm=1, tap_chamfer_form="C",
+        bolt_length_min_mm=12, bolt_length_max_mm=12,
+        clamped_stack_min_mm=10, clamped_stack_max_mm=10,
+        thread_engagement_min_mm=8,
+    )
+    assert r_t1["status"] == "FAIL"
+
+    # T2: contradictory clear_dist_lc_mm > edge_dist - d/2 raises ValueError; force_n without allowable -> INCONCLUSIVE
+    with pytest.raises(ValueError):
+        tbc.check_bearing_wall(
+            t_min_mm=5, bearing_mode="projected_cylinder", d_proj_mm=10,
+            edge_dist_mm=15, clear_dist_lc_mm=Decimal("12.0"), force_n=32000, f_u_mpa=300,
+        )
+    r_t2_inc = tbc.check_bearing_wall(t_min_mm=5, d_inner_mm=20, force_n=5000, bearing_mode="annular")
+    assert r_t2_inc["status"] == "INCONCLUSIVE"
+
+    # T3: O-ring draft angle tapers effective bottom width (can push fill > 85% -> FAIL)
+    r_no_draft = tbc.check_oring_groove(
+        cs_nom_mm=Decimal("3.53"), cs_tol_mm=Decimal("0.10"),
+        groove_depth_min_mm=Decimal("2.65"), groove_depth_max_mm=Decimal("2.75"),
+        groove_width_min_mm=Decimal("4.60"), groove_width_max_mm=Decimal("4.95"),
+        groove_corner_radius_max_mm=Decimal("0.4"),
+    )
+    r_draft = tbc.check_oring_groove(
+        cs_nom_mm=Decimal("3.53"), cs_tol_mm=Decimal("0.10"),
+        groove_depth_min_mm=Decimal("2.65"), groove_depth_max_mm=Decimal("2.75"),
+        groove_width_min_mm=Decimal("4.60"), groove_width_max_mm=Decimal("4.95"),
+        groove_corner_radius_max_mm=Decimal("0.4"), draft_deg=Decimal("10.0"),
+    )
+    assert r_draft["fill_max_pct"] > r_no_draft["fill_max_pct"]
+
+    # T4: check_bolt_torque preset_info reflects overridden effective dimensions
+    r_t4 = tbc.check_bolt_torque(
+        iso_metric_preset="M6", pitch_mm=Decimal("0.75"), d_km_mm=Decimal("9.5"),
+        torque_nm=6, tool_min_nm=2, tool_max_nm=10,
+        mu_thread_min=Decimal("0.12"), mu_thread_max=Decimal("0.16"),
+        mu_head_min=Decimal("0.12"), mu_head_max=Decimal("0.16"),
+        proof_strength_mpa=830,
+    )
+    assert r_t4["iso_metric_preset"]["pitch_mm"] == 0.75 and r_t4["iso_metric_preset"]["d_km_mm"] == 9.5
+
+    # T5 / P0-G3: typo in stack_arrangement rejected with ValueError
+    with pytest.raises(ValueError, match="stack_arrangement"):
+        tbc.check_fastener_and_spring_stack(
+            spring_kind="disc_din2092", spring_od_mm=8, spring_id_mm=Decimal("4.2"),
+            spring_thickness_mm=Decimal("0.4"), spring_free_height_mm=Decimal("0.6"),
+            work_deflection_mm=Decimal("0.1"), stack_arrangement="<<>> ",
+        )
+
+    # P1-5c: DIN 2093 OD outside built-in subset returns INCONCLUSIVE (never PASS!)
+    r_p15c = tbc.check_fastener_and_spring_stack(
+        catalog_standard="DIN_2093", din_2093_series="A", spring_od_mm=125, spring_thickness_mm=Decimal("0.001"),
+    )
+    assert r_p15c["status"] == "INCONCLUSIVE"
+
+    # T5 / B6 DIN 2092 force consistency: A8 at s=0.15 mm computes ~209.6 N (claiming 10 N -> FAIL),
+    # and s=0 mm computes 0 N (claiming 150 N -> FAIL)!
+    r_force_mis = tbc.check_fastener_and_spring_stack(
+        spring_kind="disc_din2092", spring_od_mm=8, spring_id_mm=Decimal("4.2"),
+        spring_thickness_mm=Decimal("0.4"), spring_free_height_mm=Decimal("0.6"),
+        work_deflection_mm=Decimal("0.15"), applied_force_max_n=10,
+    )
+    assert r_force_mis["status"] == "FAIL"
+    r_force_zero = tbc.check_fastener_and_spring_stack(
+        spring_kind="disc_din2092", spring_od_mm=8, spring_id_mm=Decimal("4.2"),
+        spring_thickness_mm=Decimal("0.4"), spring_free_height_mm=Decimal("0.6"),
+        work_deflection_mm=0, applied_force_max_n=150,
+    )
+    assert r_force_zero["status"] == "FAIL"
+
+    # T6: interference pin fits never produce negative angular play
+    r_t6 = tbc.check_pin_locating(
+        pin_a_dia_min_mm=Decimal("6.010"), pin_a_dia_max_mm=Decimal("6.020"),
+        hole_a_dia_min_mm=Decimal("5.990"), hole_a_dia_max_mm=Decimal("6.000"),
+        pin_b_dia_min_mm=Decimal("6.010"), pin_b_dia_max_mm=Decimal("6.020"),
+        hole_b_dia_min_mm=Decimal("5.990"), hole_b_dia_max_mm=Decimal("6.000"),
+        center_distance_mm=100, combined_pos_mismatch_mm=0, removable_side=False, pin_b_kind="round",
+    )
+    assert r_t6["status"] == "PASS" and r_t6["angular_repeatability_mrad"] == 0.0
+
+    # P2 CLI: fastener-spring-stack and pin-locating subcommands work directly
+    p_fs = subprocess.run(
+        [sys.executable, str(SCRIPTS / "tolerance_bearing_check.py"), "fastener-spring-stack",
+         "--catalog-standard", "ISO_4762", "--iso-metric-size", "M6", "--bolt-length", "20", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_fs.returncode == 0 and json.loads(p_fs.stdout)["status"] == "PASS"
+    p_pl = subprocess.run(
+        [sys.executable, str(SCRIPTS / "tolerance_bearing_check.py"), "pin-locating",
+         "--pin-a-min", "9.985", "--pin-a-max", "9.995",
+         "--hole-a-min", "10.000", "--hole-a-max", "10.015",
+         "--pin-b-min", "9.985", "--pin-b-max", "9.995",
+         "--hole-b-min", "10.000", "--hole-b-max", "10.015",
+         "--center-distance", "100", "--pin-b-kind", "diamond", "--diamond-land-width", "2.5",
+         "--combined-pos-mismatch", "0.01", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_pl.returncode == 0 and json.loads(p_pl.stdout)["status"] == "PASS"
+
+
+def test_v041_ergonomics_dfm_cots_and_ssot_p0_p1_regressions(tmp_path):
+    # E1: bare has_lifting_provision=True without WLL on 16 kg carry or 6 kg guided overhead MUST be INCONCLUSIVE (not PASS!)
+    assert erg.check_part_handling(part_id="P1", mass_kg=16, has_lifting_provision=True)["status"] == "INCONCLUSIVE"
+    assert erg.check_part_handling(
+        part_id="P2", mass_kg=6, install_orientation="overhead",
+        has_guide_feature=True, guide_engagement_mm=15, critical_guided_stroke_mm=10,
+        has_lifting_provision=True,
+    )["status"] == "INCONCLUSIVE"
+    # Fixed eyebolt >45 deg still FAILs even without WLL
+    assert erg.check_part_handling(
+        part_id="P3", mass_kg=25, has_lifting_provision=True, lifting_provision_type="eyebolt_fixed",
+        lifting_point_count=2, sling_angle_deg=60,
+    )["status"] == "FAIL"
+
+    # E2: min_tip_sf < 1 and required_jack_sf < 1 rejected
+    with pytest.raises(ValueError):
+        erg.check_cog_stability(
+            support_polygon_mm=[(0, 0), (100, 0), (100, 100), (0, 100)],
+            states=[{"name": "s", "components": [{"name": "m", "mass_kg": 10, "cog_mm": [50, 50, 50]}]}],
+            min_tip_sf=Decimal("0.5"),
+        )
+    with pytest.raises(ValueError):
+        erg.check_disassembly_force(estimated_breakaway_force_n=200, required_jack_sf=Decimal("0.5"))
+
+    # E3: sealing_land_protected=False with pry slots fails even when breakaway <= manual_pull_limit
+    assert erg.check_disassembly_force(
+        estimated_breakaway_force_n=100, has_pry_slots=True, sealing_land_protected=False,
+    )["status"] == "FAIL"
+
+    # D1 / P1-5b / O2: pocket_depth=100, tool_overhang=10 without holder_clearance_verified -> INCONCLUSIVE; False -> FAIL
+    r_d1_inc = dfm.check_pocket_tool(pocket_depth_mm=100, corner_radius_mm=4, cutter_dia_mm=6, tool_overhang_mm=10)
+    assert r_d1_inc["status"] == "INCONCLUSIVE"
+    r_d1_fail = dfm.check_pocket_tool(
+        pocket_depth_mm=100, corner_radius_mm=4, cutter_dia_mm=6, tool_overhang_mm=10, holder_clearance_verified=False,
+    )
+    assert r_d1_fail["status"] == "FAIL"
+    r_d1_ok = dfm.check_pocket_tool(
+        pocket_depth_mm=100, corner_radius_mm=4, cutter_dia_mm=6, tool_overhang_mm=10, holder_clearance_verified=True,
+    )
+    assert r_d1_ok["status"] == "PASS"
+    p_d1_cli = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dfm_inspection_check.py"), "pocket-tool",
+         "--pocket-depth", "100", "--corner-radius", "4", "--cutter-dia", "6", "--tool-overhang", "10",
+         "--holder-clearance-verified", "true", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_d1_cli.returncode == 0 and json.loads(p_d1_cli.stdout)["status"] == "PASS"
+
+    # D2 & D3 / O2: one-sided LSL does not invent fake lsl/U TUR; collapsed acceptance_zone is None
+    r_d2 = dfm.check_metrology_guardband(lsl=1000, one_sided=True, u_expanded=10, fail_on_low_tur=False)
+    assert r_d2["tur"] is None and r_d2["tur_status"] == "not_defined"
+    p_d2_cli = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dfm_inspection_check.py"), "metrology-guardband",
+         "--lsl", "101", "--one-sided", "--u-expanded", "0.5", "--reference-span", "4", "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_d2_cli.returncode == 0 and json.loads(p_d2_cli.stdout)["tur"] == 8.0
+    r_d3 = dfm.check_metrology_guardband(lsl=10, usl=Decimal("10.02"), u_expanded=Decimal("0.05"))
+    assert r_d3["status"] == "FAIL" and r_d3["acceptance_zone"] is None
+
+    # C1 / P0-G1 / B3: per-item fields CANNOT mask, weaken, or contradict global top-level operating_modes!
+    r_c1 = cec.check_cots_envelope({
+        "operating_modes": [
+            {"name": "bakeout", "T_max_K": 500, "active_items": ["V1"]},
+            {"name": "normal", "T_max_K": 300},
+        ],
+        "items": [{
+            "id": "V1", "part_number": "VALVE-1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+            "operating": {"T_max_K": 300},
+            "operating_modes": [{"name": "normal", "T_max_K": 300}],
+            "rated": {"T_max_K": 450}, "rated_survival": {"T_max_K": 600},
+        }],
+    }, allow_self_attested=True)
+    assert r_c1["status"] == "FAIL" and "V1" in r_c1["failed_items"]
+    # Relaxing global bakeout T_max_K (500 -> 300) via item.operating_modes raises ValueError
+    with pytest.raises(ValueError, match="cannot relax global mode demand"):
+        cec.check_cots_envelope({
+            "operating_modes": [{"name": "bakeout", "T_max_K": 500}],
+            "items": [{
+                "id": "V1", "part_number": "VALVE-1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+                "operating_modes": [{"name": "bakeout", "T_max_K": 300}],
+                "rated": {"T_max_K": 450},
+            }],
+        }, allow_self_attested=True)
+    # Contradicting active_items via inactive_in_modes raises ValueError
+    with pytest.raises(ValueError, match="contradicting"):
+        cec.check_cots_envelope({
+            "operating_modes": [{"name": "bakeout", "T_max_K": 500, "active_items": ["V1"]}],
+            "items": [{
+                "id": "V1", "part_number": "VALVE-1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+                "inactive_in_modes": ["bakeout"],
+                "rated": {"T_max_K": 450}, "rated_survival": {"T_max_K": 600},
+            }],
+        }, allow_self_attested=True)
+
+    # C2 & C3: string active_items rejected; empty override_environments rejected
+    with pytest.raises(ValueError):
+        cec.check_cots_envelope({
+            "operating_modes": [{"name": "m1", "active_items": "V1", "T_max_K": 300}],
+            "items": [{"id": "V1", "part_number": "P1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_K": 400}}],
+        }, allow_self_attested=True)
+    with pytest.raises(ValueError):
+        cec.check_cots_envelope({
+            "operating_envelope": {"environments": ["vacuum"]},
+            "items": [{"id": "V1", "part_number": "P1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "override_environments": True, "rated": {"environments": ["air"]}}],
+        }, allow_self_attested=True)
+
+    # C4: op_min (90 W) > derated rated_max (100 * 0.8 = 80 W) -> FAIL (both with and without rated P_min_W!)
+    for rated_blk in ({"P_min_W": 0, "P_max_W": 100}, {"P_max_W": 100}):
+        r_c4 = cec.check_cots_envelope({
+            "operating_envelope": {"P_min_W": 90},
+            "items": [{
+                "id": "H1", "part_number": "HTR-1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+                "rated": rated_blk, "derating_factor": {"P_max_W": Decimal("0.8")},
+            }],
+        }, allow_self_attested=True)
+        assert r_c4["status"] == "FAIL"
+
+    # C5: derating_curve checks entire [T_min_C, T_max_C] interval (not only T_max_C!)
+    r_c5 = cec.check_cots_envelope({
+        "operating_envelope": {"T_min_C": 10, "T_max_C": 50, "P_max_W": 50},
+        "items": [{
+            "id": "R1", "part_number": "RES-1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet",
+            "rated": {"T_min_C": 0, "T_max_C": 100, "P_max_W": 100},
+            "derating_curve": {"P_max_W": {"x_param": "T_max_C", "points": [[20, 1], [100, 0]]}},
+        }],
+    }, allow_self_attested=True)
+    assert r_c5["status"] == "INCONCLUSIVE"  # T_min_C=10 < curve knot 20!
+
+    # C6: empty modes_armed=[] fails AND text CLI output prints interlock failure
+    f_c6 = tmp_path / "c6.json"
+    f_c6.write_text(json.dumps({
+        "operating_envelope": {"T_max_K": 300},
+        "items": [{"id": "V1", "part_number": "P1", "verified": True, "datasheet_source": "DS", "source_type": "primary_datasheet", "rated": {"T_max_K": 400}}],
+        "safety_interlocks": [{"id": "TR-1", "function_type": "limit_trip", "modes_armed": []}],
+    }), encoding="utf-8")
+    p_c6 = subprocess.run([sys.executable, str(SCRIPTS / "cots_envelope_check.py"), "--input", str(f_c6), "--allow-self-attested"], capture_output=True, text=True)
+    assert p_c6.returncode == 2 and "SAFETY_INTERLOCKS: FAIL" in p_c6.stdout and "TR-1" in p_c6.stdout
+
+    # S2: typo key "revison" in document_header rejected; empty baseline rejected
+    with pytest.raises(ValueError):
+        ssot.check_ssot_consistency({
+            "document_header": {"doc_id": "D1", "revison": "B"},
+            "cad_parts": [{"part_number": "P1", "qty": 1}],
+            "bom_items": [{"part_number": "P1", "qty": 1}],
+        })
+    with pytest.raises(ValueError):
+        ssot.check_ssot_consistency(
+            {"document_header": {"doc_id": "D1", "revision": "B"}, "cad_parts": [{"part_number": "P1", "qty": 1}], "bom_items": [{"part_number": "P1", "qty": 1}]},
+            baseline={"document_header": {"doc_id": "D1", "revision": "A"}, "cad_parts": [], "bom_items": []},
+        )
+
+    # P0-G2: mass_ledger.unmodeled_discrete_kg=0 CANNOT hide 10 kg of unmodeled BOM mass!
+    r_g2_ssot = ssot.check_ssot_consistency({
+        "document_header": {"doc_id": "D1", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+        "bom_items": [
+            {"part_number": "P1", "qty": 1, "mass_each_kg": 1},
+            {"part_number": "S1", "qty": 1, "mass_each_kg": 10, "cad_status": "unmodeled_discrete"},
+        ],
+        "mass_ledger": {"unmodeled_discrete_kg": 0, "title_block_mass_kg": 1},
+    })
+    assert r_g2_ssot["status"] == "FAIL"
+
+    # S4: routed_lengths normalizes uom (500 mm < 10 m -> FAIL; missing uom -> INCONCLUSIVE)
+    r_s4 = ssot.check_ssot_consistency({
+        "document_header": {"doc_id": "D1", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1}],
+        "bom_items": [
+            {"part_number": "P1", "qty": 1},
+            {"part_number": "CBL-1", "qty": 500, "uom": "mm", "cad_status": "bulk_consumable"},
+        ],
+        "routed_lengths": [{"part_number": "CBL-1", "routed_length_m": 10}],
+    })
+    assert r_s4["status"] == "FAIL"
+
+    # P1-6: baseline catches uom & standard_ref changes on unchanged PN
+    b_base = {
+        "document_header": {"doc_id": "D1", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1}],
+        "bom_items": [
+            {"part_number": "P1", "qty": 1, "standard_ref": "ISO 4762:2004"},
+            {"part_number": "W1", "qty": 2, "uom": "mm", "cad_status": "bulk_consumable"},
+        ],
+    }
+    b_next = {
+        "document_header": {"doc_id": "D1", "revision": "B"},
+        "cad_parts": [{"part_number": "P1", "qty": 1}],
+        "bom_items": [
+            {"part_number": "P1", "qty": 1, "standard_ref": "ISO 4762:2022"},
+            {"part_number": "W1", "qty": 2, "uom": "m", "cad_status": "bulk_consumable"},
+        ],
+    }
+    r_p16 = ssot.check_ssot_consistency(b_next, baseline=b_base)
+    assert r_p16["status"] == "FAIL" and len(r_p16["discrepancies"]["fff_baseline_delta"]) == 2
+
+    # S6: standards registry rejects unknown keys and enforces allowed_materials + min/max size aliases
+    with pytest.raises(ValueError):
+        ssot.check_ssot_consistency(b_base, standards_registry={"standards": {"ISO 4762:2004": {"bogus_key": 1}}})
+    r_s6 = ssot.check_ssot_consistency(
+        {
+            "document_header": {"doc_id": "D1", "revision": "A"},
+            "cad_parts": [{"part_number": "P1", "qty": 1, "material": "Al 6061"}],
+            "bom_items": [{"part_number": "P1", "qty": 1, "material": "Al 6061", "standard_ref": "DIN 2093", "governing_size_mm": 125}],
+        },
+        standards_registry={"standards": {"DIN 2093": {"status": "active", "allowed_materials": ["51CrV4"], "max_size_mm": 100}}},
+    )
+    assert r_s6["status"] == "FAIL" and len(r_s6["discrepancies"]["standards_registry"]) == 2
+
+    # S1 & S2 / B4: cad_mass_props_sync requires cad_step + step_sha256 + non-null total_mass_kg;
+    # baseline requires non-empty doc_id & revision on both packages (document_header=None fails!).
+    step_f = tmp_path / "same.step"
+    step_f.write_text("ISO-10303-21;\nEND-ISO-10303-21;\n", encoding="utf-8")
+    step_sha = __import__("hashlib").sha256(step_f.read_bytes()).hexdigest()
+
+    mp_null = tmp_path / "mp_null.json"
+    mp_null.write_text(json.dumps({"step_sha256": step_sha, "total_mass_kg": None, "parts": {"P1": {"solid_count": 1}}}), encoding="utf-8")
+    r_s1_null = ssot.check_ssot_consistency({
+        "document_header": {"doc_id": "D1", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+        "bom_items": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+        "source_artifacts": {
+            "cad_step": {"path": step_f.name, "sha256": step_sha},
+            "cad_mass_props": {"path": mp_null.name, "sha256": __import__("hashlib").sha256(mp_null.read_bytes()).hexdigest(), "cad_mass_props_sync": True},
+        },
+    }, base_dir=tmp_path)
+    assert r_s1_null["status"] == "INCONCLUSIVE"
+
+    # B4-S1: cad_mass_props_sync without source_artifacts.cad_step fails closed INCONCLUSIVE
+    mp_nocad = tmp_path / "mp_ok.json"
+    mp_nocad.write_text(json.dumps({"step_sha256": step_sha, "total_mass_kg": 1.0, "parts": {"P1": {"solid_count": 1}}}), encoding="utf-8")
+    r_s1_nocad = ssot.check_ssot_consistency({
+        "document_header": {"doc_id": "D1", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+        "bom_items": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+        "source_artifacts": {
+            "cad_mass_props": {"path": mp_nocad.name, "sha256": __import__("hashlib").sha256(mp_nocad.read_bytes()).hexdigest(), "cad_mass_props_sync": True},
+        },
+    }, base_dir=tmp_path)
+    assert r_s1_nocad["status"] == "INCONCLUSIVE"
+
+    # B4-S2: baseline with document_header=None fails closed (cannot bypass cross-doc or self-baseline!)
+    r_s2_null_hdr = ssot.check_ssot_consistency(
+        {
+            "document_header": {"doc_id": "D1", "revision": "B"},
+            "cad_parts": [{"part_number": "P1", "qty": 1}],
+            "bom_items": [{"part_number": "P1", "qty": 1}],
+        },
+        baseline={"document_header": None, "cad_parts": [], "bom_items": [{"part_number": "UNRELATED", "qty": 1}]},
+    )
+    assert r_s2_null_hdr["status"] == "FAIL"
+
+    r_s1_stale = ssot.check_ssot_consistency(
+        {
+            "document_header": {"doc_id": "D1", "revision": "B"},
+            "cad_parts": [{"part_number": "P2", "qty": 1, "mass_each_kg": 2}],
+            "bom_items": [{"part_number": "P2", "qty": 1, "mass_each_kg": 2}],
+            "source_artifacts": {"cad_step": {"path": step_f.name, "sha256": step_sha}},
+        },
+        baseline={
+            "document_header": {"doc_id": "D1", "revision": "A"},
+            "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+            "bom_items": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1}],
+            "source_artifacts": {"cad_step": {"path": step_f.name, "sha256": step_sha}},
+        },
+        base_dir=tmp_path,
+    )
+    assert r_s1_stale["status"] == "FAIL"
+
+    # S7: malformed CSV decimal -> clean exit 64 JSON SCHEMA_ERROR (zero Python traceback)
+    bad_csv = tmp_path / "bad_bom.csv"
+    bad_csv.write_text("part_number,qty,mass_each_kg\nP1,1,not_a_number\n", encoding="utf-8")
+    ok_pkg = tmp_path / "ok_pkg.json"
+    ok_pkg.write_text(json.dumps({
+        "document_header": {"doc_id": "D1", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0}],
+        "bom_items": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0}],
+    }), encoding="utf-8")
+    p_s7 = subprocess.run(
+        [sys.executable, str(SCRIPTS / "ssot_bom_check.py"), "--input", str(ok_pkg), "--bom-csv", str(bad_csv), "--json"],
+        capture_output=True, text=True,
+    )
+    assert p_s7.returncode == 64 and not p_s7.stderr.strip()
+    d_s7 = json.loads(p_s7.stdout)
+    assert d_s7["error_code"] == "SCHEMA_ERROR" and "mass_each_kg" in d_s7["error"]
+
 
 

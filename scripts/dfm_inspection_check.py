@@ -149,6 +149,7 @@ def check_metrology_guardband(
     usl: Any = None,
     lsl: Any = None,
     one_sided: bool = False,
+    reference_span: Any = None,
     u_expanded: Any = None,
     u_c: Any = None,
     k_factor: Any = 2,
@@ -237,6 +238,8 @@ def check_metrology_guardband(
     accept_hi: Fraction | None = None
     reject_lo: Fraction | None = None
     reject_hi: Fraction | None = None
+    tur: Fraction | None = None
+    tur_status: str = "defined"
 
     if one_sided_dir == "upper":
         assert usl_f is not None
@@ -247,7 +250,14 @@ def check_metrology_guardband(
         collapsed = accept_hi <= 0
     elif one_sided_dir == "lower":
         assert lsl_f is not None
-        tur = lsl_f / u_exp_f
+        if reference_span is not None:
+            ref_sp = _to_fraction(reference_span, "reference_span")
+            if ref_sp <= 0:
+                raise ValueError("reference_span must be > 0")
+            tur = ref_sp / u_exp_f
+        else:
+            tur = None
+            tur_status = "not_defined"
         accept_lo = lsl_f + g
         reject_lo = lsl_f - g
         collapsed = False
@@ -265,11 +275,12 @@ def check_metrology_guardband(
 
     if collapsed:
         statuses.append("FAIL")
+        tur_txt = f"TUR={float(tur):.3g}" if tur is not None else "TUR=not_defined"
         reasons.append(
             f"Guard-banded acceptance zone collapsed (guard band g={float(g):.6g} consumes specification width; "
-            f"TUR={float(tur):.3g})."
+            f"{tur_txt})."
         )
-    elif tur < tur_req:
+    elif tur is not None and tur < tur_req:
         statuses.append("FAIL" if strict_tur else "WARN")
         reasons.append(
             f"TUR = {float(tur):.3g}:1 < minimum {float(tur_req):.3g}:1 (instrument uncertainty too large for tolerance)."
@@ -338,12 +349,17 @@ def check_metrology_guardband(
         "u_expanded": float(u_exp_f),
         "k_factor": float(k_f),
         "guard_band": float(g),
-        "tur": float(tur),
+        "tur": float(tur) if tur is not None else None,
+        "tur_status": tur_status,
         "min_tur": float(tur_req),
-        "acceptance_zone": [
-            float(accept_lo) if accept_lo is not None else None,
-            float(accept_hi) if accept_hi is not None else None,
-        ],
+        "acceptance_zone": (
+            None
+            if collapsed
+            else [
+                float(accept_lo) if accept_lo is not None else None,
+                float(accept_hi) if accept_hi is not None else None,
+            ]
+        ),
         "measured_value": float(meas_f) if meas_f is not None else None,
         "measured_verdict": meas_verdict,
         "reasons": reasons,
@@ -356,17 +372,21 @@ def check_pocket_tool(
     corner_radius_mm: Any,
     cutter_dia_mm: Any,
     tool_overhang_mm: Any = None,
+    holder_clearance_verified: bool | None = None,
     ref_overhang_mm: Any = None,
     ref_cutter_dia_mm: Any = None,
     min_radial_clearance_mm: Any = Fraction(1, 5),
     warn_l_over_d: Any = 4,
     fail_l_over_d: Any = 6,
 ) -> dict[str, Any]:
-    """Check internal pocket corner clearance, endmill L/D, and exact (L/L_ref)^3 * (D_ref/D)^4 deflection ratio."""
+    """Check internal pocket corner clearance, tool reach, endmill L/D, and exact (L/L_ref)^3 * (D_ref/D)^4 deflection ratio."""
     depth = _to_fraction(pocket_depth_mm, "pocket_depth_mm")
     r_corner = _to_fraction(corner_radius_mm, "corner_radius_mm")
     d_cut = _to_fraction(cutter_dia_mm, "cutter_dia_mm")
     overhang = _to_fraction(tool_overhang_mm, "tool_overhang_mm") if tool_overhang_mm is not None else depth
+    h_clr: bool | None = None
+    if holder_clearance_verified is not None:
+        h_clr = _require_bool(holder_clearance_verified, "holder_clearance_verified")
     d_ref = _to_fraction(ref_cutter_dia_mm, "ref_cutter_dia_mm") if ref_cutter_dia_mm is not None else d_cut
     l_ref = _to_fraction(ref_overhang_mm, "ref_overhang_mm") if ref_overhang_mm is not None else 3 * d_ref
     min_clr = _to_fraction(min_radial_clearance_mm, "min_radial_clearance_mm")
@@ -385,6 +405,20 @@ def check_pocket_tool(
 
     statuses: list[str] = ["PASS"]
     reasons: list[str] = []
+
+    if overhang < depth:
+        if h_clr is False:
+            statuses.append("FAIL")
+            reasons.append(
+                f"tool_overhang_mm ({float(overhang):.4g} mm) < pocket_depth_mm ({float(depth):.4g} mm) "
+                "with holder_clearance_verified=false (tool holder/collet cannot reach pocket floor)."
+            )
+        elif h_clr is None:
+            statuses.append("INCONCLUSIVE")
+            reasons.append(
+                f"tool_overhang_mm ({float(overhang):.4g} mm) < pocket_depth_mm ({float(depth):.4g} mm): "
+                "cannot verify cutter reach without holder/collet entry geometry (set holder_clearance_verified or overhang >= depth)."
+            )
 
     if r_corner <= r_cut:
         statuses.append("FAIL")
@@ -414,6 +448,7 @@ def check_pocket_tool(
         "cutter_dia_mm": float(d_cut),
         "radial_clearance_mm": float(rad_clr),
         "tool_overhang_mm": float(overhang),
+        "holder_clearance_verified": h_clr,
         "l_over_d": float(l_over_d),
         "cantilever_deflection_ratio": float(defl_ratio),
         "reasons": reasons,
@@ -640,6 +675,7 @@ def _build_parser() -> _SilentArgParser:
     mg.add_argument("--usl", default=None)
     mg.add_argument("--lsl", default=None)
     mg.add_argument("--one-sided", action="store_true")
+    mg.add_argument("--reference-span", default=None)
     mg.add_argument("--u-expanded", default=None)
     mg.add_argument("--u-c", default=None)
     mg.add_argument("--k-factor", default="2")
@@ -654,6 +690,7 @@ def _build_parser() -> _SilentArgParser:
     pt.add_argument("--corner-radius", required=True)
     pt.add_argument("--cutter-dia", required=True)
     pt.add_argument("--tool-overhang", default=None)
+    pt.add_argument("--holder-clearance-verified", choices=("true", "false"), default=None)
     pt.add_argument("--ref-overhang", default=None)
     pt.add_argument("--ref-cutter-dia", default=None)
     pt.add_argument("--min-radial-clearance", default="0.2")
@@ -726,6 +763,7 @@ def main(argv: list[str] | None = None) -> int:
                 usl=_parse_cli_decimal(ns.usl, "--usl"),
                 lsl=_parse_cli_decimal(ns.lsl, "--lsl"),
                 one_sided=ns.one_sided,
+                reference_span=_parse_cli_decimal(ns.reference_span, "--reference-span"),
                 u_expanded=_parse_cli_decimal(ns.u_expanded, "--u-expanded"),
                 u_c=_parse_cli_decimal(ns.u_c, "--u-c"),
                 k_factor=_parse_cli_decimal(ns.k_factor, "--k-factor"),
@@ -740,6 +778,9 @@ def main(argv: list[str] | None = None) -> int:
                 corner_radius_mm=_parse_cli_decimal(ns.corner_radius, "--corner-radius"),
                 cutter_dia_mm=_parse_cli_decimal(ns.cutter_dia, "--cutter-dia"),
                 tool_overhang_mm=_parse_cli_decimal(ns.tool_overhang, "--tool-overhang"),
+                holder_clearance_verified=(
+                    None if ns.holder_clearance_verified is None else (ns.holder_clearance_verified == "true")
+                ),
                 ref_overhang_mm=_parse_cli_decimal(ns.ref_overhang, "--ref-overhang"),
                 ref_cutter_dia_mm=_parse_cli_decimal(ns.ref_cutter_dia, "--ref-cutter-dia"),
                 min_radial_clearance_mm=_parse_cli_decimal(ns.min_radial_clearance, "--min-radial-clearance"),

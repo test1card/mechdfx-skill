@@ -2,10 +2,12 @@
   "handling": [
     {
       "part_id": "bottom_service_cover",
-      "mass_kg": 2.64541,
+      "mass_kg": 2.644476,
       "install_orientation": "overhead",
       "simultaneous_items": 2,
       "has_guide_feature": false,
+      "guide_engagement_mm": null,
+      "critical_guided_stroke_mm": null,
       "has_lifting_provision": false
     }
   ],
@@ -28,222 +30,137 @@
         62
       ]
     ],
+    "support_plane_z_mm": -28.0,
+    "component_library": {
+      "base_flange": {
+        "mass_kg": 0.375031,
+        "cog_mm": [
+          1.725,
+          -0.0,
+          6.171
+        ]
+      },
+      "bottom_service_cover": {
+        "mass_kg": 2.644476,
+        "cog_mm": [
+          0.0,
+          -0.0,
+          -14.153
+        ]
+      },
+      "outer_shroud": {
+        "mass_kg": 0.352321,
+        "cog_mm": [
+          -0.0,
+          -0.0,
+          55.55
+        ]
+      },
+      "cartridge_carrier": {
+        "mass_kg": 0.816362,
+        "cog_mm": [
+          -0.0,
+          0.0,
+          42.169
+        ]
+      },
+      "seat_ring": {
+        "mass_kg": 0.042045,
+        "cog_mm": [
+          -0.0,
+          0.0,
+          17.0
+        ]
+      },
+      "alignment_ball": {
+        "mass_kg": 0.023971,
+        "cog_mm": [
+          -0.0,
+          0.0,
+          22.0
+        ]
+      },
+      "clamp_bolt_1": {
+        "mass_kg": 0.008138,
+        "cog_mm": [
+          52.0,
+          -0.0,
+          7.909
+        ]
+      },
+      "clamp_bolt_2": {
+        "mass_kg": 0.008138,
+        "cog_mm": [
+          26.0,
+          45.033,
+          7.909
+        ]
+      },
+      "clamp_bolt_3": {
+        "mass_kg": 0.008138,
+        "cog_mm": [
+          -26.0,
+          45.033,
+          7.909
+        ]
+      },
+      "clamp_bolt_4": {
+        "mass_kg": 0.008138,
+        "cog_mm": [
+          -52.0,
+          0.0,
+          7.909
+        ]
+      },
+      "clamp_bolt_5": {
+        "mass_kg": 0.008138,
+        "cog_mm": [
+          -26.0,
+          -45.033,
+          7.909
+        ]
+      },
+      "clamp_bolt_6": {
+        "mass_kg": 0.008138,
+        "cog_mm": [
+          26.0,
+          -45.033,
+          7.909
+        ]
+      }
+    },
     "states": [
       {
         "name": "assembled",
         "components": [
-          {
-            "name": "base_flange",
-            "mass_kg": 0.375031,
-            "cog_mm": [
-              1.725,
-              -0.0,
-              6.171
-            ]
-          },
-          {
-            "name": "bottom_service_cover",
-            "mass_kg": 2.64541,
-            "cog_mm": [
-              0.0,
-              -0.0,
-              -14.152
-            ]
-          },
-          {
-            "name": "outer_shroud",
-            "mass_kg": 0.352321,
-            "cog_mm": [
-              -0.0,
-              -0.0,
-              55.55
-            ]
-          },
-          {
-            "name": "cartridge_carrier",
-            "mass_kg": 0.816362,
-            "cog_mm": [
-              -0.0,
-              0.0,
-              42.169
-            ]
-          },
-          {
-            "name": "seat_ring",
-            "mass_kg": 0.044265,
-            "cog_mm": [
-              -0.0,
-              -0.0,
-              17.0
-            ]
-          },
-          {
-            "name": "alignment_ball",
-            "mass_kg": 0.023971,
-            "cog_mm": [
-              -0.0,
-              0.0,
-              22.0
-            ]
-          },
-          {
-            "name": "clamp_bolt_1",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              52.0,
-              -0.0,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_2",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              26.0,
-              45.033,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_3",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              -26.0,
-              45.033,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_4",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              -52.0,
-              0.0,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_5",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              -26.0,
-              -45.033,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_6",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              26.0,
-              -45.033,
-              7.909
-            ]
-          }
+          "base_flange",
+          "bottom_service_cover",
+          "outer_shroud",
+          "cartridge_carrier",
+          "seat_ring",
+          "alignment_ball",
+          "clamp_bolt_1",
+          "clamp_bolt_2",
+          "clamp_bolt_3",
+          "clamp_bolt_4",
+          "clamp_bolt_5",
+          "clamp_bolt_6"
         ]
       },
       {
         "name": "shroud_removed",
         "components": [
-          {
-            "name": "base_flange",
-            "mass_kg": 0.375031,
-            "cog_mm": [
-              1.725,
-              -0.0,
-              6.171
-            ]
-          },
-          {
-            "name": "bottom_service_cover",
-            "mass_kg": 2.64541,
-            "cog_mm": [
-              0.0,
-              -0.0,
-              -14.152
-            ]
-          },
-          {
-            "name": "cartridge_carrier",
-            "mass_kg": 0.816362,
-            "cog_mm": [
-              -0.0,
-              0.0,
-              42.169
-            ]
-          },
-          {
-            "name": "seat_ring",
-            "mass_kg": 0.044265,
-            "cog_mm": [
-              -0.0,
-              -0.0,
-              17.0
-            ]
-          },
-          {
-            "name": "alignment_ball",
-            "mass_kg": 0.023971,
-            "cog_mm": [
-              -0.0,
-              0.0,
-              22.0
-            ]
-          },
-          {
-            "name": "clamp_bolt_1",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              52.0,
-              -0.0,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_2",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              26.0,
-              45.033,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_3",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              -26.0,
-              45.033,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_4",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              -52.0,
-              0.0,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_5",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              -26.0,
-              -45.033,
-              7.909
-            ]
-          },
-          {
-            "name": "clamp_bolt_6",
-            "mass_kg": 0.008138,
-            "cog_mm": [
-              26.0,
-              -45.033,
-              7.909
-            ]
-          }
+          "base_flange",
+          "bottom_service_cover",
+          "cartridge_carrier",
+          "seat_ring",
+          "alignment_ball",
+          "clamp_bolt_1",
+          "clamp_bolt_2",
+          "clamp_bolt_3",
+          "clamp_bolt_4",
+          "clamp_bolt_5",
+          "clamp_bolt_6"
         ]
       }
     ]
@@ -252,7 +169,8 @@
     {
       "joint_id": "main_oring_flange",
       "estimated_breakaway_force_n": 320,
-      "has_jack_screws": false
+      "has_jack_screws": false,
+      "sealing_land_protected": false
     }
   ]
 }

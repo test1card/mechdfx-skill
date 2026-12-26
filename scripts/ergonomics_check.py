@@ -241,7 +241,12 @@ def check_part_handling(
     else:
         lift_class = "mechanical_or_two_person_required"
 
-    lift_relied_on = (mass > lim_max) or (prec and mass > lim_del) or (is_overhead and mass > lim_oh_fail)
+    lift_relied_on = (
+        (mass > lim_max)
+        or (prec and mass > lim_del)
+        or (is_overhead and mass > lim_oh_warn)
+        or (mass > lim_carry)
+    )
     if is_overhead and mass > lim_oh_fail and not lift:
         statuses.append("FAIL")
         reasons.append(
@@ -277,8 +282,27 @@ def check_part_handling(
     if lift and (lift_relied_on or wll_val is not None or lifting_provision_type is not None):
         pt_count = lifting_point_count if lifting_point_count is not None else 1
         req_cap = wll_fac * mass
+        # Always enforce geometric/angle rules for fixed eyebolts even when WLL is omitted (closes E1)
+        if lifting_provision_type == "eyebolt_fixed":
+            if pt_count == 1 and angle > 0:
+                statuses.append("FAIL")
+                reasons.append(
+                    f"Single fixed collar eyebolt (ISO 3266) is axial-only (0 deg); sling_angle_deg={float(angle):.3g} prohibited."
+                )
+            elif angle > 45:
+                statuses.append("FAIL")
+                reasons.append(
+                    f"Fixed collar eyebolt (ISO 3266) sling_angle_deg={float(angle):.3g} > 45 deg prohibited."
+                )
+
         if lifting_provision_type == "two_person_handle":
-            if mass > two_cap:
+            if is_overhead and mass > lim_oh_warn:
+                statuses.append("INCONCLUSIVE")
+                reasons.append(
+                    f"Overhead/inverted install at {float(mass):.3g} kg with two_person_handle requires "
+                    "dedicated fixture/stand or task-specific ergonomic sign-off."
+                )
+            elif mass > two_cap:
                 statuses.append("FAIL")
                 reasons.append(
                     f"Mass {float(mass):.3g} kg exceeds two-person handle cap ({float(two_cap):.3g} kg); "
@@ -305,17 +329,7 @@ def check_part_handling(
                     f"Fixture/stand rated capacity {float(wll_val):.3g} kg < required {float(req_cap):.3g} kg."
                 )
         elif lifting_provision_type == "eyebolt_fixed":
-            if pt_count == 1 and angle > 0:
-                statuses.append("FAIL")
-                reasons.append(
-                    f"Single fixed collar eyebolt (ISO 3266) is axial-only (0 deg); sling_angle_deg={float(angle):.3g} prohibited."
-                )
-            elif angle > 45:
-                statuses.append("FAIL")
-                reasons.append(
-                    f"Fixed collar eyebolt (ISO 3266) sling_angle_deg={float(angle):.3g} > 45 deg prohibited."
-                )
-            else:
+            if not (pt_count == 1 and angle > 0) and angle <= 45:
                 if pt_count >= 2 and angle > 0:
                     eff_wll = Fraction(14, 10) * wll_val
                 else:
@@ -602,8 +616,8 @@ def check_cog_stability(
     tilt_deg = _to_fraction(min_tilt_angle_deg, "min_tilt_angle_deg")
     default_z_sup = _to_fraction(support_plane_z_mm, "support_plane_z_mm")
     warn_frac = _to_fraction(warn_margin_fraction, "warn_margin_fraction")
-    if min_margin < 0 or tip_sf_req <= 0 or warn_frac < 0:
-        raise ValueError("min_margin_mm >= 0, min_tip_sf > 0, warn_margin_fraction >= 0")
+    if min_margin < 0 or tip_sf_req < 1 or warn_frac < 0:
+        raise ValueError("Require min_margin_mm >= 0, min_tip_sf >= 1 (equilibrium threshold), warn_margin_fraction >= 0")
     if not (0 <= tilt_deg < 90):
         raise ValueError("min_tilt_angle_deg must satisfy 0 <= angle < 90")
 
@@ -842,8 +856,8 @@ def check_disassembly_force(
     f_man = _to_fraction(manual_pull_limit_n, "manual_pull_limit_n")
     sf_req = _to_fraction(required_jack_sf, "required_jack_sf")
     aid_cap = _to_fraction(aid_capacity_n, "aid_capacity_n") if aid_capacity_n is not None else None
-    if f_break < 0 or f_man <= 0 or sf_req <= 0:
-        raise ValueError("estimated_breakaway_force_n >= 0, manual_pull_limit_n > 0, required_jack_sf > 0")
+    if f_break < 0 or f_man <= 0 or sf_req < 1:
+        raise ValueError("Require estimated_breakaway_force_n >= 0, manual_pull_limit_n > 0, required_jack_sf >= 1")
     if aid_cap is not None and aid_cap <= 0:
         raise ValueError("aid_capacity_n must be > 0")
 
@@ -860,7 +874,7 @@ def check_disassembly_force(
             f"pull screening limit {float(f_man):.1f} N with no jack screws, pry slots, or puller threads."
         )
 
-    if seal_prot is False and has_aid and f_break > f_man:
+    if seal_prot is False and has_aid:
         statuses.append("FAIL")
         reasons.append(
             f"Joint '{joint_id}': sealing_land_protected=false — separation aid bears on sealing/precision face."

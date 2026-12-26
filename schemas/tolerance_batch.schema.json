@@ -264,7 +264,22 @@
               "bolt_dia_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
               "radial_eccentricity_mm": { "type": ["number", "null"], "minimum": 0 },
               "chamfer_allowance_mm": { "type": "number", "minimum": 0 },
-              "stack_arrangement": { "type": ["string", "null"] },
+              "stack_arrangement": {
+                "oneOf": [
+                  {
+                    "enum": [
+                      "head_on_washer_on_spring",
+                      "head_on_spring",
+                      "inner_to_hole",
+                      "outer_to_hole",
+                      "<<>>",
+                      "<>",
+                      ">>"
+                    ]
+                  },
+                  { "type": "null" }
+                ]
+              },
               "allowable_surface_pressure_mpa": { "type": ["number", "null"], "exclusiveMinimum": 0 }
             }
           },

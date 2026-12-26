@@ -2,7 +2,7 @@
 """Generate NDA-free, physically consistent parametric bolted flanged housing STEP + audit JSON fixtures.
 
 Every mass, 3D center of gravity, part count, fastener count (6 ISO 4762 M6x20 SHCS with true
-20 mm under-head length engaging 8 mm into 12 mm blind M6 tap holes in bottom_service_cover),
+20 mm under-head length engaging 8 mm into 13 mm blind M6 tap holes in bottom_service_cover),
 O-ring face groove (4.80 x 2.70 mm), Rev B chamfered asymmetric guide studs, and Rev B M6
 jack-screw tapped holes are physically modeled in the 3D STEP solids. Drawing tolerances and
 load inputs are derived transparently alongside the solid dimensions.
@@ -46,19 +46,19 @@ RHO = {
 
 # Shared parametric dimensions (mm)
 FLANGE_R_OUT = 62.0
-FLANGE_H = 12.0           # 12 mm base flange + 8 mm thread engagement in cover = 20.0 mm ISO 4762 M6x20 shank!
-FLANGE_BORE_R = 14.0      # Nominal D_in = 28.0 mm (+/- 0.25 mm -> R_bore_max = 14.25 mm)
-FLANGE_BORE_TOL = 0.25
+FLANGE_H = 12.0           # 12.0 +/- 0.2 mm base flange + 8 mm nominal thread engagement in cover = 20.0 mm ISO 4762 M6x20 shank
+FLANGE_BORE_R = 14.0      # Nominal Ø28.0 +/- 0.25 mm (DIAMETRAL tol -> radial +/- 0.125 mm -> R_bore_max = 14.125 mm)
+FLANGE_BORE_DIA_TOL = 0.25
 BOLT_CIRCLE_R = 52.0
 BOLT_ANGLES_DEG = [0, 60, 120, 180, 240, 300]
 COVER_H = 28.0            # SS 304 bottom service cover (~2.5 kg > 2.0 kg third-hand threshold)
 TAP_DRILL_R = 2.5         # M6x1.0 standard 5.0 mm tap drill
-TAP_DRILL_DEPTH = 12.0    # 12.0 mm cylindrical depth -> 8.0 mm full thread + 4.0 mm runout, 16 mm remaining wall
-ORING_R_IN = 36.0         # Machined static face O-ring groove on cover top face (width=4.80, depth=2.70)
+TAP_DRILL_DEPTH = 13.0    # 13.0 +/- 0.2 mm cylindrical depth (min 12.8 - 4.0 runout/chip = 8.8 mm >= 8.4 mm max bolt penetration)
+ORING_R_IN = 36.0         # Machined static face O-ring groove on cover top face (R = 36.0..40.80 mm, depth = 2.70 mm)
 ORING_WIDTH_NOM = 4.80
 ORING_DEPTH_NOM = 2.70
 GUIDE_STUD_ANGLES_DEG = [30.0, 200.0]   # Asymmetric poka-yoke pair
-GUIDE_STUD_CIRCLE_R = 44.0
+GUIDE_STUD_CIRCLE_R = 47.0              # Hole inner wall at R = 47.0 - 3.4 = 43.60 mm -> +2.80 mm solid wall outside O-ring groove (R_out = 40.80 mm)!
 JACK_SCREW_ANGLES_DEG = [90.0, 270.0]   # Between bolt pairs (60/120 and 240/300)
 
 
@@ -110,7 +110,7 @@ def _build_revision(rev: str) -> tuple[list[tuple[str, Any, str, str]], dict[str
     ).cut(Part.makeCylinder(ORING_R_IN, ORING_DEPTH_NOM, FC.Vector(0, 0, -ORING_DEPTH_NOM)))
     cover = cover.cut(oring_groove)
 
-    # 6 blind M6 tap-drill holes (R=2.5, depth=12 mm from Z=-12..0) receiving 8 mm of the 20 mm M6x20 bolts
+    # 6 blind M6 tap-drill holes (R=2.5, depth=13 mm from Z=-13..0) receiving 8 mm of the 20 mm M6x20 bolts
     for ang_deg in BOLT_ANGLES_DEG:
         a = math.radians(ang_deg)
         bx, by = BOLT_CIRCLE_R * math.cos(a), BOLT_CIRCLE_R * math.sin(a)
@@ -150,15 +150,17 @@ def _build_revision(rev: str) -> tuple[list[tuple[str, Any, str, str]], dict[str
     )
     carrier = carrier.fuse(collar)
 
-    # 5. Seat ring (Z = 12..22), rests on base_flange annular shoulder around R_bore = 14.0 mm
-    # Tolerance derivation:
-    #   base_flange bore = 28.0 +/- 0.25 mm (R_bore_max = 14.25 mm)
-    #   Rev B seat_ring OD = 35.0 +/- 0.25 mm (R_out_min = 17.25 mm) -> t_min = 17.25 - 14.25 = 3.00 mm exact!
-    #   Rev A seat_ring OD = 32.2 +/- 0.25 mm (R_out_min = 15.85 mm) -> t_min = 15.85 - 14.25 = 1.60 mm exact!
-    seat_r_out = 17.5 if is_rev_b else 16.1
+    # 5. Seat ring (Z = 12..22), rests on base_flange annular shoulder around Ø28.0 +/- 0.25 mm bore
+    # Exact diametral-to-radial tolerance derivation (1/2 of diametral tolerance applies per radial side):
+    #   base_flange bore = Ø28.0 +/- 0.25 mm -> R_bore_max = 14.0 + 0.125 = 14.125 mm (D_inner_max = 28.25 mm)
+    #   Rev B seat_ring OD = Ø34.5 +/- 0.25 mm -> R_out_min = 17.25 - 0.125 = 17.125 mm -> t_min = 3.00 mm exact!
+    #   Rev A seat_ring OD = Ø31.7 +/- 0.25 mm -> R_out_min = 15.85 - 0.125 = 15.725 mm -> t_min = 1.60 mm exact!
+    seat_r_out = 17.25 if is_rev_b else 15.85
     seat_r_in = 6.5 if is_rev_b else 10.0
-    seat_od_tol = 0.25
-    t_min_derived = round((seat_r_out - seat_od_tol) - (FLANGE_BORE_R + FLANGE_BORE_TOL), 6)
+    seat_od_dia_tol = 0.25
+    r_bore_max = FLANGE_BORE_R + (FLANGE_BORE_DIA_TOL / 2.0)
+    r_seat_out_min = seat_r_out - (seat_od_dia_tol / 2.0)
+    t_min_derived = round(r_seat_out_min - r_bore_max, 6)
     seat_ring = Part.makeCylinder(seat_r_out, 10.0, FC.Vector(0, 0, FLANGE_H)).cut(
         Part.makeCylinder(seat_r_in, 10.0, FC.Vector(0, 0, FLANGE_H))
     )
@@ -184,7 +186,7 @@ def _build_revision(rev: str) -> tuple[list[tuple[str, Any, str, str]], dict[str
         parts.append((f"clamp_bolt_{idx}", _make_iso4762_m6x20_bolt(bx, by, FLANGE_H), "SHCS-M6x20", "Alloy Steel 10.9"))
 
     meta = {
-        "seat_shoulder_d_inner_mm": round(2.0 * (FLANGE_BORE_R + FLANGE_BORE_TOL), 6),  # 28.5 mm worst-case max bore
+        "seat_shoulder_d_inner_mm": round(2.0 * r_bore_max, 6),  # 28.25 mm worst-case max bore (Ø28.0 +/- 0.25 mm)
         "seat_shoulder_t_min_mm": t_min_derived,
         "seat_chamfer_in_mm": 0.5 if is_rev_b else 0.8,
         "seat_chamfer_out_mm": 0.5 if is_rev_b else 0.8,
@@ -260,13 +262,18 @@ def _emit_revision_artifacts(rev: str) -> None:
                 "id": "cover_m6_blind_tap",
                 "type": "blind_tap",
                 "part_thickness_min_mm": 27.8,
-                "drill_depth_max_mm": 12.2,
+                "drill_depth_min_mm": 12.8,
+                "drill_depth_max_mm": 13.2,
                 "nominal_dia_mm": 6.0,
                 "tap_drill_dia_mm": 5.0,
                 "pitch_mm": 1.0,
                 "tap_chamfer_form": "C",
                 "chip_clearance_mm": 1.0,
-                "thread_engagement_min_mm": 8.0,
+                "bolt_length_min_mm": 19.8,
+                "bolt_length_max_mm": 20.2,
+                "clamped_stack_min_mm": 11.8,
+                "clamped_stack_max_mm": 12.2,
+                "thread_engagement_min_mm": 7.6,
                 "min_engagement_factor": 1.0,
                 "sealed_or_vacuum": False,
                 "vented": False,
@@ -289,12 +296,13 @@ def _emit_revision_artifacts(rev: str) -> None:
     }
     _write_json(OUT_DIR / f"rev_{rev}_tolerance.json", tol_data)
 
-    # 2. Ergonomics (masses and 3D CoGs computed directly from STEP solids)
-    all_comps = [
-        {"name": lbl, "mass_kg": info["mass_kg"], "cog_mm": info["cog_mm"]}
+    # 2. Ergonomics (masses and 3D CoGs computed directly from STEP solids; explicit support_plane_z_mm & component_library)
+    comp_lib = {
+        lbl: {"mass_kg": info["mass_kg"], "cog_mm": info["cog_mm"]}
         for lbl, info in part_metrics.items()
-    ]
-    shroud_removed_comps = [c for c in all_comps if c["name"] != "outer_shroud"]
+    }
+    all_names = list(part_metrics.keys())
+    shroud_removed_names = [lbl for lbl in all_names if lbl != "outer_shroud"]
     cover_mass = part_metrics["bottom_service_cover"]["mass_kg"]
 
     erg_data = {
@@ -305,14 +313,18 @@ def _emit_revision_artifacts(rev: str) -> None:
                 "install_orientation": "overhead",
                 "simultaneous_items": 2,
                 "has_guide_feature": is_rev_b,
+                "guide_engagement_mm": 23.0 if is_rev_b else None,
+                "critical_guided_stroke_mm": 10.0 if is_rev_b else None,
                 "has_lifting_provision": False,
             }
         ],
         "cog_stability": {
             "support_polygon_mm": [[-62, -62], [62, -62], [62, 62], [-62, 62]],
+            "support_plane_z_mm": -COVER_H,
+            "component_library": comp_lib,
             "states": [
-                {"name": "assembled", "components": all_comps},
-                {"name": "shroud_removed", "components": shroud_removed_comps},
+                {"name": "assembled", "components": all_names},
+                {"name": "shroud_removed", "components": shroud_removed_names},
             ],
         },
         "disassembly": [
@@ -320,6 +332,7 @@ def _emit_revision_artifacts(rev: str) -> None:
                 "joint_id": "main_oring_flange",
                 "estimated_breakaway_force_n": 320,
                 "has_jack_screws": is_rev_b,
+                "sealing_land_protected": is_rev_b,
                 **(
                     {"jack_screw_count": 2, "jack_screw_capacity_n_each": 500}
                     if is_rev_b
@@ -330,16 +343,40 @@ def _emit_revision_artifacts(rev: str) -> None:
     }
     _write_json(OUT_DIR / f"rev_{rev}_ergonomics.json", erg_data)
 
-    # 3. COTS envelope (Rev B pins a real local datasheet sidecar + SHA-256 + quote)
+    # 2b. Gate 5 DFM & Metrology inspection (bore TUR + stock cleanup allowance)
+    dfm_data = {
+        "checks": [
+            {
+                "id": "seat_bore_tur",
+                "type": "metrology_guardband",
+                "lsl": 27.75,
+                "usl": 28.25,
+                "u_expanded": 0.025 if is_rev_b else 0.10,
+                "fail_on_low_tur": True,
+            },
+            {
+                "id": "flange_plate_stock",
+                "type": "stock_allowance",
+                "raw_stock_nom_mm": 15.0 if is_rev_b else 12.0,
+                "stock_minus_tol_mm": 0.5,
+                "finished_max_mm": 12.2,
+                "machined_sides": 2,
+                "min_skim_per_side_mm": 0.5,
+            },
+        ]
+    }
+    _write_json(OUT_DIR / f"rev_{rev}_dfm.json", dfm_data)
+
+    # 3. COTS envelope (Rev B pins synthetic training datasheet sidecars + SHA-256 + quote)
     cots_item: dict[str, Any] = {
         "id": "SENS-T1",
         "part_number": meta["rtd_pn"],
         "verified": True,
         "source_type": "primary_datasheet",
         "datasheet_source": (
-            "Generic Wide-Range RTD Datasheet Rev 4, Table 1"
+            "Synthetic Training Fixture — Generic Wide-Range RTD Datasheet Rev 4, Table 1"
             if is_rev_b
-            else "Generic RTD Datasheet Rev 2, Table 1"
+            else "Synthetic Training Fixture — Generic RTD Datasheet Rev 2, Table 1"
         ),
         "rated": {
             "T_min_K": 200.0 if is_rev_b else 253.15,
@@ -353,6 +390,7 @@ def _emit_revision_artifacts(rev: str) -> None:
         ds_name = "rtd_wide_100_datasheet.txt"
         ds_path = OUT_DIR / ds_name
         ds_path.write_text(
+            "[SYNTHETIC EXAMPLE FIXTURE — NOT A REAL MANUFACTURER PDF]\n"
             "Generic Wide-Range RTD Datasheet — Rev 4\n"
             "Part Number: RTD-WIDE-100\n"
             "Table 1 — Environmental & Operating Ratings\n"
@@ -377,9 +415,10 @@ def _emit_revision_artifacts(rev: str) -> None:
     }
     _write_json(OUT_DIR / f"rev_{rev}_cots.json", cots_data)
 
-    # 4. SSOT reconciliation (with FFF P/Ns, unmodeled_discrete RTD, bulk AR threadlocker & document_header)
+    # 4. SSOT reconciliation (with FFF P/Ns, unmodeled_discrete RTD & O-ring, bulk AR threadlocker & document_header)
     cad_parts = list(by_pn.values())
     rtd_mass = 0.018
+    oring_mass = 0.004
     bom_items = []
     drawing_callouts = []
     for bl_idx, row in enumerate(cad_parts, start=1):
@@ -417,7 +456,24 @@ def _emit_revision_artifacts(rev: str) -> None:
         "material": rtd_mat,
     })
 
-    tlk_balloon = str(len(cad_parts) + 2)
+    oring_balloon = str(len(cad_parts) + 2)
+    oring_mat = "FKM 75 Shore A (AS568-234)"
+    bom_items.append({
+        "part_number": "ORING-AS568-234",
+        "balloon": oring_balloon,
+        "qty": 1,
+        "mass_each_kg": oring_mass,
+        "material": oring_mat,
+        "cad_status": "unmodeled_discrete",
+    })
+    drawing_callouts.append({
+        "balloon": oring_balloon,
+        "part_number": "ORING-AS568-234",
+        "qty": 1,
+        "material": oring_mat,
+    })
+
+    tlk_balloon = str(len(cad_parts) + 3)
     tlk_mat = "Medium-Strength Methacrylate Threadlocker"
     bom_items.append({
         "part_number": "TLK-MED-243",
@@ -515,16 +571,23 @@ def main() -> None:
             *bolt_steps,
         ],
         "tool_checks": [
-            {
-                "id": "clamp_bolt_1_hex_socket",
-                "kind": "cylinder",
-                "stage_after_part": "clamp_bolt_6",
-                "origin_mm": [BOLT_CIRCLE_R, 0.0, FLANGE_H + 6.0],
-                "axis": [0, 0, 1],
-                "radius_mm": 7.0,
-                "length_mm": 60.0,
-                "ignore_parts": ["clamp_bolt_1"],
-            },
+            *[
+                {
+                    "id": f"clamp_bolt_{idx}_hex_socket",
+                    "kind": "cylinder",
+                    "stage_after_part": "clamp_bolt_6",
+                    "origin_mm": [
+                        round(BOLT_CIRCLE_R * math.cos(math.radians(ang_deg)), 4),
+                        round(BOLT_CIRCLE_R * math.sin(math.radians(ang_deg)), 4),
+                        FLANGE_H + 6.0,
+                    ],
+                    "axis": [0, 0, 1],
+                    "radius_mm": 7.0,
+                    "length_mm": 60.0,
+                    "ignore_parts": [f"clamp_bolt_{idx}"],
+                }
+                for idx, ang_deg in enumerate(BOLT_ANGLES_DEG, start=1)
+            ],
             {
                 "id": "clamp_bolt_1_wrench_60deg",
                 "kind": "wrench_arc",
@@ -552,6 +615,8 @@ def main() -> None:
                 "supported_by": [f"clamp_bolt_{i}" for i in range(1, 7)],
                 "contact_tol_mm": 0.05,
                 "drop_axis": [0, 0, -1],
+                "bearing_mechanism": "threaded_fastener",
+                "verification_ref": "rev_b_tolerance.json#cover_m6_blind_tap",
             },
         ],
         "clearance_profiles": [

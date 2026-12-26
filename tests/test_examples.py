@@ -37,6 +37,8 @@ def test_examples_index_and_files_exist():
         "rev_b_tolerance.json",
         "rev_a_ergonomics.json",
         "rev_b_ergonomics.json",
+        "rev_a_dfm.json",
+        "rev_b_dfm.json",
         "rev_a_cots.json",
         "rev_b_cots.json",
         "rtd_wide_100_datasheet.txt",
@@ -61,6 +63,7 @@ def test_example_cross_artifact_ssot_consistency_and_fff_pns():
         assert bom_by_pn[expected_rtd]["requires_designator"] is True
         assert bom_by_pn["TLK-MED-243"]["cad_status"] == "bulk_consumable"
         assert bom_by_pn["TLK-MED-243"]["qty"] == "AR"
+        assert bom_by_pn["ORING-AS568-234"]["cad_status"] == "unmodeled_discrete"
         assert ssot["assembly_torques"][0]["lube_or_locker_pn"] == "TLK-MED-243"
         assert ssot["document_header"]["designation_standard"] == "ASME Y14.44"
         for prefix in ("FLG-BASE", "COV-BOT", "SHD-OUT", "CAR-INN", "SEAT-RNG"):
@@ -68,7 +71,11 @@ def test_example_cross_artifact_ssot_consistency_and_fff_pns():
         assert "BALL-D18" in bom_by_pn and "SHCS-M6x20" in bom_by_pn
 
         cad_mass = sum(p["qty"] * p["mass_each_kg"] for p in ssot["cad_parts"])
-        erg_mass = sum(c["mass_kg"] for c in erg["cog_stability"]["states"][0]["components"])
+        lib = erg["cog_stability"]["component_library"]
+        erg_mass = sum(
+            (lib[c]["mass_kg"] if isinstance(c, str) else c["mass_kg"])
+            for c in erg["cog_stability"]["states"][0]["components"]
+        )
         assert abs(cad_mass - erg_mass) < 1e-4
 
 
@@ -81,6 +88,10 @@ def test_rev_a_fails_all_four_stdlib_gates():
     rc, erg = _run_json("ergonomics_check.py", ["--input", str(EX_DIR / "rev_a_ergonomics.json")])
     assert rc == 2 and erg["status"] == "FAIL"
 
+    rc, dfm = _run_json("dfm_inspection_check.py", ["--input", str(EX_DIR / "rev_a_dfm.json")])
+    assert rc == 2 and dfm["status"] == "FAIL"
+    assert {r["id"] for r in dfm["results"] if r["status"] == "FAIL"} == {"seat_bore_tur", "flange_plate_stock"}
+
     rc, cots = _run_json("cots_envelope_check.py", ["--input", str(EX_DIR / "rev_a_cots.json")])
     assert rc == 2 and cots["status"] == "FAIL" and cots["failed_items"] == ["SENS-T1"]
 
@@ -92,6 +103,7 @@ def test_rev_b_passes_all_four_stdlib_gates_and_fff_baseline():
     for script, args in (
         ("tolerance_bearing_check.py", ["--input", str(EX_DIR / "rev_b_tolerance.json")]),
         ("ergonomics_check.py", ["--input", str(EX_DIR / "rev_b_ergonomics.json")]),
+        ("dfm_inspection_check.py", ["--input", str(EX_DIR / "rev_b_dfm.json")]),
         ("cots_envelope_check.py", ["--input", str(EX_DIR / "rev_b_cots.json"), "--require-evidence-files"]),
     ):
         rc, payload = _run_json(script, args)
@@ -134,7 +146,8 @@ def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
     assert rc_a == 2 and a["status"] == "FAIL"
     assert a["static_collisions"]["status"] == "PASS"
     assert a["trajectory_sweep"][4]["status"] == "FAIL"  # cartridge_carrier blocked
-    assert a["tool_checks"][1]["status"] == "FAIL"  # 60 deg finite-width wrench blocked
+    wrench_a = [tc for tc in a["tool_checks"] if tc["id"] == "clamp_bolt_1_wrench_60deg"][0]
+    assert wrench_a["status"] == "FAIL"  # 60 deg finite-width wrench blocked
     ball_a = [s for s in a["support_checks"] if s["part"] == "alignment_ball"][0]
     assert ball_a["status"] == "FAIL" and ball_a["drop_blocked"] is False
     assert a["clearance_profiles"][0]["status"] == "FAIL"
@@ -143,6 +156,7 @@ def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
 
     rc_b, b = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", plan])
     assert rc_b == 0 and b["status"] == "PASS"
+    assert len(b["tool_checks"]) == 7 and all(tc["status"] == "PASS" for tc in b["tool_checks"])
     assert b["bop_warning_count"] == 0
     assert "seat_ring" in b["support_graph"]["grounded_parts"]
     assert "alignment_ball" in b["support_graph"]["grounded_parts"]
@@ -167,3 +181,28 @@ def test_rev_a_and_rev_b_step_cad_audit(tmp_path):
     p25_zero.write_text(json.dumps(plan_25), encoding="utf-8")
     rc_25_p, b25_p = _run_json("cad_dfa_audit.py", ["--step", str(EX_DIR / "rev_b_fixed.step"), "--plan", str(p25_zero)])
     assert rc_25_p == 0 and b25_p["clearance_profiles"][0]["status"] == "PASS"
+
+
+def test_rev_b_oring_groove_wall_continuous_at_guide_stud_angles():
+    """Witness probe confirming Rev B O-ring outer groove wall (R=40.80 mm) is unbroken at guide-stud angles."""
+    import math
+
+    backend = cda.load_occt_backend("auto")
+    if backend is None:
+        return
+    parts = backend.load_step(EX_DIR / "rev_b_fixed.step")
+    cover = parts["bottom_service_cover"]
+    # Outer wall of O-ring groove spans R = 40.80..43.60 mm over Z = -2.70..0.0 mm (+2.80 mm ligament!)
+    full_cyl_vol = math.pi * (0.20 ** 2) * 2.70
+    for r_probe in (41.20, 43.00):
+        for deg in (0.0, 30.0, 200.0):
+            rad = math.radians(deg)
+            probe = backend.make_cylinder(
+                (r_probe * math.cos(rad), r_probe * math.sin(rad), -2.70),
+                (0.0, 0.0, 1.0),
+                0.20,
+                2.70,
+            )
+            ov = backend.common_volume(cover, probe)
+            assert abs(ov - full_cyl_vol) < 1e-4, (r_probe, deg, ov, full_cyl_vol)
+

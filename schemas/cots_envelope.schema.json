@@ -160,6 +160,13 @@
             "items": { "type": "string", "minLength": 1 }
           },
           "startup_permissive": { "type": ["string", "null"] }
+        },
+        "if": {
+          "properties": { "function_type": { "const": "estop" } },
+          "required": ["function_type"]
+        },
+        "then": {
+          "required": ["stop_category"]
         }
       }
     }

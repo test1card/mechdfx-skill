@@ -191,6 +191,106 @@
       ]
     },
     {
+      "id": "clamp_bolt_2_hex_socket",
+      "kind": "cylinder",
+      "stage_after_part": "clamp_bolt_6",
+      "origin_mm": [
+        26.0,
+        45.0333,
+        18.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "radius_mm": 7.0,
+      "length_mm": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_2"
+      ]
+    },
+    {
+      "id": "clamp_bolt_3_hex_socket",
+      "kind": "cylinder",
+      "stage_after_part": "clamp_bolt_6",
+      "origin_mm": [
+        -26.0,
+        45.0333,
+        18.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "radius_mm": 7.0,
+      "length_mm": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_3"
+      ]
+    },
+    {
+      "id": "clamp_bolt_4_hex_socket",
+      "kind": "cylinder",
+      "stage_after_part": "clamp_bolt_6",
+      "origin_mm": [
+        -52.0,
+        0.0,
+        18.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "radius_mm": 7.0,
+      "length_mm": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_4"
+      ]
+    },
+    {
+      "id": "clamp_bolt_5_hex_socket",
+      "kind": "cylinder",
+      "stage_after_part": "clamp_bolt_6",
+      "origin_mm": [
+        -26.0,
+        -45.0333,
+        18.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "radius_mm": 7.0,
+      "length_mm": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_5"
+      ]
+    },
+    {
+      "id": "clamp_bolt_6_hex_socket",
+      "kind": "cylinder",
+      "stage_after_part": "clamp_bolt_6",
+      "origin_mm": [
+        26.0,
+        -45.0333,
+        18.0
+      ],
+      "axis": [
+        0,
+        0,
+        1
+      ],
+      "radius_mm": 7.0,
+      "length_mm": 60.0,
+      "ignore_parts": [
+        "clamp_bolt_6"
+      ]
+    },
+    {
       "id": "clamp_bolt_1_wrench_60deg",
       "kind": "wrench_arc",
       "stage_after_part": "clamp_bolt_6",
@@ -356,7 +456,9 @@
         0,
         0,
         -1
-      ]
+      ],
+      "bearing_mechanism": "threaded_fastener",
+      "verification_ref": "rev_b_tolerance.json#cover_m6_blind_tap"
     }
   ],
   "clearance_profiles": [

@@ -31,8 +31,11 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
+import ctypes
 import difflib
 import fnmatch
+import hashlib
 import importlib
 import json
 import math
@@ -42,6 +45,42 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+
+def _flush_c_stdio() -> None:
+    """Flush both Python stdout and libc FILE* buffers so redirected C++/OCCT output never leaks onto a pipe."""
+    try:
+        sys.stdout.flush()
+    except Exception:
+        pass
+    try:
+        ctypes.CDLL(None).fflush(None)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _suppress_c_stdout(enabled: bool) -> Any:
+    """Redirect low-level fd 1 (C++/OCCT diagnostic prints) to devnull while keeping Python stdout clean for --json."""
+    if not enabled:
+        yield
+        return
+    try:
+        _flush_c_stdio()
+        saved_fd = os.dup(1)
+    except OSError:
+        yield
+        return
+    try:
+        with open(os.devnull, "wb") as devnull:
+            os.dup2(devnull.fileno(), 1)
+        yield
+    finally:
+        try:
+            _flush_c_stdio()
+            os.dup2(saved_fd, 1)
+        finally:
+            os.close(saved_fd)
 
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "cad_dfa_audit"
@@ -54,6 +93,7 @@ DEFAULT_MIN_SUBSTEP_MM = 0.25
 DEFAULT_KERNEL_TOL_MM = 1e-6
 MAX_SWEEP_EVALS = 2000
 MAX_CLEARANCE_STATIONS = 5000
+BEARING_MECHANISMS = ("contact", "threaded_fastener", "interference_fit")
 
 FREECAD_PROBE_PATHS = (
     "/usr/lib/freecad/lib",
@@ -196,12 +236,16 @@ def _is_glob_pattern(name: str) -> bool:
 
 
 def _expand_part_patterns(patterns: list[str], all_parts: list[str], context: str) -> list[str]:
-    """Expand exact names and fnmatch globs against loaded STEP parts (fail-closed on 0 matches)."""
+    """Expand exact names (checked first so names like 'Part[1]' match literally) and fnmatch globs (fail-closed)."""
     part_set = set(all_parts)
     out: list[str] = []
     seen: set[str] = set()
     for pat in patterns:
-        if _is_glob_pattern(pat):
+        if pat in part_set:
+            if pat not in seen:
+                seen.add(pat)
+                out.append(pat)
+        elif _is_glob_pattern(pat):
             matches = [p for p in all_parts if fnmatch.fnmatchcase(p, pat)]
             if not matches:
                 raise ValueError(f"{context}: glob pattern {pat!r} matched 0 loaded STEP parts")
@@ -210,11 +254,7 @@ def _expand_part_patterns(patterns: list[str], all_parts: list[str], context: st
                     seen.add(m)
                     out.append(m)
         else:
-            if pat not in part_set:
-                raise ValueError(f"{context}: part {pat!r} absent from loaded STEP parts")
-            if pat not in seen:
-                seen.add(pat)
-                out.append(pat)
+            raise ValueError(f"{context}: part {pat!r} absent from loaded STEP parts")
     return out
 
 
@@ -328,7 +368,17 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
     for i, st in enumerate(steps):
         if not isinstance(st, dict):
             raise ValueError(f"assembly_steps[{i}] must be an object")
-        _check_keys(st, {"id", "part", "parts", "approach_vector", "distance_mm", "step_mm"}, f"assembly_steps[{i}]")
+        _check_keys(
+            st,
+            {"id", "part", "parts", "approach_vector", "distance_mm", "step_mm", "preassembled", "preassembled_ref"},
+            f"assembly_steps[{i}]",
+        )
+        if "preassembled" in st:
+            _require_bool(st["preassembled"], f"assembly_steps[{i}].preassembled")
+        if st.get("preassembled_ref") is not None and (
+            not isinstance(st["preassembled_ref"], str) or not st["preassembled_ref"].strip()
+        ):
+            raise ValueError(f"assembly_steps[{i}].preassembled_ref must be a non-empty string")
         has_single = "part" in st and st["part"] is not None
         has_group = "parts" in st and st["parts"] is not None
         if has_single == has_group:
@@ -479,9 +529,21 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
             raise ValueError(f"support_checks[{i}] must be an object")
         _check_keys(
             sc,
-            {"part", "supported_by", "contact_tol_mm", "drop_axis", "max_settling_mm"},
+            {
+                "part", "supported_by", "contact_tol_mm", "drop_axis", "max_settling_mm",
+                "bearing_mechanism", "verification_ref",
+            },
             f"support_checks[{i}]",
         )
+        bm = sc.get("bearing_mechanism", "contact")
+        if bm not in BEARING_MECHANISMS:
+            raise ValueError(
+                f"support_checks[{i}].bearing_mechanism must be one of {list(BEARING_MECHANISMS)}"
+            )
+        if sc.get("verification_ref") is not None and (
+            not isinstance(sc["verification_ref"], str) or not sc["verification_ref"].strip()
+        ):
+            raise ValueError(f"support_checks[{i}].verification_ref must be a non-empty string")
         if not isinstance(sc.get("part"), str) or not sc["part"].strip():
             raise ValueError(f"support_checks[{i}] requires non-empty 'part'")
         sup = sc.get("supported_by")
@@ -641,7 +703,10 @@ class _FreeCADBackend:
             doc_pref = None
         doc = self.FreeCAD.newDocument(doc_name)
         try:
-            self.Import.insert(str(step_path), doc.Name)
+            try:
+                self.Import.insert(str(step_path), doc.Name)
+            except Exception as exc:
+                raise OCCTKernelError(f"FreeCAD failed to read STEP file '{step_path}': {exc}") from exc
             raw_items: list[tuple[str, Any]] = []
 
             def resolve_leaf(root: Any, obj: Any, sub_prefix: str, label: str) -> None:
@@ -733,7 +798,10 @@ class _FreeCADBackend:
 
     def load_single_step_shape(self, step_path: Path) -> Any:
         sh = self.Part.Shape()
-        sh.read(str(step_path))
+        try:
+            sh.read(str(step_path))
+        except Exception as exc:
+            raise OCCTKernelError(f"FreeCAD failed to read STEP shape '{step_path}': {exc}") from exc
         return self._validate_solid(sh, step_path.name)
 
     def max_tolerance(self, shape: Any) -> float:
@@ -1035,7 +1103,11 @@ class _OCPBackend:
         self._GeomAbs_Cylinder = ga.GeomAbs_Cylinder
         self._GeomAbs_Sphere = ga.GeomAbs_Sphere
         td = _imp("TopoDS")
-        self._to_face = td.TopoDS.Face_s if hasattr(td, "TopoDS") else td.Face
+        self._to_face = (
+            getattr(getattr(td, "TopoDS", None), "Face_s", None)
+            or getattr(getattr(td, "TopoDS", None), "Face", None)
+            or td.Face
+        )
         self._Dist = _imp("BRepExtrema").BRepExtrema_DistShapeShape
         ext_mod = _opt_imp("Extrema")
         self._ExtFlag_MIN = getattr(ext_mod, "Extrema_ExtFlag_MIN", None) if ext_mod else None
@@ -1833,14 +1905,17 @@ def audit_assembly(
             "distance_mm": float(st.get("distance_mm", 0.0)),
             "approach_vector": st.get("approach_vector"),
             "step_mm": float(st.get("step_mm", 2.0)),
+            "preassembled": bool(st.get("preassembled", False)),
+            "preassembled_ref": st.get("preassembled_ref"),
         })
 
     # Pre-validate tool_checks, support_checks, clearance_profiles names/globs
+    step_id_set = {st["id"] for st in resolved_steps}
     resolved_tools: list[tuple[dict[str, Any], set[str]]] = []
     for ti, tc in enumerate(plan.get("tool_checks", [])):
         sp = tc.get("stage_after_part")
-        if sp is not None and sp not in shapes:
-            raise ValueError(f"tool_checks[{ti}].stage_after_part {sp!r} absent from STEP")
+        if sp is not None and sp not in shapes and sp not in step_id_set:
+            raise ValueError(f"tool_checks[{ti}].stage_after_part {sp!r} absent from STEP parts and step IDs")
         ign_set = set(_expand_part_patterns(list(tc.get("ignore_parts", [])), part_names, f"tool_checks[{ti}].ignore_parts"))
         resolved_tools.append((tc, ign_set))
 
@@ -1854,6 +1929,11 @@ def audit_assembly(
     for cpi, cp in enumerate(plan.get("clearance_profiles", [])):
         ga = _expand_part_patterns(list(cp["group_a"]), part_names, f"clearance_profiles[{cpi}].group_a")
         gb = _expand_part_patterns(list(cp["group_b"]), part_names, f"clearance_profiles[{cpi}].group_b")
+        overlap_ab = sorted(set(ga) & set(gb))
+        if overlap_ab:
+            raise ValueError(
+                f"clearance_profiles[{cpi}] ('{cp['id']}'): group_a and group_b overlap on part(s) {overlap_ab}"
+            )
         resolved_profiles.append((cp, ga, gb))
 
     bboxes = {name: backend.bbox(sh) for name, sh in shapes.items()}
@@ -1925,25 +2005,91 @@ def audit_assembly(
     else:
         checks_not_configured.append("trajectory_sweep")
 
+    ground_set = set(ground_parts)
+    all_parts_grounded = len(part_names) > 1 and len(ground_set) >= len(part_names) and not allow_static_only
+    positive_sweep_count = 0
+    zero_dist_unverified = all_parts_grounded
+    if resolved_steps and all_parts_grounded:
+        sweep_statuses.append("INCONCLUSIVE")
     for st in resolved_steps:
         step_idx = st["step_index"]
         step_parts = st["parts"]
         step_label = st["id"]
         dist_total = st["distance_mm"]
-        if dist_total == 0.0 or not installed:
+        is_pre = bool(st.get("preassembled", False))
+        pre_ref = st.get("preassembled_ref")
+        all_ground = all(p in ground_set for p in step_parts)
+
+        # G2: prevent trivial distance_mm=0 / whole-assembly '*' / all-ground sweep bypasses!
+        if dist_total == 0.0:
+            was_empty = len(installed) == 0
             installed.extend(step_parts)
-            rec = {
+            if all_ground and not all_parts_grounded:
+                st_st = "PASS"
+                st_reason = None
+            elif is_pre and pre_ref:
+                st_st = "PASS"
+                st_reason = None
+            elif was_empty and len(step_parts) == 1 and not ground_set:
+                # Single initial fixture part before subsequent positive-distance sweeps when ground_parts is omitted
+                st_st = "PASS"
+                st_reason = None
+            else:
+                st_st = "INCONCLUSIVE"
+                zero_dist_unverified = True
+                if all_parts_grounded:
+                    st_reason = (
+                        f"All {len(part_names)} assembly parts are declared in ground_parts without "
+                        "allow_static_only=true; at least one non-ground part must be swept."
+                    )
+                else:
+                    st_reason = (
+                        f"Zero-distance step '{step_label}' covers non-ground part(s) without positive insertion "
+                        "trajectory or explicit preassembled=true + preassembled_ref."
+                    )
+            rec: dict[str, Any] = {
                 "step_index": step_idx,
                 "part": step_parts[0] if len(step_parts) == 1 else step_label,
                 "parts": step_parts,
-                "status": "PASS",
+                "status": st_st,
                 "distance_mm": dist_total,
                 "collisions": [],
                 "unresolved_intervals": [],
             }
+            if st_reason:
+                rec["reason"] = st_reason
             sweep_results.append(rec)
-            sweep_statuses.append("PASS")
+            sweep_statuses.append(st_st)
             continue
+
+        if not installed:
+            installed.extend(step_parts)
+            if len(step_parts) > 1 and not (is_pre and pre_ref):
+                st_st = "INCONCLUSIVE"
+                zero_dist_unverified = True
+                st_reason = (
+                    f"Initial step '{step_label}' installs {len(step_parts)} parts simultaneously against an "
+                    "empty assembly without preassembled=true + preassembled_ref."
+                )
+            else:
+                st_st = "PASS"
+                st_reason = None
+            rec = {
+                "step_index": step_idx,
+                "part": step_parts[0] if len(step_parts) == 1 else step_label,
+                "parts": step_parts,
+                "status": st_st,
+                "distance_mm": dist_total,
+                "collisions": [],
+                "unresolved_intervals": [],
+            }
+            if st_reason:
+                rec["reason"] = st_reason
+            sweep_results.append(rec)
+            sweep_statuses.append(st_st)
+            continue
+
+        positive_sweep_count += 1
 
         ax = _unit_vec3(_vec3(st["approach_vector"], "approach_vector"), "approach_vector")
         step_mm = st["step_mm"]
@@ -2088,10 +2234,25 @@ def audit_assembly(
         })
         installed.extend(step_parts)
 
+    if resolved_steps and positive_sweep_count == 0 and len(part_names) > len(ground_set):
+        zero_dist_unverified = True
+        sweep_statuses.append("INCONCLUSIVE")
+
     # ------------------------------------------------------------------
     # 3. 3D Tool-envelope clearance (cylinder, stepped_cylinder, line_segment_cylinder, wrench_arc, full_revolution)
     # ------------------------------------------------------------------
-    order_list = [p for st in resolved_steps for p in st["parts"]]
+    # G1: map each occurrence and step ID to its step_index (-1 for unscheduled ground_parts) so simultaneous
+    # group steps include ALL group members identically regardless of member ordering!
+    part_to_step: dict[str, int] = {}
+    step_id_to_idx: dict[str, int] = {}
+    for gp in ground_parts:
+        if gp not in seen_scheduled:
+            part_to_step[gp] = -1
+    for st in resolved_steps:
+        si = st["step_index"]
+        step_id_to_idx[st["id"]] = si
+        for p in st["parts"]:
+            part_to_step[p] = si
     tool_results = []
     tool_statuses: list[str] = []
     if resolved_tools:
@@ -2123,14 +2284,18 @@ def audit_assembly(
                 float(tc["radius_mm"]),
             )
         elif kind == "full_revolution":
+            # P1-5a: pivot_mm is the tool-center start position; axial_travel_mm sweeps strictly along +axis
             ax = _unit_vec3(_vec3(tc["axis"], "axis"), "axis")
             if tc.get("ref_dir") is not None:
                 ref = _vec3(tc["ref_dir"], "ref_dir")
             else:
                 ref, _, _ = _orthonormal_basis(ax)
-            th = float(tc["thickness_mm"]) + float(tc.get("axial_travel_mm", 0.0))
+            piv = _vec3(tc["pivot_mm"], "pivot_mm")
+            at_mm = float(tc.get("axial_travel_mm", 0.0))
+            th = float(tc["thickness_mm"]) + at_mm
+            shifted_piv = (piv[0] + 0.5 * at_mm * ax[0], piv[1] + 0.5 * at_mm * ax[1], piv[2] + 0.5 * at_mm * ax[2])
             tool_shape = backend.make_wrench_arc(
-                _vec3(tc["pivot_mm"], "pivot_mm"),
+                shifted_piv,
                 ax,
                 ref,
                 float(tc.get("inner_radius_mm", 0.0)),
@@ -2154,9 +2319,16 @@ def audit_assembly(
             )
 
         stage_part = tc.get("stage_after_part")
-        if stage_part and stage_part in order_list:
-            later_parts = set(order_list[order_list.index(stage_part) + 1 :])
-            present = [p for p in part_names if p not in later_parts]
+        if stage_part is not None and resolved_steps:
+            if stage_part in part_to_step:
+                stage_idx = part_to_step[stage_part]
+            elif stage_part in step_id_to_idx:
+                stage_idx = step_id_to_idx[stage_part]
+            else:
+                raise ValueError(
+                    f"tool_checks['{tc['id']}'].stage_after_part {stage_part!r} is not scheduled in assembly_steps or ground_parts"
+                )
+            present = [p for p in part_names if p in part_to_step and part_to_step[p] <= stage_idx]
         else:
             present = part_names
 
@@ -2202,6 +2374,8 @@ def audit_assembly(
             tol = float(sc.get("contact_tol_mm", 0.05))
             d_ax = _unit_vec3(_vec3(sc.get("drop_axis", [0, 0, -1]), "drop_axis"), "drop_axis")
             max_settle = float(sc.get("max_settling_mm", max(2.0 * tol, 0.05)))
+            bearing_mech = str(sc.get("bearing_mechanism", "contact"))
+            verif_ref = sc.get("verification_ref")
             for pname in p_exp:
                 checked_parts.add(pname)
                 part_ext = _extent_along_axis(bboxes[pname], d_ax)
@@ -2217,30 +2391,68 @@ def audit_assembly(
                     sup_ext = _extent_along_axis(bboxes[sup], d_ax)
                     min_char = max(1e-4, min(part_ext, sup_ext))
 
-                    probes = sorted({
-                        min(0.005, max_settle * 0.1, min_char * 0.25),
-                        min(0.02, max_settle * 0.4, min_char * 0.4),
-                        min(max_settle * 0.5, min_char * 0.5),
-                        max_settle,
-                    })
-                    probes = [p for p in probes if p > 1e-6]
+                    # G3: check pre-existing interference v0 at s=0 — overlapping cylinders NEVER prove geometric
+                    # contact bearing on their own!
+                    v0 = 0.0
+                    if d_val <= tol and _aabb_overlap(bboxes[pname], bboxes[sup], pair_pad(pname, sup)):
+                        v0 = backend.common_volume(shapes[pname], shapes[sup])
 
                     engaged = False
                     first_engage_mm = None
                     if d_val <= tol:
-                        for delta in probes:
-                            dx, dy, dz = d_ax[0] * delta, d_ax[1] * delta, d_ax[2] * delta
-                            m_bb = _translate_bb(bboxes[pname], dx, dy, dz)
-                            if _aabb_overlap(m_bb, bboxes[sup], pair_pad(pname, sup)):
-                                moved = backend.translate(shapes[pname], dx, dy, dz)
-                                if backend.common_volume(moved, shapes[sup]) > vol_tol:
+                        if v0 > vol_tol:
+                            if bearing_mech in ("threaded_fastener", "interference_fit") and verif_ref:
+                                engaged = True
+                                first_engage_mm = 0.0
+                            else:
+                                reasons.append(
+                                    f"Pre-existing modeled interference ({v0:.4g} mm^3) between '{pname}' and '{sup}' "
+                                    "does not prove geometric contact bearing; declare bearing_mechanism "
+                                    "('threaded_fastener'|'interference_fit') with verified calculation verification_ref."
+                                )
+                        else:
+                            # G4: dense gap-anchored probes prevent jumping over thin plates inside max_settling_mm
+                            probe_set: set[float] = {
+                                min(0.005, max_settle * 0.1, min_char * 0.25),
+                                min(0.02, max_settle * 0.4, min_char * 0.4),
+                                min(max_settle * 0.5, min_char * 0.5),
+                                max_settle,
+                            }
+                            if d_val > 0.0:
+                                for frac in (0.15, 0.5, 0.85):
+                                    cand = d_val + frac * min_char
+                                    if 1e-6 < cand <= max_settle:
+                                        probe_set.add(cand)
+                            step_p = max(max_settle / 32.0, min(0.5 * min_char, max_settle / 4.0))
+                            if step_p > 1e-6:
+                                cur_p = step_p
+                                while cur_p < max_settle:
+                                    probe_set.add(cur_p)
+                                    cur_p += step_p
+                            probes = sorted(p for p in probe_set if p > 1e-6)
+                            for delta in probes:
+                                dx, dy, dz = d_ax[0] * delta, d_ax[1] * delta, d_ax[2] * delta
+                                m_bb = _translate_bb(bboxes[pname], dx, dy, dz)
+                                if _aabb_overlap(m_bb, bboxes[sup], pair_pad(pname, sup)):
+                                    moved = backend.translate(shapes[pname], dx, dy, dz)
+                                    if backend.common_volume(moved, shapes[sup]) > vol_tol:
+                                        engaged = True
+                                        first_engage_mm = delta
+                                        break
+                            if not engaged:
+                                # O1: continuous drop-prism fallback catches thin ledges missed between discrete probes
+                                swept_ov = backend.exact_swept_common_volume(
+                                    shapes[pname], shapes[sup], d_ax, max_settle, vol_tol
+                                )
+                                if swept_ov is not None and swept_ov > vol_tol:
                                     engaged = True
-                                    first_engage_mm = delta
-                                    break
+                                    first_engage_mm = min(max_settle, max(d_val, 0.0))
 
                     sup_details[sup] = {
                         "min_distance_mm": d_val,
                         "within_contact_tol": d_val <= tol,
+                        "preexisting_overlap_mm3": v0,
+                        "bearing_mechanism": bearing_mech,
                         "load_direction_engaged": engaged,
                         "first_engage_mm": first_engage_mm,
                     }
@@ -2469,7 +2681,7 @@ def audit_assembly(
             "reason": p_reason,
         })
 
-    partial_audit = bool(checks_not_configured)
+    partial_audit = bool(checks_not_configured) or zero_dist_unverified
     section_statuses = [disc_status, static_status, *sweep_statuses, *tool_statuses, *support_statuses, *profile_statuses]
     if len(checks_evaluated) == 1 and not allow_static_only:
         section_statuses.append("INCONCLUSIVE")
@@ -2657,10 +2869,14 @@ def main(argv: list[str] | None = None) -> int:
                 status="INCONCLUSIVE",
             )
         try:
-            shapes = backend.load_step(ns.step)
-            payload = export_mass_properties(shapes, backend, densities_kg_m3=densities)
+            with _suppress_c_stdout(bool(ns.json or ns.export_mass_props)):
+                shapes = backend.load_step(ns.step)
+                payload = export_mass_properties(shapes, backend, densities_kg_m3=densities)
+            payload["step_sha256"] = hashlib.sha256(ns.step.read_bytes()).hexdigest()
         except OCCTKernelError as exc:
             return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
+        except OSError as exc:
+            return _emit_error(ns.json, "IO_ERROR", str(exc))
         except ValueError as exc:
             return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
         if ns.json or ns.export_mass_props:
@@ -2715,8 +2931,11 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
-        shapes = load_shapes_for_plan(ns.step, plan, plan_dir, backend)
-        payload = audit_assembly(shapes, plan, backend)
+        with _suppress_c_stdout(bool(ns.json)):
+            shapes = load_shapes_for_plan(ns.step, plan, plan_dir, backend)
+            payload = audit_assembly(shapes, plan, backend)
+        if ns.step is not None:
+            payload["step_sha256"] = hashlib.sha256(ns.step.read_bytes()).hexdigest()
     except OCCTKernelError as exc:
         return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
     except FileNotFoundError as exc:

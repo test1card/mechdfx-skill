@@ -79,7 +79,9 @@
           },
           "approach_vector": { "$ref": "#/$defs/vec3" },
           "distance_mm": { "type": "number", "minimum": 0 },
-          "step_mm": { "type": "number", "exclusiveMinimum": 0 }
+          "step_mm": { "type": "number", "exclusiveMinimum": 0 },
+          "preassembled": { "type": "boolean" },
+          "preassembled_ref": { "type": ["string", "null"], "minLength": 1 }
         }
       }
     },
@@ -221,7 +223,11 @@
           },
           "max_settling_mm": {
             "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "null" }]
-          }
+          },
+          "bearing_mechanism": {
+            "enum": ["contact", "threaded_fastener", "interference_fit"]
+          },
+          "verification_ref": { "type": ["string", "null"], "minLength": 1 }
         }
       }
     },

@@ -63,6 +63,10 @@ python3 scripts/run_skill_evals.py
     evals/statistics, OCCT geometry, DFA kinematics, fasteners/tools, GD&T/stack-up/seals, ergonomics/handling,
     DFM/metrology, routing/COTS/safety, and SSOT/examples, with every blocking finding verified by
     regression tests across both FreeCAD and `build123d`/OCP backends before tagging.
+  - `v0.4.1` underwent two independent adversarial full-codebase and STEP-geometry audits plus a
+    follow-up read-only verification review, closing a real `-0.20 mm` O-ring groove wall breach in
+    the `flanged-housing-dfa` Rev B example, correcting diametral-to-radial tolerance derivation, and
+    eliminating 30+ false-`PASS` loopholes across all 7 deterministic scripts.
 - **Not yet proven:** live multi-trial paired uplift (`pass@k`, `pass^k`, FAR/FWR, token/latency
   overhead, and sycophancy resistance) of `mechdfx` vs baseline frontier models on external
   execution-based mechanical CAD benchmarks (such as `WatchYourSTEP` or `CADAgentBench`) remains

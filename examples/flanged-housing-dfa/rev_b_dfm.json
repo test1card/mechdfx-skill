@@ -1,0 +1,21 @@
+{
+  "checks": [
+    {
+      "id": "seat_bore_tur",
+      "type": "metrology_guardband",
+      "lsl": 27.75,
+      "usl": 28.25,
+      "u_expanded": 0.025,
+      "fail_on_low_tur": true
+    },
+    {
+      "id": "flange_plate_stock",
+      "type": "stock_allowance",
+      "raw_stock_nom_mm": 15.0,
+      "stock_minus_tol_mm": 0.5,
+      "finished_max_mm": 12.2,
+      "machined_sides": 2,
+      "min_skim_per_side_mm": 0.5
+    }
+  ]
+}

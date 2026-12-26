@@ -11,7 +11,7 @@
   "source_artifacts": {
     "cad_step": {
       "path": "rev_b_fixed.step",
-      "sha256": "ab5c12750ef5c7d9183477d9313ada49854eb4993ebbe1ef13850f628152e4ad"
+      "sha256": "9f59025da745dbb43c7d810e2976b320898c429d0e4fc31f84afafe050d41e25"
     }
   },
   "cad_parts": [
@@ -24,7 +24,7 @@
     {
       "part_number": "COV-BOT-02",
       "qty": 1,
-      "mass_each_kg": 2.620576,
+      "mass_each_kg": 2.619629,
       "material": "SS 304"
     },
     {
@@ -42,7 +42,7 @@
     {
       "part_number": "SEAT-RNG-02",
       "qty": 1,
-      "mass_each_kg": 0.0734,
+      "mass_each_kg": 0.070985,
       "material": "Bronze C932"
     },
     {
@@ -71,7 +71,7 @@
     {
       "part_number": "COV-BOT-02",
       "qty": 1,
-      "mass_each_kg": 2.620576,
+      "mass_each_kg": 2.619629,
       "material": "SS 304",
       "balloon": "2",
       "cad_status": "modeled"
@@ -95,7 +95,7 @@
     {
       "part_number": "SEAT-RNG-02",
       "qty": 1,
-      "mass_each_kg": 0.0734,
+      "mass_each_kg": 0.070985,
       "material": "Bronze C932",
       "balloon": "5",
       "cad_status": "modeled"
@@ -128,8 +128,16 @@
       "requires_designator": true
     },
     {
-      "part_number": "TLK-MED-243",
+      "part_number": "ORING-AS568-234",
       "balloon": "9",
+      "qty": 1,
+      "mass_each_kg": 0.004,
+      "material": "FKM 75 Shore A (AS568-234)",
+      "cad_status": "unmodeled_discrete"
+    },
+    {
+      "part_number": "TLK-MED-243",
+      "balloon": "10",
       "qty": "AR",
       "uom": "mL",
       "material": "Medium-Strength Methacrylate Threadlocker",
@@ -189,6 +197,12 @@
     },
     {
       "balloon": "9",
+      "part_number": "ORING-AS568-234",
+      "qty": 1,
+      "material": "FKM 75 Shore A (AS568-234)"
+    },
+    {
+      "balloon": "10",
       "part_number": "TLK-MED-243",
       "qty": "AR",
       "uom": "mL",
@@ -217,5 +231,5 @@
       "k_factor_assumed": 0.2
     }
   ],
-  "declared_total_mass_kg": 4.262321
+  "declared_total_mass_kg": 4.262959
 }

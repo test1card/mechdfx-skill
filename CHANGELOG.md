@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.4.1] - 2026-12-26
+
+Adversarial security & physics hardening release closing a real O-ring groove wall breach in the
+`flanged-housing-dfa` Rev B fixture and 30+ false-`PASS` loopholes across all 7 deterministic
+scripts discovered by two independent read-only audits.
+
+- **Worked example geometry & completeness (`examples/flanged-housing-dfa/`):**
+  - Fixed the `-0.20 mm` radial breach where Rev B guide-stud holes (`R_circle = 44.0`, `r = 3.4` →
+    `R_inner = 40.60 mm`) broke into the machined static face O-ring groove (`R_out = 40.80 mm`):
+    moved `GUIDE_STUD_CIRCLE_R` to `47.0 mm` (`+2.80 mm` unbroken outer groove wall, verified by a
+    dedicated OCCT solid-volume witness probe in `tests/test_examples.py`).
+  - Corrected diametral-to-radial tolerance math (`Ø28.0 ± 0.25 mm → R_max = 14.125 mm`; Rev A
+    `seat_ring` `Ø31.7 ± 0.25 → t_min = 1.60 mm`, Rev B `Ø34.5 ± 0.25 → t_min = 3.00 mm`).
+  - Increased blind M6 tap drill depth to `13.0 ± 0.2 mm` with explicit bolted-stack verification,
+    added `ORING-AS568-234` to BOM & drawings, added `rev_a_dfm.json` / `rev_b_dfm.json`, added all 6
+    bolt socket probes + explicit `bearing_mechanism: "threaded_fastener"` + `verification_ref` to
+    `assembly_plan.json`, added `support_plane_z_mm` & `component_library` to ergonomics, and marked
+    `rtd_wide_100_datasheet.txt` explicitly as a synthetic example fixture.
+- **3D OCCT STEP auditing (`scripts/cad_dfa_audit.py`, `schemas/assembly_plan.schema.json`):**
+  - Fixed `stage_after_part` on simultaneous group steps so sibling parts installed in the same step
+    are always included in tool-collision checks.
+  - Closed the trivial zero-distance `"*"` group sweep loophole (`INCONCLUSIVE` + `partial_audit=True`
+    unless explicitly marked `preassembled: true` with `preassembled_ref`).
+  - Pre-existing allowed static overlap (`v0 > vol_tol`) no longer proves geometric contact support
+    unless `bearing_mechanism` (`threaded_fastener` / `interference_fit`) and `verification_ref` are
+    declared.
+  - Anchored settling probes around the exact initial clearance gap so thin supporting plates/shims
+    (`0.02 mm`) are never skipped.
+  - Fixed `full_revolution` `axial_travel_mm` sweep direction strictly along `+axis` (not symmetric),
+    matched literal bracketed part names (e.g. `Part[1]`) before `fnmatch` globs, rejected overlapping
+    `clearance_profiles` `group_a & group_b`, suppressed C++/OCCT stdout noise during `--json`, and
+    embedded `step_sha256` into `--export-mass-props` and audit CLI outputs.
+- **Fasteners, springs, seals & locating pins (`scripts/tolerance_bearing_check.py`, `schemas/tolerance_batch.schema.json`):**
+  - `blind-tap`: manual `thread_engagement_min_mm` can no longer override a smaller bolted-stack
+    engagement (flags `FAIL` on optimistic contradiction and uses `min(manual, stack)`).
+  - `bearing-wall`: rejects contradictory `clear_dist_lc_mm > edge_dist - d/2` and fails closed
+    (`INCONCLUSIVE`) if `force_n > 0` without an allowable stress limit.
+  - `oring-groove`: accounts for tapered groove width from `draft_deg > 0`, fails closed (`INCONCLUSIVE`)
+    on undercut `gland_type: "dovetail"`, and enforces explicit `max_allowable_extrusion_gap_mm` even
+    when `has_backup_ring=true` (`WARN` if omitted).
+  - `bolt-torque`: `iso_metric_preset` output now reports effective overridden dimensions.
+  - `fastener-spring-stack` & `pin-locating`: closed `STACK_ARRANGEMENTS` enum in Python & schema,
+    `DIN 2093` out-of-subset sizes now fail closed (`INCONCLUSIVE`), `DIN 2092` cross-checks
+    `applied_force_max_n` against Almen–Laszlo `F(work_deflection_mm)`, interference pin fits clamp
+    play at `>= 0` (no negative angular play), and added direct `fastener-spring-stack` & `pin-locating`
+    CLI subcommands.
+- **Ergonomics, DFM, COTS & SSOT (`scripts/ergonomics_check.py`, `dfm_inspection_check.py`, `cots_envelope_check.py`, `ssot_bom_check.py`, `run_skill_evals.py`):**
+  - `ergonomics`: bare `has_lifting_provision=true` without WLL no longer clears carry/overhead warnings,
+    fixed eyebolt angle limits run even without WLL, rejects `min_tip_sf < 1` / `required_jack_sf < 1`,
+    and unconditionally fails `sealing_land_protected=false` whenever pry/puller aids are used.
+  - `dfm-inspection`: `pocket-tool` requires `holder_clearance_verified: true` whenever
+    `tool_overhang_mm < pocket_depth_mm` (`INCONCLUSIVE` if omitted, `FAIL` if `false`), stops inventing
+    origin-dependent `lsl / U` TUR on one-sided lower limits, and sets collapsed `acceptance_zone` to `None`.
+  - `cots-envelope`: merges per-item `operating_modes` with global top-level modes (can no longer hide
+    extreme global modes), validates strict `list[str]` on `active_items`/`inactive_items`, requires
+    non-empty local `environments` with `override_environments=true`, compares opposite-bound `op_min`
+    against effective derated upper limits (even if `rated.<qty>_min` is omitted), evaluates
+    `derating_curve` over the full `[x_min, x_max]` interval, fails empty `modes_armed: []`, prints
+    interlock failures in text CLI output, and enforces `estop -> stop_category` in `cots_envelope.schema.json`.
+  - `ssot-bom`: `cad_mass_props_sync` fails closed on `total_mass_kg=null` and verifies `step_sha256`
+    plus stale unchanged `cad_step.sha256` across changed CAD parts; closes `DOCUMENT_HEADER_KEYS` in
+    Python & schema; blocks empty/self/cross-doc baselines; prevents `mass_ledger` from masking unmodeled
+    BOM mass; normalizes `routed_lengths` units (`mm/cm/m/in/ft`) strictly to meters; tracks `uom` and
+    `standard_ref` changes in `--baseline` FFF deltas; enforces strict standards-registry keys/aliases;
+    and maps malformed CSV decimals to clean exit `64` JSON `SCHEMA_ERROR`.
+  - `run_skill_evals.py`, `evals/prompts.json`, `references/`: fails closed (`INCONCLUSIVE`) on
+    incomplete eval subsets (unless `--allow-subset`), zero parsed responses (`far=None`,
+    `raw_unparsed_accept_count`), or mismatched pair trial keys; rejects duplicate `(id, trial)` and
+    mutually exclusive CLI flags; aligned RNLE `HM`, slot-length, and `ISO 21920` supersession notes.
+
 ## [0.4.0] - 2026-12-24
 
 Major field-hardened, domain-neutral engineering upgrade closing 7 schema/code bugs, 4 false-`PASS`

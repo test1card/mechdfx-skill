@@ -70,6 +70,15 @@ SPRING_KINDS = ("disc_din2092", "helical", "leaf_beam")
 LEAF_SUPPORT_CONDITIONS = ("simply_supported", "clamped_clamped", "cantilever")
 CATALOG_STANDARDS = ("ISO_4762", "DIN_2093")
 PIN_B_KINDS = ("round", "diamond", "slotted")
+STACK_ARRANGEMENTS = (
+    "head_on_washer_on_spring",
+    "head_on_spring",
+    "inner_to_hole",
+    "outer_to_hole",
+    "<<>>",
+    "<>",
+    ">>",
+)
 
 # Verified ISO 261 coarse thread + ISO 4762 (DIN 912) SHCS + ISO 273 medium clearance hole geometry (mm)
 # Fields: (d_nom, pitch, d_k_head, k_head_nom, d_w_min, d_h_med, standard_lengths_mm)
@@ -576,6 +585,12 @@ def check_bearing_wall(
                     elif f_val > allow * a_lo:
                         statuses.append("INCONCLUSIVE")
                         reasons.append("Bearing stress sits within transcendental pi bracket; add explicit margin.")
+                elif f_val > 0 and f_u_mpa is None:
+                    statuses.append("INCONCLUSIVE")
+                    reasons.append(
+                        f"Nonzero load ({float(f_val):.1f} N; bearing stress {float(sigma_hi):.4g} MPa) supplied "
+                        "without allowable_bearing_mpa (cannot verify bearing strength)."
+                    )
 
         # Lug / clevis shear tear-out screening (AISC 360-22 Sec. J3.11 & EN 1993-1-8)
         if bearing_mode == "projected_cylinder" and has_tearout_inputs:
@@ -589,6 +604,12 @@ def check_bearing_wall(
                 raise ValueError("clear_dist_lc_mm must be > 0")
             if fu_f is not None and fu_f <= 0:
                 raise ValueError("f_u_mpa must be > 0")
+            # T2: physical consistency bound — clear edge distance L_c for a round hole >= d_proj cannot exceed e - d_proj/2!
+            if e_f is not None and lc_f is not None and lc_f > e_f - dp / 2:
+                raise ValueError(
+                    f"Inconsistent lug geometry: clear_dist_lc_mm ({float(lc_f):.4g} mm) exceeds "
+                    f"geometric upper bound edge_dist_mm - d_proj_mm/2 ({float(e_f - dp / 2):.4g} mm)."
+                )
 
             tearout_info: dict[str, Any] = {}
             if e_f is not None:
@@ -953,14 +974,32 @@ def check_blind_tap(
         )
 
     engagement_out = None
-    eff_eng_input = thread_engagement_min_mm if thread_engagement_min_mm is not None else eng_from_stack_min
-    if eff_eng_input is not None:
-        eng = _to_fraction(eff_eng_input, "thread_engagement_min_mm") if not isinstance(eff_eng_input, Fraction) else eff_eng_input
+    # T1: NEVER let optimistic manual thread_engagement_min_mm override a smaller worst-case bolted-stack minimum!
+    manual_eng_f = (
+        _to_fraction(thread_engagement_min_mm, "thread_engagement_min_mm")
+        if thread_engagement_min_mm is not None
+        else None
+    )
+    if manual_eng_f is not None and manual_eng_f <= 0:
+        raise ValueError("thread_engagement_min_mm must be > 0")
+    if manual_eng_f is not None and eng_from_stack_min is not None:
+        if manual_eng_f > eng_from_stack_min:
+            status = "FAIL"
+            reasons.append(
+                f"Contradictory manual thread_engagement_min_mm ({float(manual_eng_f):.4g} mm) exceeds "
+                f"worst-case bolted-stack minimum engagement ({float(eng_from_stack_min):.4g} mm)."
+            )
+        eng_resolved: Fraction | None = min(manual_eng_f, eng_from_stack_min)
+    elif manual_eng_f is not None:
+        eng_resolved = manual_eng_f
+    else:
+        eng_resolved = eng_from_stack_min
+
+    if eng_resolved is not None:
+        eng = eng_resolved
         fac = _to_fraction(min_engagement_factor, "min_engagement_factor")
         if fac <= 0:
             raise ValueError("min_engagement_factor must be > 0")
-        if thread_engagement_min_mm is not None and eng <= 0:
-            raise ValueError("thread_engagement_min_mm must be > 0")
         if is_through:
             eng_effective = min(eng, thick)
         else:
@@ -1136,10 +1175,18 @@ def check_oring_groove(
     a_ring_min_lo = (PI_LO / 4) * cs_min_raw * cs_min_raw / one_plus_eps
 
     # Only concave bottom fillets subtract groove area (top_edge_radius_max_mm is convex, never subtracted)
+    # T3: if draft_deg > 0, conservatively taper both side walls inward from w_min (average width = w_min - d_min*tan(draft))
+    if draft > 0:
+        tan_d_hi = Fraction(math.nextafter(math.tan(math.radians(float(draft))), math.inf))
+        tan_d_lo = Fraction(math.nextafter(math.tan(math.radians(float(draft))), -math.inf))
+        w_eff_min_lo = w_min - d_min * tan_d_hi
+        w_eff_min_hi = w_min - d_min * tan_d_lo
+    else:
+        w_eff_min_lo = w_eff_min_hi = w_min
     loss_hi = corner_count * (1 - PI_LO / 4) * r_c * r_c
     loss_lo = corner_count * (1 - PI_HI / 4) * r_c * r_c
-    a_groove_min_lo = d_min * w_min - loss_hi
-    a_groove_min_hi = d_min * w_min - loss_lo
+    a_groove_min_lo = d_min * w_eff_min_lo - loss_hi
+    a_groove_min_hi = d_min * w_eff_min_hi - loss_lo
     if a_groove_min_lo <= 0:
         raise ValueError("Effective minimum groove area is <= 0")
 
@@ -1195,21 +1242,34 @@ def check_oring_groove(
     if draft > 5:
         statuses.append("WARN")
         reasons.append(f"Groove side-wall draft_deg={float(draft):.2g} deg > 5 deg screening ceiling.")
+    if gland_type == "dovetail":
+        statuses.append("INCONCLUSIVE")
+        reasons.append(
+            "gland_type='dovetail': rectangular groove fill/squeeze screening does not model dovetail throat width, "
+            "undercut angle, or retention-lip geometry; verify against Parker ORD 5700 / ISO 3601-2 dovetail table."
+        )
 
-    if p_mpa is not None and p_mpa > 0 and gap > 0 and not backup:
+    # T3: explicit max_allowable_extrusion_gap_mm is ALWAYS enforced (has_backup_ring never erases an explicit limit breach!)
+    if p_mpa is not None and p_mpa > 0 and gap > 0:
         if gap_allow is not None:
             if gap > gap_allow:
                 statuses.append("FAIL")
                 reasons.append(
                     f"Extrusion gap {float(gap):.4g} mm exceeds max_allowable_extrusion_gap_mm "
-                    f"{float(gap_allow):.4g} mm at {float(p_mpa):.4g} MPa; tighten fit, raise Shore A, or add ISO 3601-4 backup ring."
+                    f"{float(gap_allow):.4g} mm at {float(p_mpa):.4g} MPa; tighten fit, raise Shore A, or upgrade ISO 3601-4 backup ring."
                 )
-        else:
+        elif not backup:
             statuses.append("INCONCLUSIVE")
             reasons.append(
                 f"Pressure extrusion gap ({float(gap):.4g} mm at {float(p_mpa):.4g} MPa without backup ring) "
                 "is unverified: provide max_allowable_extrusion_gap_mm from ISO 3601-2 / elastomer datasheet "
                 "(use worst-case eccentric diametral gap and apply 60% reduction for silicone/fluorosilicone)."
+            )
+        else:
+            statuses.append("WARN")
+            reasons.append(
+                f"has_backup_ring=true at {float(p_mpa):.4g} MPa (gap={float(gap):.4g} mm) without explicit "
+                "max_allowable_extrusion_gap_mm for the backup-ring assembly; verify against ISO 3601-4 / vendor chart."
             )
 
     if stretch_pct > 0:
@@ -1341,12 +1401,12 @@ def check_bolt_torque(
             stress_area_mm2 = as_p
         preset_info = {
             "preset": pk,
-            "pitch_mm": float(p_p),
-            "d2_mm": round(float(d2_p), 4),
-            "d0_mm": round(float(ds_p), 4),
-            "stress_area_mm2": round(float(as_p), 3),
-            "d_km_assumed_mm": round(float(dkm_p), 4),
-            "basis": "ISO 261 coarse + ISO 724 + ISO 4762 d_w_min + ISO 273 medium clearance hole",
+            "pitch_mm": round(float(_to_fraction(pitch_mm, "pitch_mm")), 4),
+            "d2_mm": round(float(_to_fraction(d2_mm, "d2_mm")), 4),
+            "d0_mm": round(float(_to_fraction(d0_mm, "d0_mm")), 4),
+            "stress_area_mm2": round(float(_to_fraction(stress_area_mm2, "stress_area_mm2")), 3),
+            "d_km_mm": round(float(_to_fraction(d_km_mm, "d_km_mm")), 4),
+            "basis": "ISO 261 coarse + ISO 724 + ISO 4762 d_w_min + ISO 273 medium clearance hole (with explicit overrides applied)",
         }
         notes.append(
             f"iso_metric_preset={pk} populated missing geometry using ISO 4762 head + ISO 273 medium hole; "
@@ -1843,8 +1903,12 @@ def check_fastener_and_spring_stack(
                 catalog_out["status"] = "non_standard"
                 reasons.append(f"DIN 2093 series {ser} D_e = {float(de_f):g} mm is not a standard size in D_e <= 100 mm.")
             else:
+                statuses.append("INCONCLUSIVE")
                 catalog_out["status"] = "not_in_builtin_subset"
-                notes.append("D_e > 100 mm exceeds built-in DIN 2093 subset; verify dimensions against primary EN 16983 table.")
+                reasons.append(
+                    f"DIN 2093 series {ser} D_e = {float(de_f):g} mm (> 100 mm) is outside built-in catalog subset; "
+                    "cannot confirm catalog existence without primary EN 16983 table."
+                )
 
     # 2. Spring mechanics screening (DIN 2092 / helical / leaf beam)
     f_max_f = _to_fraction(applied_force_max_n, "applied_force_max_n") if applied_force_max_n is not None else None
@@ -1914,11 +1978,39 @@ def check_fastener_and_spring_stack(
             if sw < 0:
                 raise ValueError("work_deflection_mm must be >= 0")
             spring_out["work_deflection_mm"] = _dec_to_float(sw)
+            # Compute exact DIN 2092 Almen-Laszlo F(work_deflection_mm) for single-disc deflection sw / n_series
+            sw_1 = sw / n_series
+            poly_w = (h0 / t_s - sw_1 / t_s) * (h0 / t_s - sw_1 / (2 * t_s)) + 1
+            f_work_lo = pref * (t_s ** 4) / (k1_hi * de * de) * (sw_1 / t_s) * poly_w * n_parallel
+            f_work_hi = pref * (t_s ** 4) / (k1_lo * de * de) * (sw_1 / t_s) * poly_w * n_parallel
+            f_work_mid = (f_work_lo + f_work_hi) / 2
+            spring_out["computed_force_at_work_n"] = _dec_to_float(f_work_mid)
             if sw > s_limit:
                 statuses.append("FAIL")
                 reasons.append(
                     f"Disc spring deflection {float(sw):.4g} mm exceeds DIN 2092 limit "
                     f"{float(s_frac * 100):.0f}%*n_series*h0 = {float(s_limit):.4g} mm."
+                )
+            if f_work_lo > f_limit_hi:
+                statuses.append("FAIL")
+                reasons.append(
+                    f"DIN 2092 computed force at work_deflection_mm ({float(f_work_lo):.1f} N) exceeds "
+                    f"{float(f_frac * 100):.0f}%*F_flat ({float(f_limit_lo):.1f} N)."
+                )
+            if f_max_f is not None and f_work_mid > 0:
+                rel_mismatch = abs(f_max_f - f_work_mid) / f_work_mid
+                if rel_mismatch > Fraction(1, 5):
+                    statuses.append("FAIL")
+                    reasons.append(
+                        f"Inconsistent DIN 2092 operating point: applied_force_max_n ({float(f_max_f):.1f} N) "
+                        f"contradicts computed F(work_deflection_mm={float(sw):.4g} mm) = {float(f_work_mid):.1f} N "
+                        f"(mismatch {float(rel_mismatch * 100):.1f}% > 20%)."
+                    )
+            elif f_max_f is not None and f_work_mid == 0 and f_max_f > 0:
+                statuses.append("FAIL")
+                reasons.append(
+                    f"Inconsistent DIN 2092 operating point: applied_force_max_n ({float(f_max_f):.1f} N) > 0 "
+                    "contradicts work_deflection_mm = 0 mm (computed F(0) = 0 N)."
                 )
         if f_max_f is not None:
             spring_out["applied_force_max_n"] = _dec_to_float(f_max_f)
@@ -2110,6 +2202,12 @@ def check_fastener_and_spring_stack(
         elif hole_dia_mm is not None:
             _eval_interface("washer_to_hole", washer_od_mm, hole_dia_mm)
 
+    if stack_arrangement is not None:
+        if not isinstance(stack_arrangement, str) or stack_arrangement not in STACK_ARRANGEMENTS:
+            raise ValueError(
+                f"Invalid stack_arrangement {stack_arrangement!r}; must be exact enum member from {list(STACK_ARRANGEMENTS)}"
+            )
+
     if spring_od_mm is not None and hole_dia_mm is not None:
         # Outer rim of disc spring bearing on housing hole (or inner rim if inverted cone arrangement)
         if stack_arrangement in ("<<>>", "<>", "inner_to_hole"):
@@ -2245,8 +2343,10 @@ def check_pin_locating(
         statuses.append("INCONCLUSIVE")
         reasons.append("Pin float straddles required center-distance mismatch within sqrt precision bracket.")
 
-    # Worst-case angular repeatability around Z: +/- [(D_A,max - d_A,min) + (D_B,max - d_B,min)] / (2 * L_BC)
-    dtheta_rad = float(((ha_max - da_min) + (hb_max - db_min)) / (2 * L_bc))
+    # T6: clamp negative press-fit interference to 0 so angular free play is NEVER negative!
+    play_a = max(Fraction(0), ha_max - da_min)
+    play_b = max(Fraction(0), hb_max - db_min)
+    dtheta_rad = float((play_a + play_b) / (2 * L_bc))
     return {
         "schema_version": SCHEMA_VERSION,
         "check": "pin_locating",
@@ -2485,6 +2585,51 @@ def _build_parser() -> _SilentArgParser:
     tq.add_argument("--d-km", default=None)
     tq.add_argument("--d0", default=None)
     add_json(tq)
+
+    fs = sub.add_parser("fastener-spring-stack", help="Catalog ISO 4762/DIN 2093, DIN 2092/helical/leaf spring & stack overlap")
+    fs.add_argument("--catalog-standard", default=None)
+    fs.add_argument("--iso-metric-size", default=None)
+    fs.add_argument("--bolt-length", default=None)
+    fs.add_argument("--cad-head-height", default=None)
+    fs.add_argument("--cad-head-dia", default=None)
+    fs.add_argument("--din-2093-series", default=None)
+    fs.add_argument("--spring-kind", default=None)
+    fs.add_argument("--spring-od", default=None)
+    fs.add_argument("--spring-id", default=None)
+    fs.add_argument("--spring-thickness", default=None)
+    fs.add_argument("--spring-free-height", default=None)
+    fs.add_argument("--n-parallel", type=int, default=1)
+    fs.add_argument("--n-series", type=int, default=1)
+    fs.add_argument("--work-deflection", default=None)
+    fs.add_argument("--applied-force-max", default=None)
+    fs.add_argument("--has-guide-element", choices=["true", "false"], default=None)
+    fs.add_argument("--head-od", default=None)
+    fs.add_argument("--washer-od", default=None)
+    fs.add_argument("--washer-id", default=None)
+    fs.add_argument("--hole-dia", default=None)
+    fs.add_argument("--bolt-dia", default=None)
+    fs.add_argument("--stack-arrangement", default=None)
+    add_json(fs)
+
+    pl = sub.add_parser("pin-locating", help="2-pin 3-2-1 locating fit, thermal+positional float & angular play")
+    pl.add_argument("--pin-a-min", required=True)
+    pl.add_argument("--pin-a-max", required=True)
+    pl.add_argument("--hole-a-min", required=True)
+    pl.add_argument("--hole-a-max", required=True)
+    pl.add_argument("--pin-b-min", required=True)
+    pl.add_argument("--pin-b-max", required=True)
+    pl.add_argument("--hole-b-min", required=True)
+    pl.add_argument("--hole-b-max", required=True)
+    pl.add_argument("--center-distance", required=True)
+    pl.add_argument("--combined-pos-mismatch", default=None)
+    pl.add_argument("--center-distance-tol-each", default=None)
+    pl.add_argument("--fixed-side", action="store_true", help="Set removable_side=False")
+    pl.add_argument("--pin-b-kind", default="diamond")
+    pl.add_argument("--diamond-land-width", default=None)
+    pl.add_argument("--slot-length-min", default=None)
+    pl.add_argument("--delta-alpha", default="0")
+    pl.add_argument("--delta-t", default="0")
+    add_json(pl)
     return p
 
 
@@ -2663,11 +2808,57 @@ def main(argv: list[str] | None = None) -> int:
                 d_km_mm=_parse_cli_decimal(ns.d_km, "--d-km"),
                 d0_mm=_parse_cli_decimal(ns.d0, "--d0"),
             )
+        elif ns.cmd == "fastener-spring-stack":
+            guide_flag = None if ns.has_guide_element is None else (ns.has_guide_element == "true")
+            payload = check_fastener_and_spring_stack(
+                catalog_standard=ns.catalog_standard,
+                iso_metric_size=ns.iso_metric_size,
+                bolt_length_mm=_parse_cli_decimal(ns.bolt_length, "--bolt-length"),
+                cad_head_height_mm=_parse_cli_decimal(ns.cad_head_height, "--cad-head-height"),
+                cad_head_dia_mm=_parse_cli_decimal(ns.cad_head_dia, "--cad-head-dia"),
+                din_2093_series=ns.din_2093_series,
+                spring_kind=ns.spring_kind,
+                spring_od_mm=_parse_cli_decimal(ns.spring_od, "--spring-od"),
+                spring_id_mm=_parse_cli_decimal(ns.spring_id, "--spring-id"),
+                spring_thickness_mm=_parse_cli_decimal(ns.spring_thickness, "--spring-thickness"),
+                spring_free_height_mm=_parse_cli_decimal(ns.spring_free_height, "--spring-free-height"),
+                n_parallel=ns.n_parallel,
+                n_series=ns.n_series,
+                work_deflection_mm=_parse_cli_decimal(ns.work_deflection, "--work-deflection"),
+                applied_force_max_n=_parse_cli_decimal(ns.applied_force_max, "--applied-force-max"),
+                has_guide_element=guide_flag,
+                head_od_mm=_parse_cli_decimal(ns.head_od, "--head-od"),
+                washer_od_mm=_parse_cli_decimal(ns.washer_od, "--washer-od"),
+                washer_id_mm=_parse_cli_decimal(ns.washer_id, "--washer-id"),
+                hole_dia_mm=_parse_cli_decimal(ns.hole_dia, "--hole-dia"),
+                bolt_dia_mm=_parse_cli_decimal(ns.bolt_dia, "--bolt-dia"),
+                stack_arrangement=ns.stack_arrangement,
+            )
+        elif ns.cmd == "pin-locating":
+            payload = check_pin_locating(
+                pin_a_dia_min_mm=_parse_cli_decimal(ns.pin_a_min, "--pin-a-min"),
+                pin_a_dia_max_mm=_parse_cli_decimal(ns.pin_a_max, "--pin-a-max"),
+                hole_a_dia_min_mm=_parse_cli_decimal(ns.hole_a_min, "--hole-a-min"),
+                hole_a_dia_max_mm=_parse_cli_decimal(ns.hole_a_max, "--hole-a-max"),
+                pin_b_dia_min_mm=_parse_cli_decimal(ns.pin_b_min, "--pin-b-min"),
+                pin_b_dia_max_mm=_parse_cli_decimal(ns.pin_b_max, "--pin-b-max"),
+                hole_b_dia_min_mm=_parse_cli_decimal(ns.hole_b_min, "--hole-b-min"),
+                hole_b_dia_max_mm=_parse_cli_decimal(ns.hole_b_max, "--hole-b-max"),
+                center_distance_mm=_parse_cli_decimal(ns.center_distance, "--center-distance"),
+                combined_pos_mismatch_mm=_parse_cli_decimal(ns.combined_pos_mismatch, "--combined-pos-mismatch"),
+                center_distance_tol_each_mm=_parse_cli_decimal(ns.center_distance_tol_each, "--center-distance-tol-each"),
+                removable_side=not ns.fixed_side,
+                pin_b_kind=ns.pin_b_kind,
+                diamond_land_width_mm=_parse_cli_decimal(ns.diamond_land_width, "--diamond-land-width"),
+                slot_length_min_mm=_parse_cli_decimal(ns.slot_length_min, "--slot-length-min"),
+                delta_alpha_per_k=_parse_cli_decimal(ns.delta_alpha, "--delta-alpha"),
+                delta_t_k=_parse_cli_decimal(ns.delta_t, "--delta-t"),
+            )
         else:
             return _emit_error(
                 as_json,
                 "INVALID_ARGS",
-                "Provide --input <batch.json|-> or one of: bearing-wall, blind-tap, oring-groove, bolt-torque",
+                "Provide --input <batch.json|-> or one of: bearing-wall, blind-tap, oring-groove, bolt-torque, fastener-spring-stack, pin-locating",
             )
     except FileNotFoundError as exc:
         return _emit_error(as_json, "MISSING_FILE", str(exc))

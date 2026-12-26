@@ -238,25 +238,44 @@ def _eval_derating_curve(
         raise ValueError(f"{label}.points must contain at least one factor > 0")
 
     x_val = op_channels_by_key[x_param]
-    if x_val > pts[-1][0]:
+    # C5: if x_param is '<qty>_max_<unit>' and '<qty>_min_<unit>' also exists, evaluate worst-case across [x_min, x_max]
+    m_x = PARAM_RE.fullmatch(x_param)
+    x_lo = x_val
+    x_hi = x_val
+    if m_x:
+        xq, xb, xu = m_x.group(1), m_x.group(2), m_x.group(3)
+        opp_key = f"{xq}_{'min' if xb == 'max' else 'max'}_{xu}"
+        if opp_key in op_channels_by_key:
+            other_x = op_channels_by_key[opp_key]
+            x_lo = min(x_val, other_x)
+            x_hi = max(x_val, other_x)
+
+    if x_hi > pts[-1][0]:
         return (
             "FAIL",
             None,
-            f"Derating curve {label}: operating {x_param}={float(x_val):.6g} exceeds curve upper limit {float(pts[-1][0]):.6g}.",
+            f"Derating curve {label}: operating {x_param} upper value {float(x_hi):.6g} exceeds curve upper limit {float(pts[-1][0]):.6g}.",
         )
-    if x_val < pts[0][0]:
+    if x_lo < pts[0][0]:
         return (
             "INCONCLUSIVE",
             None,
-            f"Derating curve {label}: operating {x_param}={float(x_val):.6g} is below curve lower limit {float(pts[0][0]):.6g} (unverified cold behavior).",
+            f"Derating curve {label}: operating {x_param} lower value {float(x_lo):.6g} is below curve lower limit {float(pts[0][0]):.6g} (unverified cold behavior).",
         )
-    for i in range(len(pts) - 1):
-        x0, f0 = pts[i]
-        x1, f1 = pts[i + 1]
-        if x0 <= x_val <= x1:
-            f_interp = f0 + (f1 - f0) * (x_val - x0) / (x1 - x0)
-            return ("OK", f_interp, None)
-    raise AssertionError("Unreachable interpolation state")
+
+    def _interp(xv: Fraction) -> Fraction:
+        for i in range(len(pts) - 1):
+            x0, f0 = pts[i]
+            x1, f1 = pts[i + 1]
+            if x0 <= xv <= x1:
+                return f0 + (f1 - f0) * (xv - x0) / (x1 - x0)
+        raise AssertionError("Unreachable interpolation state")
+
+    candidates = [_interp(x_lo), _interp(x_hi)]
+    for kx, kf in pts:
+        if x_lo < kx < x_hi:
+            candidates.append(kf)
+    return ("OK", min(candidates), None)
 
 
 def _lookup_bound_margin(
@@ -302,11 +321,91 @@ def _evaluate_channel_set(
     op_channels_by_key = {f"{q}_{b}_{u}": v for (q, b), (u, v) in op_channels.items()}
     checked_params: list[dict[str, Any]] = []
 
+    # C4: precompute effective derated upper limits across ALL rated max channels so opposite-bound checks
+    # (e.g. P_min_W = 90 W vs derated P_max_W = 80 W) always compare against the true effective interval!
+    eff_max_limits: dict[tuple[str, str], tuple[Fraction | None, Fraction | None, bool, str | None, str | None]] = {}
+    for (rq, rb), (ru, rv) in rated_channels.items():
+        if rb != "max":
+            continue
+        kmax = f"{rq}_max_{ru}"
+        has_op_pos = any(
+            q == rq and u == ru and v > 0 for (q, _), (u, v) in op_channels.items()
+        )
+        need_der = (is_active or has_op_pos) and (kmax in derating_raw or kmax in curve_raw)
+        if not need_der:
+            eff_max_limits[(rq, ru)] = (rv, None, False, None, None)
+            continue
+        if ru.lower() not in DERATABLE_UNITS or rq.lower() in ("t", "temp", "temperature", "ambient"):
+            raise ValueError(
+                f"{prefix}: multiplicative derating on {kmax!r} is allowed only on "
+                f"ratio-scale non-temperature units ({sorted(DERATABLE_UNITS)}); use margin_required instead."
+            )
+        if rv <= 0:
+            raise ValueError(
+                f"{prefix}: multiplicative derating on {kmax!r} requires positive rated maximum (got {float(rv)})."
+            )
+        combined_f = Fraction(1)
+        if kmax in derating_raw:
+            df = _to_fraction(derating_raw[kmax], f"{prefix}.derating_factor.{kmax}")
+            if not (0 < df <= 1):
+                raise ValueError(f"{prefix}.derating_factor.{kmax} must be in (0, 1]")
+            combined_f *= df
+        c_block = False
+        c_st: str | None = None
+        c_rsn: str | None = None
+        if kmax in curve_raw:
+            c_stat, f_curve, c_reason = _eval_derating_curve(
+                curve_raw[kmax], f"{prefix}.derating_curve.{kmax}", op_channels_by_key
+            )
+            if c_stat != "OK":
+                c_block = True
+                c_st = c_stat
+                c_rsn = c_reason
+            else:
+                assert f_curve is not None
+                combined_f *= f_curve
+        if c_block:
+            eff_max_limits[(rq, ru)] = (None, None, True, c_st, c_rsn)
+        else:
+            el = rv * combined_f
+            if el > rv:
+                raise ValueError("Derating cannot expand rated limit")
+            eff_max_limits[(rq, ru)] = (el, combined_f, False, None, None)
+
     for (qty, bound), (op_unit, op_val) in sorted(op_channels.items()):
         key_str = f"{qty}_{bound}_{op_unit}"
         if (qty, bound) not in rated_channels:
             num_statuses.append("INCONCLUSIVE")
             reasons.append(f"{prefix}: Missing datasheet rating for operating parameter '{key_str}'.")
+            # Still check opposite bound if rated so a provable out-of-envelope breach emits FAIL (not just INCONCLUSIVE)
+            opp_b = "max" if bound == "min" else "min"
+            if (qty, opp_b) in rated_channels:
+                opp_u, opp_r = rated_channels[(qty, opp_b)]
+                if opp_u == op_unit:
+                    opp_m = _lookup_bound_margin(margins_raw, qty, opp_b, op_unit, f"{prefix}.margin_required")
+                    if bound == "max" and op_val < (opp_r + opp_m):
+                        num_statuses.append("FAIL")
+                        reasons.append(
+                            f"{prefix}: Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
+                            f"below rated minimum {float(opp_r + opp_m):.6g} {op_unit}."
+                        )
+                    elif bound == "min":
+                        opp_eff_r = opp_r
+                        if (qty, op_unit) in eff_max_limits:
+                            el_o, _, c_blk_o, c_st_o, c_rsn_o = eff_max_limits[(qty, op_unit)]
+                            if c_blk_o:
+                                if c_st_o:
+                                    num_statuses.append(c_st_o)
+                                if c_rsn_o and c_rsn_o not in reasons:
+                                    reasons.append(c_rsn_o)
+                            elif el_o is not None:
+                                opp_eff_r = el_o
+                        if op_val > (opp_eff_r - opp_m):
+                            num_statuses.append("FAIL")
+                            reasons.append(
+                                f"{prefix}: Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
+                                f"above effective rated maximum {float(opp_eff_r - opp_m):.6g} {op_unit}."
+                            )
             continue
         r_unit, r_val = rated_channels[(qty, bound)]
         if r_unit != op_unit:
@@ -320,40 +419,18 @@ def _evaluate_channel_set(
         eff_limit = r_val
         eff_df: Fraction | None = None
         derating_blocked = False
-        apply_derating = (is_active or op_val > 0) and bound == "max" and (key_str in derating_raw or key_str in curve_raw)
-        if apply_derating:
-            if op_unit.lower() not in DERATABLE_UNITS or qty.lower() in ("t", "temp", "temperature", "ambient"):
-                raise ValueError(
-                    f"{prefix}: multiplicative derating on {key_str!r} is allowed only on "
-                    f"ratio-scale non-temperature units ({sorted(DERATABLE_UNITS)}); use margin_required instead."
-                )
-            if r_val <= 0:
-                raise ValueError(
-                    f"{prefix}: multiplicative derating on {key_str!r} requires positive rated maximum (got {float(r_val)})."
-                )
-            combined_f = Fraction(1)
-            if key_str in derating_raw:
-                df = _to_fraction(derating_raw[key_str], f"{prefix}.derating_factor.{key_str}")
-                if not (0 < df <= 1):
-                    raise ValueError(f"{prefix}.derating_factor.{key_str} must be in (0, 1]")
-                combined_f *= df
-            if key_str in curve_raw:
-                c_stat, f_curve, c_reason = _eval_derating_curve(
-                    curve_raw[key_str], f"{prefix}.derating_curve.{key_str}", op_channels_by_key
-                )
-                if c_stat != "OK":
-                    derating_blocked = True
-                    num_statuses.append(c_stat)
-                    if c_reason:
-                        reasons.append(c_reason)
-                else:
-                    assert f_curve is not None
-                    combined_f *= f_curve
-            if not derating_blocked:
-                eff_df = combined_f
-                eff_limit = r_val * combined_f
-                if eff_limit > r_val:
-                    raise ValueError("Derating cannot expand rated limit")
+        if bound == "max" and (qty, op_unit) in eff_max_limits:
+            el, edf, c_blk, c_st, c_rsn = eff_max_limits[(qty, op_unit)]
+            if c_blk:
+                derating_blocked = True
+                if c_st:
+                    num_statuses.append(c_st)
+                if c_rsn:
+                    reasons.append(c_rsn)
+            else:
+                assert el is not None
+                eff_limit = el
+                eff_df = edf
 
         if derating_blocked:
             checked_params.append({
@@ -391,14 +468,26 @@ def _evaluate_channel_set(
                             f"below rated minimum {float(opp_r + opp_margin):.6g} {op_unit}."
                         )
                 else:
-                    opp_headroom = (opp_r - opp_margin) - op_val
+                    # Use EFFECTIVE derated upper limit when comparing op_min against rated max (closes C4!)
+                    opp_eff_r = opp_r
+                    if (qty, op_unit) in eff_max_limits:
+                        el_o, _, c_blk_o, c_st_o, c_rsn_o = eff_max_limits[(qty, op_unit)]
+                        if c_blk_o:
+                            ok = False
+                            if c_st_o:
+                                num_statuses.append(c_st_o)
+                            if c_rsn_o and c_rsn_o not in reasons:
+                                reasons.append(c_rsn_o)
+                        elif el_o is not None:
+                            opp_eff_r = el_o
+                    opp_headroom = (opp_eff_r - opp_margin) - op_val
                     if opp_headroom < 0:
                         ok = False
                         headroom = min(headroom, opp_headroom)
                         num_statuses.append("FAIL")
                         reasons.append(
                             f"{prefix}: Out of envelope: {key_str} operating {float(op_val):.6g} {op_unit} is "
-                            f"above rated maximum {float(opp_r - opp_margin):.6g} {op_unit}."
+                            f"above effective rated maximum {float(opp_eff_r - opp_margin):.6g} {op_unit}."
                         )
 
         if ok and warn_h > 0:
@@ -482,6 +571,15 @@ def _check_safety_interlocks(interlocks: list[dict[str, Any]]) -> dict[str, Any]
             st_list.append("FAIL")
             reasons.append("Missing non-empty 'physical_actuator_id' (safety cutoff must trace to real hardware actuator).")
 
+        # C6: explicitly empty modes_armed=[] means safety function is never armed -> FAIL!
+        if "modes_armed" in row and row["modes_armed"] is not None:
+            modes_declared = _norm_tags(row["modes_armed"], f"safety_interlocks[{iid}].modes_armed")
+            if not modes_declared:
+                st_list.append("FAIL")
+                reasons.append(f"safety_interlocks[{iid}]: explicit empty 'modes_armed' leaves safety function unarmed in all modes.")
+        else:
+            modes_declared = set()
+
         if ftype == "estop":
             sc = row.get("stop_category")
             if _is_bool_like(sc) or not isinstance(sc, int) or sc not in (0, 1, 2):
@@ -508,9 +606,8 @@ def _check_safety_interlocks(interlocks: list[dict[str, Any]]) -> dict[str, Any]
                 reasons.append("normal_stop missing explicit 'separate_from_estop' boolean.")
         elif ftype == "operating_trip":
             narrow = _require_bool(row.get("narrow_band", False), f"safety_interlocks[{iid}].narrow_band")
-            modes = _norm_tags(row.get("modes_armed"), f"safety_interlocks[{iid}].modes_armed")
             perm = row.get("startup_permissive")
-            if narrow and ("ambient_startup" in modes or "startup" in modes):
+            if narrow and ("ambient_startup" in modes_declared or "startup" in modes_declared):
                 if not isinstance(perm, str) or not perm.strip():
                     st_list.append("FAIL")
                     reasons.append(
@@ -549,6 +646,12 @@ def check_cots_envelope(
         raise ValueError("operating_envelope: 'prohibited_environments' is valid only inside 'rated'")
     default_envs = _norm_tags(default_op.get("environments"), "operating_envelope.environments")
 
+    # C2: pre-validate item IDs so top_modes active_items / inactive_items are strict lists of known IDs
+    all_item_ids: set[str] = set()
+    for idx, it in enumerate(items):
+        if isinstance(it, dict) and isinstance(it.get("id"), str) and it["id"].strip():
+            all_item_ids.add(it["id"])
+
     top_modes_raw = spec.get("operating_modes")
     top_modes: list[dict[str, Any]] = []
     if top_modes_raw is not None:
@@ -566,6 +669,26 @@ def check_cots_envelope(
             seen_mnames.add(mname)
             if "prohibited_environments" in mobj:
                 raise ValueError(f"operating_modes[{mname}]: 'prohibited_environments' is valid only inside 'rated'")
+            act_set: set[str] = set()
+            inact_set: set[str] = set()
+            for list_field, target_set in (("active_items", act_set), ("inactive_items", inact_set)):
+                if list_field in mobj and mobj[list_field] is not None:
+                    raw_lst = mobj[list_field]
+                    if not isinstance(raw_lst, list) or not all(isinstance(x, str) and x.strip() for x in raw_lst):
+                        raise ValueError(
+                            f"operating_modes[{mname}].{list_field} must be a list of non-empty item ID strings"
+                        )
+                    for x in raw_lst:
+                        if all_item_ids and x not in all_item_ids:
+                            raise ValueError(
+                                f"operating_modes[{mname}].{list_field} references unknown item id {x!r}"
+                            )
+                        target_set.add(x)
+            both = act_set & inact_set
+            if both:
+                raise ValueError(
+                    f"operating_modes[{mname}]: item(s) {sorted(both)} cannot appear in both active_items and inactive_items"
+                )
             top_modes.append(mobj)
 
     resolved_base = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
@@ -757,7 +880,17 @@ def check_cots_envelope(
                 op_raw.update(item_op)
 
             if override_envs:
-                op_envs = _norm_tags(item_op.get("environments"), f"{cid}.operating.environments") if (item_op and "environments" in item_op) else set()
+                if not isinstance(item_op, dict) or "environments" not in item_op or item_op["environments"] is None:
+                    raise ValueError(
+                        f"{cid}: override_environments=true requires explicit non-empty operating.environments "
+                        "(cannot silently clear global environments)"
+                    )
+                op_envs = _norm_tags(item_op.get("environments"), f"{cid}.operating.environments")
+                if not op_envs:
+                    raise ValueError(
+                        f"{cid}: override_environments=true requires non-empty operating.environments "
+                        "(cannot silently clear global environments)"
+                    )
             else:
                 item_envs = _norm_tags(item_op.get("environments"), f"{cid}.operating.environments") if (isinstance(item_op, dict) and "environments" in item_op) else set()
                 op_envs = default_envs | item_envs
@@ -779,7 +912,7 @@ def check_cots_envelope(
                         f"{cid}.warn_headroom: unknown/unmatched key {wk!r}; "
                         f"expected '<qty>_<unit>' or '<qty>_(min|max)_<unit>' from {sorted(valid_m_keys)}"
                     )
-            valid_d_keys = {f"{q}_max_{u}" for (q, b), (u, _) in op_channels.items() if b == "max"}
+            valid_d_keys = {f"{q}_max_{u}" for (q, _), (u, _) in op_channels.items()}
             for dk in derating_raw:
                 if dk not in valid_d_keys:
                     raise ValueError(
@@ -803,8 +936,16 @@ def check_cots_envelope(
             num_statuses.append(m_st)
             reasons.extend(m_reasons)
         else:
-            # Build effective list of mode specs for this item
-            eff_modes: list[tuple[str, bool, dict[str, Any], set[str]]] = []
+            # C1 / P0-G1: NEVER allow per-item operating_modes to drop global operating_modes!
+            # Merge global modes with optional per-item mode overrides by mode name, plus any item-only modes.
+            item_op = item.get("operating") or {}
+            if item_op and not isinstance(item_op, dict):
+                raise ValueError(f"{cid}.operating must be an object")
+            if "prohibited_environments" in item_op:
+                raise ValueError(f"{cid}.operating: 'prohibited_environments' is valid only inside 'rated'")
+            item_envs = _norm_tags(item_op.get("environments"), f"{cid}.operating.environments") if isinstance(item_op, dict) else set()
+
+            item_modes_by_name: dict[str, dict[str, Any]] = {}
             if item_modes_raw:
                 for mi, mobj in enumerate(item_modes_raw):
                     if not isinstance(mobj, dict):
@@ -812,39 +953,120 @@ def check_cots_envelope(
                     mname = mobj.get("name")
                     if not isinstance(mname, str) or not mname.strip():
                         raise ValueError(f"{cid}.operating_modes[{mi}] requires non-empty 'name'")
-                    is_act = _require_bool(mobj.get("active", True), f"{cid}.operating_modes[{mname}].active")
-                    m_op = dict(default_op)
-                    for k, v in mobj.items():
+                    if mname in item_modes_by_name:
+                        raise ValueError(f"{cid}.operating_modes: duplicate mode name {mname!r}")
+                    if "prohibited_environments" in mobj:
+                        raise ValueError(f"{cid}.operating_modes[{mname}]: 'prohibited_environments' is valid only inside 'rated'")
+                    item_modes_by_name[mname] = mobj
+
+            top_mode_names = {m["name"] for m in top_modes}
+            if top_modes and inactive_modes:
+                unknown_inact = sorted(inactive_modes - top_mode_names)
+                if unknown_inact:
+                    raise ValueError(
+                        f"{cid}.inactive_in_modes references unknown mode name(s) {unknown_inact}; "
+                        f"defined operating_modes: {sorted(top_mode_names)}"
+                    )
+
+            eff_modes: list[tuple[str, bool, dict[str, Any], set[str]]] = []
+            handled_item_modes: set[str] = set()
+            for mobj in top_modes:
+                mname = mobj["name"]
+                inact_list = mobj.get("inactive_items") or []
+                act_list = mobj.get("active_items")
+                if act_list is not None and cid in act_list and mname in inactive_modes:
+                    raise ValueError(
+                        f"{cid}.inactive_in_modes includes {mname!r}, contradicting operating_modes[{mname}].active_items"
+                    )
+                if cid in inact_list or mname in inactive_modes:
+                    is_act = False
+                elif act_list is not None:
+                    is_act = cid in act_list
+                else:
+                    is_act = True
+
+                # B3: default_op -> item_op -> top_modes[mname] so item.operating can NEVER weaken global mode bounds!
+                m_op = dict(default_op)
+                for k, v in item_op.items():
+                    if k != "environments":
+                        m_op[k] = v
+                for k, v in mobj.items():
+                    if k not in ("name", "active_items", "inactive_items", "environments"):
+                        m_op[k] = v
+                m_envs = _norm_tags(mobj.get("environments"), f"operating_modes[{mname}].environments")
+                im_envs: set[str] = set()
+                if mname in item_modes_by_name:
+                    handled_item_modes.add(mname)
+                    im = item_modes_by_name[mname]
+                    if "active" in im:
+                        loc_act = _require_bool(im["active"], f"{cid}.operating_modes[{mname}].active")
+                        if act_list is not None and cid in act_list and not loc_act:
+                            raise ValueError(
+                                f"{cid}.operating_modes[{mname}].active=false contradicts operating_modes[{mname}].active_items"
+                            )
+                        if cid in inact_list and loc_act:
+                            raise ValueError(
+                                f"{cid}.operating_modes[{mname}].active=true contradicts operating_modes[{mname}].inactive_items"
+                            )
+                        is_act = loc_act
+                    # B3: per-item operating_modes[mname] may tighten or add channels, NEVER relax a global mode bound!
+                    glob_ch = _parse_channels(
+                        mobj, f"operating_modes[{mname}]", allow_prohibited=False,
+                        skip_keys={"name", "active_items", "inactive_items"},
+                    )
+                    loc_ch = _parse_channels(
+                        im, f"{cid}.operating_modes[{mname}]", allow_prohibited=False,
+                        skip_keys={"name", "active"},
+                    )
+                    for (lq, lb), (lu, lv) in loc_ch.items():
+                        if (lq, lb) in glob_ch:
+                            gu, gv = glob_ch[(lq, lb)]
+                            if gu != lu:
+                                raise ValueError(
+                                    f"{cid}.operating_modes[{mname}]: unit mismatch for {lq}_{lb} "
+                                    f"({lu!r} vs global {gu!r})"
+                                )
+                            if (lb == "max" and lv < gv) or (lb == "min" and lv > gv):
+                                raise ValueError(
+                                    f"{cid}.operating_modes[{mname}]: local {lq}_{lb}_{lu}={float(lv):g} "
+                                    f"cannot relax global mode demand {float(gv):g}; omit the conflicting global bound "
+                                    "or declare separate zone-specific mode envelopes."
+                                )
+                    for k, v in im.items():
                         if k not in ("name", "active", "environments"):
                             m_op[k] = v
-                    m_envs = _norm_tags(mobj.get("environments"), f"{cid}.operating_modes[{mname}].environments")
-                    eff_envs = m_envs if override_envs else (default_envs | m_envs)
-                    eff_modes.append((mname, is_act, m_op, eff_envs))
-            else:
-                item_op = item.get("operating") or {}
-                if item_op and not isinstance(item_op, dict):
-                    raise ValueError(f"{cid}.operating must be an object")
-                item_envs = _norm_tags(item_op.get("environments"), f"{cid}.operating.environments") if isinstance(item_op, dict) else set()
-                for mobj in top_modes:
-                    mname = mobj["name"]
-                    inact_list = mobj.get("inactive_items") or []
-                    act_list = mobj.get("active_items")
-                    if cid in inact_list or mname in inactive_modes:
-                        is_act = False
-                    elif act_list is not None:
-                        is_act = cid in act_list
-                    else:
-                        is_act = True
-                    m_op = dict(default_op)
-                    for k, v in mobj.items():
-                        if k not in ("name", "active_items", "inactive_items", "environments"):
-                            m_op[k] = v
-                    for k, v in item_op.items():
-                        if k != "environments":
-                            m_op[k] = v
-                    m_envs = _norm_tags(mobj.get("environments"), f"operating_modes[{mname}].environments")
-                    eff_envs = item_envs if override_envs else (default_envs | m_envs | item_envs)
-                    eff_modes.append((mname, is_act, m_op, eff_envs))
+                    im_envs = _norm_tags(im.get("environments"), f"{cid}.operating_modes[{mname}].environments")
+                if override_envs:
+                    eff_envs = im_envs | item_envs
+                    if not eff_envs:
+                        raise ValueError(
+                            f"{cid}[{mname}]: override_environments=true requires non-empty local environments"
+                        )
+                else:
+                    eff_envs = default_envs | m_envs | item_envs | im_envs
+                eff_modes.append((mname, is_act, m_op, eff_envs))
+
+            for mname, mobj in item_modes_by_name.items():
+                if mname in handled_item_modes:
+                    continue
+                is_act = _require_bool(mobj.get("active", True), f"{cid}.operating_modes[{mname}].active")
+                m_op = dict(default_op)
+                for k, v in item_op.items():
+                    if k != "environments":
+                        m_op[k] = v
+                for k, v in mobj.items():
+                    if k not in ("name", "active", "environments"):
+                        m_op[k] = v
+                m_envs = _norm_tags(mobj.get("environments"), f"{cid}.operating_modes[{mname}].environments")
+                if override_envs:
+                    eff_envs = m_envs | item_envs
+                    if not eff_envs:
+                        raise ValueError(
+                            f"{cid}[{mname}]: override_environments=true requires non-empty local environments"
+                        )
+                else:
+                    eff_envs = default_envs | item_envs | m_envs
+                eff_modes.append((mname, is_act, m_op, eff_envs))
 
             # Validate margin/warn/derating keys against union of all modes' active channels
             all_mode_channels: dict[tuple[str, str], tuple[str, Fraction]] = {}
@@ -867,7 +1089,7 @@ def check_cots_envelope(
             for wk in warn_raw:
                 if wk not in valid_m_keys:
                     raise ValueError(f"{cid}.warn_headroom: unknown/unmatched key {wk!r}; expected from {sorted(valid_m_keys)}")
-            valid_d_keys = {f"{q}_max_{u}" for (q, b), (u, _) in all_mode_channels.items() if b == "max"}
+            valid_d_keys = {f"{q}_max_{u}" for (q, _), (u, _) in all_mode_channels.items()}
             for dk in derating_raw:
                 if dk not in valid_d_keys:
                     raise ValueError(f"{cid}.derating_factor: unknown/unmatched key {dk!r}; expected from {sorted(valid_d_keys)}")
@@ -1094,6 +1316,13 @@ def main(argv: list[str] | None = None) -> int:
             )
             for r in it["reasons"]:
                 print(f"      * {r}")
+        if "safety_interlocks" in payload:
+            si = payload["safety_interlocks"]
+            print(f"SAFETY_INTERLOCKS: {si['status']} (count={si['count']})")
+            for row in si["results"]:
+                print(f"  - [{row['status']}] {row['id']} ({row['function_type']})")
+                for r in row["reasons"]:
+                    print(f"      * {r}")
     return EXIT_CODES[payload["status"]]
 
 

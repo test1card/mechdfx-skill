@@ -10,7 +10,7 @@
   "source_artifacts": {
     "cad_step": {
       "path": "rev_a_defective.step",
-      "sha256": "3f6e8a836e99ebc2853fbacecc6287a5061328449e72e858b37853a13f1c785b"
+      "sha256": "69a5b34f615eb43d96e6ab46ac1ad973ed1394320161f95255ab0418992fa7d5"
     }
   },
   "cad_parts": [
@@ -23,7 +23,7 @@
     {
       "part_number": "COV-BOT-01",
       "qty": 1,
-      "mass_each_kg": 2.64541,
+      "mass_each_kg": 2.644476,
       "material": "SS 304"
     },
     {
@@ -41,7 +41,7 @@
     {
       "part_number": "SEAT-RNG-01",
       "qty": 1,
-      "mass_each_kg": 0.044265,
+      "mass_each_kg": 0.042045,
       "material": "Bronze C932"
     },
     {
@@ -70,7 +70,7 @@
     {
       "part_number": "COV-BOT-01",
       "qty": 1,
-      "mass_each_kg": 2.64541,
+      "mass_each_kg": 2.644476,
       "material": "SS 304",
       "balloon": "2",
       "cad_status": "modeled"
@@ -94,7 +94,7 @@
     {
       "part_number": "SEAT-RNG-01",
       "qty": 1,
-      "mass_each_kg": 0.044265,
+      "mass_each_kg": 0.042045,
       "material": "Bronze C932",
       "balloon": "5",
       "cad_status": "modeled"
@@ -127,8 +127,16 @@
       "requires_designator": true
     },
     {
-      "part_number": "TLK-MED-243",
+      "part_number": "ORING-AS568-234",
       "balloon": "9",
+      "qty": 1,
+      "mass_each_kg": 0.004,
+      "material": "FKM 75 Shore A (AS568-234)",
+      "cad_status": "unmodeled_discrete"
+    },
+    {
+      "part_number": "TLK-MED-243",
+      "balloon": "10",
       "qty": "AR",
       "uom": "mL",
       "material": "Medium-Strength Methacrylate Threadlocker",
@@ -188,6 +196,12 @@
     },
     {
       "balloon": "9",
+      "part_number": "ORING-AS568-234",
+      "qty": 1,
+      "material": "FKM 75 Shore A (AS568-234)"
+    },
+    {
+      "balloon": "10",
       "part_number": "TLK-MED-243",
       "qty": "AR",
       "uom": "mL",
@@ -216,5 +230,5 @@
       "k_factor_assumed": 0.2
     }
   ],
-  "declared_total_mass_kg": 4.324188
+  "declared_total_mass_kg": 4.325034
 }

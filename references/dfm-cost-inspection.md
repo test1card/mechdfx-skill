@@ -66,9 +66,9 @@ uncertainty `U`, the physical probe path, and the conformity decision rule (`scr
     `JCGM 106:2012`). **Never verify `<= ±0.02 mm` tolerances with shop calipers (`U ≈ ±0.02–0.03 mm`).**
 - **Surface texture (`ISO 21920-1/-2/-3:2021` vs `ASME B46.1-2019`):**
   - Always declare the governing surface-texture standard on the drawing (never bare `Ra 1.6`).
-  - **`ISO 21920-1:2021`** superseded `ISO 1302`, `ISO 4287`, and `ISO 4288` and changed the default
-    acceptance rule from legacy `16%` to the strict **`T_max` (maximum) rule** — explicitly indicate
-    `T_16%` (per Annex E) if statistical allowance is intended, or risk surprise shop rejections/cost spikes.
+  - **`ISO 21920-1/-2/-3:2021`** superseded `ISO 1302` (`→ 21920-1`), `ISO 4287` (`→ 21920-2`), and `ISO 4288`
+    (`→ 21920-3`), changing the default acceptance rule from legacy `16%` to the strict **`T_max` (maximum) rule** —
+    explicitly indicate `T_16%` (per Annex E) if statistical allowance is intended, or risk surprise shop rejections/cost spikes.
   - Qualitative `Ra` process tiers: `3.2–6.3 µm` as-milled/turned → `1.6 µm` finish mill/turn → `0.4–0.8 µm`
     ground/reamed → `< 0.4 µm` lapped/honed.
 - **Physical datums & general tolerances:** anchor datums to real, rigid, accessible features — **forbid**

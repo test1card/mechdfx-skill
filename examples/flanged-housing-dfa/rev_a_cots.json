@@ -14,7 +14,7 @@
       "part_number": "RTD-STD-100",
       "verified": true,
       "source_type": "primary_datasheet",
-      "datasheet_source": "Generic RTD Datasheet Rev 2, Table 1",
+      "datasheet_source": "Synthetic Training Fixture \u2014 Generic RTD Datasheet Rev 2, Table 1",
       "rated": {
         "T_min_K": 253.15,
         "T_max_K": 398.15,

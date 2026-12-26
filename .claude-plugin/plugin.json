@@ -1,7 +1,7 @@
 {
   "name": "mechdfx",
   "description": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with deterministic Python and OCCT scripts: assembly kinematics, tool/hand access, ergonomics, load-path/support graph and worst-case tolerance stack-up, DFM/metrology inspection, COTS operating envelopes, mode/safety state machines, and CAD-BOM-drawing-schematic SSOT reconciliation. Companion to FEMis.",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "homepage": "https://github.com/test1card/mechdfx-skill",
   "repository": "https://github.com/test1card/mechdfx-skill",
   "author": {

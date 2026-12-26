@@ -63,6 +63,8 @@ def test_all_six_json_schemas_valid_draft_2020_12_and_validate_fixtures():
         ("tolerance_batch.schema.json", json.loads((EX_DIR / "rev_b_tolerance.json").read_text(encoding="utf-8"))),
         ("ergonomics.schema.json", json.loads((EX_DIR / "rev_a_ergonomics.json").read_text(encoding="utf-8"))),
         ("ergonomics.schema.json", json.loads((EX_DIR / "rev_b_ergonomics.json").read_text(encoding="utf-8"))),
+        ("dfm_inspection.schema.json", json.loads((EX_DIR / "rev_a_dfm.json").read_text(encoding="utf-8"))),
+        ("dfm_inspection.schema.json", json.loads((EX_DIR / "rev_b_dfm.json").read_text(encoding="utf-8"))),
         ("cots_envelope.schema.json", json.loads((EX_DIR / "rev_a_cots.json").read_text(encoding="utf-8"))),
         ("cots_envelope.schema.json", json.loads((EX_DIR / "rev_b_cots.json").read_text(encoding="utf-8"))),
         ("ssot_package.schema.json", json.loads((EX_DIR / "rev_a_ssot.json").read_text(encoding="utf-8"))),
@@ -234,6 +236,7 @@ def test_print_schema_and_schema_code_enum_oneof_parity():
     assert set(t_oneof["fastener_and_spring_stack"]["catalog_standard"]["oneOf"][0]["enum"]) == set(tbc.CATALOG_STANDARDS)
     assert set(t_oneof["fastener_and_spring_stack"]["iso_metric_size"]["oneOf"][0]["enum"]) == set(tbc.ISO_METRIC_PRESETS)
     assert set(t_oneof["fastener_and_spring_stack"]["spring_kind"]["oneOf"][0]["enum"]) == set(tbc.SPRING_KINDS)
+    assert set(t_oneof["fastener_and_spring_stack"]["stack_arrangement"]["oneOf"][0]["enum"]) == set(tbc.STACK_ARRANGEMENTS)
     assert set(t_oneof["fastener_and_spring_stack"]["support_condition"]["oneOf"][0]["enum"]) == set(tbc.LEAF_SUPPORT_CONDITIONS)
     assert set(t_oneof["pin_locating"]["pin_b_kind"]["enum"]) == set(tbc.PIN_B_KINDS)
 
@@ -258,12 +261,22 @@ def test_print_schema_and_schema_code_enum_oneof_parity():
         set(cec.AUTHORITATIVE_SOURCE_TYPES) | set(cec.NON_AUTHORITATIVE_SOURCE_TYPES)
     )
     assert set(c_props["safety_interlocks"]["items"]["properties"]["function_type"]["enum"]) == set(cec.INTERLOCK_FUNCTIONS)
+    # estop must require stop_category in schema (parity with Python validator)
+    c_validator = Draft202012Validator(loaded_schemas["cots_envelope.schema.json"])
+    with pytest.raises(ValidationError):
+        c_validator.validate({
+            "items": [{"id": "X", "part_number": "P1"}],
+            "safety_interlocks": [{"id": "E1", "function_type": "estop"}],
+        })
 
     s_props = loaded_schemas["ssot_package.schema.json"]["properties"]
+    assert set(s_props["document_header"]["properties"].keys()) == set(ssot.DOCUMENT_HEADER_KEYS)
     assert set(s_props["bom_items"]["items"]["properties"]["cad_status"]["enum"]) == set(ssot.CAD_STATUSES)
     assert set(s_props["bom_items"]["items"]["properties"]["definition_type"]["oneOf"][0]["enum"]) == set(ssot.DEFINITION_TYPES)
     assert set(s_props["schematic_designators"]["items"]["properties"]["scope"]["enum"]) == set(ssot.DESIGNATOR_SCOPES)
     assert set(s_props["bom_designators"]["items"]["properties"]["scope"]["enum"]) == set(ssot.DESIGNATOR_SCOPES)
 
-    a_tool_kinds = {b["properties"]["kind"]["const"] for b in loaded_schemas["assembly_plan.schema.json"]["properties"]["tool_checks"]["items"]["oneOf"]}
+    a_props = loaded_schemas["assembly_plan.schema.json"]["properties"]
+    a_tool_kinds = {b["properties"]["kind"]["const"] for b in a_props["tool_checks"]["items"]["oneOf"]}
     assert a_tool_kinds == {"cylinder", "wrench_arc", "stepped_cylinder", "line_segment_cylinder", "full_revolution"}
+    assert set(a_props["support_checks"]["items"]["properties"]["bearing_mechanism"]["enum"]) == set(cda.BEARING_MECHANISMS)

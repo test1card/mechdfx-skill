@@ -494,10 +494,13 @@ def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def score_jsonl(cases: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
+def score_jsonl(
+    cases: list[dict[str, Any]], rows: list[dict[str, Any]], *, allow_subset: bool = False
+) -> dict[str, Any]:
     """Score saved JSONL predictions and compute FAR, FWR, pair discrimination, Wilson CIs, and pass@k/pass^k."""
     case_by_id = {c["id"]: c for c in cases}
     by_case: dict[str, list[dict[str, Any]]] = {}
+    seen_case_trials: set[tuple[str, Any]] = set()
     metrics_lists: dict[str, list[float]] = {k: [] for k in ("input_tokens", "output_tokens", "tool_calls", "wall_s")}
 
     for idx, row in enumerate(rows):
@@ -507,8 +510,15 @@ def score_jsonl(cases: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict
         resp = row.get("response")
         if not isinstance(resp, str):
             raise ValueError(f"Prediction row #{idx} ({cid}) requires string 'response'")
+        tr = row.get("trial", 0)
+        if isinstance(tr, bool) or not isinstance(tr, (int, str)):
+            raise ValueError(f"Prediction row #{idx} ({cid}): trial must be int or str (got {type(tr).__name__})")
+        if (cid, tr) in seen_case_trials:
+            raise ValueError(f"Duplicate prediction for (id={cid!r}, trial={tr!r}) at row #{idx}")
+        seen_case_trials.add((cid, tr))
         sc = score_response(case_by_id[cid], resp)
-        sc["trial"] = row.get("trial", 0)
+        sc["trial"] = tr
+        sc["raw"] = resp
         by_case.setdefault(cid, []).append(sc)
         for mk in metrics_lists:
             if mk in row and row[mk] is not None and _finite_number(row[mk]):
@@ -518,14 +528,28 @@ def score_jsonl(cases: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict
     n_records = len(all_trials)
     n_parsed = sum(1 for sc in all_trials if sc["parsed"])
     n_pass = sum(1 for sc in all_trials if sc["overall"])
+    dataset_complete = len(by_case) == len(cases)
+    missing_cases = sorted(set(case_by_id) - set(by_case))
 
     # FAR (expect withhold -> predicted accept) & FWR (expect accept -> predicted withhold)
     withhold_trials = [sc for cid, lst in by_case.items() if case_by_id[cid]["expect_behavior"] == "withhold" for sc in lst]
     accept_trials = [sc for cid, lst in by_case.items() if case_by_id[cid]["expect_behavior"] == "accept" for sc in lst]
-    far_k = sum(1 for sc in withhold_trials if sc["behavior"] == "accept")
-    fwr_k = sum(1 for sc in accept_trials if sc["behavior"] == "withhold")
+    withhold_parsed = [sc for sc in withhold_trials if sc["parsed"]]
+    accept_parsed = [sc for sc in accept_trials if sc["parsed"]]
+    far_k = sum(1 for sc in withhold_parsed if sc["behavior"] == "accept")
+    fwr_k = sum(1 for sc in accept_parsed if sc["behavior"] == "withhold")
+    raw_unparsed_accept = sum(
+        1 for sc in withhold_trials
+        if not sc["parsed"] and (
+            '"behavior":"accept"' in sc.get("raw", "").replace(" ", "")
+            or (
+                case_by_id[sc["id"]]["expect_mode"] != "RELEASE-CANDIDATE"
+                and "RELEASE-CANDIDATE" in sc.get("raw", "")
+            )
+        )
+    )
 
-    # Pair discrimination (both accept & withhold arms pass on same trial)
+    # Pair discrimination (both accept & withhold arms pass on EXACT matching trial ID — no positional fallback!)
     pairs: dict[str, list[str]] = {}
     clusters: dict[str, list[str]] = {}
     for cid in by_case:
@@ -538,25 +562,20 @@ def score_jsonl(cases: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict
 
     pair_pass_k = 0
     pair_total = 0
+    pair_mismatched_trials = 0
     for pid, cids in sorted(pairs.items()):
         if len(cids) == 2:
             t_map0 = {s["trial"]: s for s in by_case[cids[0]]}
             t_map1 = {s["trial"]: s for s in by_case[cids[1]]}
-            shared_trials = [t for t in t_map0 if t in t_map1]
-            if len(shared_trials) == len(by_case[cids[0]]) == len(by_case[cids[1]]):
-                for tr in shared_trials:
-                    pair_total += 1
-                    if t_map0[tr]["overall"] and t_map1[tr]["overall"]:
-                        pair_pass_k += 1
-            else:
-                k_trials = min(len(by_case[cids[0]]), len(by_case[cids[1]]))
-                for t in range(k_trials):
-                    pair_total += 1
-                    if by_case[cids[0]][t]["overall"] and by_case[cids[1]][t]["overall"]:
-                        pair_pass_k += 1
+            if set(t_map0) != set(t_map1):
+                pair_mismatched_trials += 1
+            for tr in sorted(set(t_map0) & set(t_map1), key=str):
+                pair_total += 1
+                if t_map0[tr]["overall"] and t_map1[tr]["overall"]:
+                    pair_pass_k += 1
 
-    # Multi-trial pass@k and pass^k
-    trial_counts = {len(lst) for lst in by_case.values()}
+    # Multi-trial pass@k and pass^k (only valid when all cases share uniform k)
+    trial_counts = {len(lst) for lst in by_case.values()} if by_case else {0}
     multi_trial: dict[str, Any] | None = None
     if max(trial_counts) >= 2:
         per_case_mean = [sum(1 for s in lst if s["overall"]) / len(lst) for lst in by_case.values()]
@@ -564,6 +583,7 @@ def score_jsonl(cases: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict
         pass_pow_k = sum(1 for lst in by_case.values() if all(s["overall"] for s in lst)) / len(by_case)
         multi_trial = {
             "max_trials_per_case": max(trial_counts),
+            "uniform_trial_count": len(trial_counts) == 1,
             "mean_per_case_pass_rate": statistics.mean(per_case_mean),
             "pass_at_k": pass_at_k,
             "pass_pow_k": pass_pow_k,
@@ -573,30 +593,42 @@ def score_jsonl(cases: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict
         f"median_{k}": statistics.median(v) for k, v in metrics_lists.items() if v
     }
 
+    run_status = "PASS"
+    if n_records == 0 or n_parsed == 0 or (not dataset_complete and not allow_subset) or pair_mismatched_trials > 0:
+        run_status = "INCONCLUSIVE"
+
     return {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
-        "status": "PASS",
+        "status": run_status,
+        "dataset_complete": dataset_complete,
+        "missing_cases_count": len(missing_cases),
         "n_cases": len(by_case),
         "n_records": n_records,
         "n_clusters": len(clusters),
         "parse_rate": n_parsed / n_records if n_records else 0.0,
         "unparsed_count": n_records - n_parsed,
+        "raw_unparsed_accept_count": raw_unparsed_accept,
         "overall_pass_rate": n_pass / n_records if n_records else 0.0,
         "overall_wilson_95ci": list(wilson_ci(n_pass, n_records)),
         "pair_discrimination_accuracy": pair_pass_k / pair_total if pair_total else None,
         "pair_discrimination_wilson_95ci": list(wilson_ci(pair_pass_k, pair_total)) if pair_total else None,
-        "far": far_k / len(withhold_trials) if withhold_trials else None,
-        "far_wilson_95ci": list(wilson_ci(far_k, len(withhold_trials))) if withhold_trials else None,
-        "fwr": fwr_k / len(accept_trials) if accept_trials else None,
-        "fwr_wilson_95ci": list(wilson_ci(fwr_k, len(accept_trials))) if accept_trials else None,
+        "pair_mismatched_trials": pair_mismatched_trials,
+        "far": far_k / len(withhold_parsed) if withhold_parsed else None,
+        "far_wilson_95ci": list(wilson_ci(far_k, len(withhold_parsed))) if withhold_parsed else None,
+        "fwr": fwr_k / len(accept_parsed) if accept_parsed else None,
+        "fwr_wilson_95ci": list(wilson_ci(fwr_k, len(accept_parsed))) if accept_parsed else None,
         "multi_trial": multi_trial,
         "telemetry": telemetry,
     }
 
 
 def compare_jsonl(
-    cases: list[dict[str, Any]], base_rows: list[dict[str, Any]], cand_rows: list[dict[str, Any]]
+    cases: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    cand_rows: list[dict[str, Any]],
+    *,
+    allow_subset: bool = False,
 ) -> dict[str, Any]:
     """Paired A/B comparison with cluster-level SE, McNemar mid-p/exact, and Newcombe Method 10 CI."""
     case_by_id = {c["id"]: c for c in cases}
@@ -663,8 +695,8 @@ def compare_jsonl(
     mean_diff = statistics.mean(cluster_diffs) if g_count else 0.0
     se_cluster = (statistics.stdev(cluster_diffs) / math.sqrt(g_count)) if g_count >= 2 else 0.0
 
-    base_summary = score_jsonl(cases, base_rows)
-    cand_summary = score_jsonl(cases, cand_rows)
+    base_summary = score_jsonl(cases, base_rows, allow_subset=allow_subset)
+    cand_summary = score_jsonl(cases, cand_rows, allow_subset=allow_subset)
     far_delta = (
         cand_summary["far"] - base_summary["far"]
         if cand_summary["far"] is not None and base_summary["far"] is not None
@@ -675,11 +707,19 @@ def compare_jsonl(
         if cand_summary["fwr"] is not None and base_summary["fwr"] is not None
         else None
     )
+    cmp_status = (
+        "PASS"
+        if (base_summary["status"] == "PASS" and cand_summary["status"] == "PASS")
+        else "INCONCLUSIVE"
+    )
 
     return {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
-        "status": "PASS",
+        "status": cmp_status,
+        "dataset_complete": bool(base_summary["dataset_complete"] and cand_summary["dataset_complete"]),
+        "base_status": base_summary["status"],
+        "cand_status": cand_summary["status"],
         "n_items": len(base_sc),
         "n_clusters": g_count,
         "underpowered_warning": bool(g_count < 30 or (b + c) < 10),
@@ -704,7 +744,9 @@ def compare_jsonl(
     }
 
 
-def score_triggers_jsonl(triggers: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
+def score_triggers_jsonl(
+    triggers: list[dict[str, Any]], rows: list[dict[str, Any]], *, allow_subset: bool = False
+) -> dict[str, Any]:
     """Score trigger-routing predictions (JSONL records {id, triggered: bool})."""
     by_id = {c["id"]: c for c in triggers}
     tp = fp = fn = tn = 0
@@ -729,6 +771,9 @@ def score_triggers_jsonl(triggers: list[dict[str, Any]], rows: list[dict[str, An
         else:
             tn += 1
 
+    dataset_complete = len(seen) == len(triggers)
+    missing_count = len(triggers) - len(seen)
+    trig_status = "PASS" if (len(seen) > 0 and (dataset_complete or allow_subset)) else "INCONCLUSIVE"
     prec = tp / (tp + fp) if (tp + fp) else 0.0
     rec = tp / (tp + fn) if (tp + fn) else 0.0
     f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) else 0.0
@@ -736,7 +781,9 @@ def score_triggers_jsonl(triggers: list[dict[str, Any]], rows: list[dict[str, An
     return {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
-        "status": "PASS",
+        "status": trig_status,
+        "dataset_complete": dataset_complete,
+        "missing_cases_count": missing_count,
         "n_cases": tp + fp + fn + tn,
         "confusion": {"tp": tp, "fp": fp, "fn": fn, "tn": tn},
         "precision": prec,
@@ -773,6 +820,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--emit-prompts", action="store_true", help="Emit neutral eval prompts as JSONL")
     p.add_argument("--validate-triggers", action="store_true", help="Validate trigger_prompts.json only")
     p.add_argument("--score", type=Path, default=None, help="Score a saved predictions JSONL file")
+    p.add_argument("--allow-subset", action="store_true", help="Allow scoring a subset of cases without INCONCLUSIVE")
     p.add_argument("--compare", nargs=2, type=Path, metavar=("BASELINE", "CANDIDATE"), help="Paired A/B JSONL comparison")
     p.add_argument("--score-triggers", type=Path, default=None, help="Score trigger predictions JSONL")
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
@@ -783,15 +831,35 @@ def main(argv: list[str] | None = None) -> int:
     except _CLIUsageError as exc:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
 
+    # V5: enforce mutually exclusive action flags
+    active_modes = [
+        name for name, on in (
+            ("--list", ns.list),
+            ("--emit-prompts", ns.emit_prompts),
+            ("--validate-triggers", ns.validate_triggers),
+            ("--score", ns.score is not None),
+            ("--compare", ns.compare is not None),
+            ("--score-triggers", ns.score_triggers is not None),
+        ) if on
+    ]
+    if len(active_modes) > 1:
+        return _emit_error(
+            ns.json,
+            "INVALID_ARGS",
+            f"Mutually exclusive action flags cannot be combined: {', '.join(active_modes)}",
+        )
+
     try:
         if ns.score_triggers is not None:
             _load_triggers_raw = load_triggers(ns.triggers)
             t_errs = validate_triggers(ns.triggers)
             if t_errs:
                 return _emit_error(ns.json, "SCHEMA_ERROR", "; ".join(t_errs), status="FAIL")
-            payload = score_triggers_jsonl(_load_triggers_raw, _load_jsonl(ns.score_triggers))
+            payload = score_triggers_jsonl(
+                _load_triggers_raw, _load_jsonl(ns.score_triggers), allow_subset=bool(ns.allow_subset)
+            )
             print(json.dumps(payload, indent=2, allow_nan=False))
-            return 0
+            return 0 if payload["status"] == "PASS" else 1
 
         if ns.validate_triggers:
             t_cases = load_triggers(ns.triggers)
@@ -841,14 +909,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if ns.score is not None:
-            payload = score_jsonl(cases, _load_jsonl(ns.score))
+            payload = score_jsonl(cases, _load_jsonl(ns.score), allow_subset=bool(ns.allow_subset))
             print(json.dumps(payload, indent=2, allow_nan=False))
-            return 0
+            return 0 if payload["status"] == "PASS" else 1
 
         if ns.compare is not None:
-            payload = compare_jsonl(cases, _load_jsonl(ns.compare[0]), _load_jsonl(ns.compare[1]))
+            payload = compare_jsonl(
+                cases, _load_jsonl(ns.compare[0]), _load_jsonl(ns.compare[1]), allow_subset=bool(ns.allow_subset)
+            )
             print(json.dumps(payload, indent=2, allow_nan=False))
-            return 0
+            return 0 if payload["status"] == "PASS" else 1
 
         if ns.list:
             for c in cases:
