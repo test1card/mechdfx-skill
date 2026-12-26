@@ -215,6 +215,49 @@ def _to_finite_float(val: object, name: str) -> float:
     return fv
 
 
+def _to_exact_json_number(val: object, name: str) -> float:
+    """Validate a finite numeric value via exact Decimal and fail closed on ANY IEEE-754 float64 precision loss (N7)."""
+    if _is_bool_like(val):
+        raise ValueError(f"{name} must be a finite real number, got bool")
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f"{name} must be finite")
+        dec = val
+    elif isinstance(val, int):
+        dec = Decimal(val)
+    elif isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite")
+        dec = Decimal(repr(val))
+    elif isinstance(val, Fraction):
+        try:
+            fv = float(val)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(f"{name} out of finite float64 range: {val!r}") from exc
+        if not math.isfinite(fv):
+            raise ValueError(f"{name} out of finite float64 range: {val!r}")
+        if Fraction(Decimal(repr(fv))) != val:
+            raise ValueError(
+                f"{name} ({val}) loses precision in IEEE-754 float64 JSON export ({fv!r}); "
+                "rejected fail-closed (use a finer unit or exact representable value)."
+            )
+        return fv
+    else:
+        raise ValueError(f"{name} must be a finite real number, got {type(val).__name__}")
+    try:
+        fv = float(dec)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} out of finite float64 range: {val!r}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} out of finite float64 range: {val!r}")
+    if Decimal(repr(fv)) != dec:
+        raise ValueError(
+            f"{name} ({dec}) loses precision in IEEE-754 float64 JSON export ({fv!r}); "
+            "rejected fail-closed (use a finer unit or exact representable value)."
+        )
+    return fv
+
+
 def _to_exact_decimal(val: object, name: str) -> Decimal:
     if _is_bool_like(val):
         raise ValueError(f"{name} must be a finite real number, got bool")
@@ -484,6 +527,19 @@ def validate_upstream_cad_artifact(
         if mode not in allowed_modes:
             raise ValueError(f"{label}.mode={mode!r} not in allowed modes {sorted(allowed_modes)}")
 
+    env_rev = env.get("revision")
+    if env_rev is not None and (not isinstance(env_rev, str) or not env_rev.strip()):
+        raise ValueError(f"{label}.triad_envelope.revision must be a non-empty string or null")
+    top_rev = obj.get("revision")
+    if top_rev is not None:
+        if not isinstance(top_rev, str) or not top_rev.strip():
+            raise ValueError(f"{label}.revision must be a non-empty string or null")
+        if env_rev is not None and top_rev.strip() != env_rev.strip():
+            raise ValueError(
+                f"{label}: revision mismatch between top-level ({top_rev.strip()!r}) "
+                f"and triad_envelope ({env_rev.strip()!r})"
+            )
+
     env_sha = normalize_sha256(env.get("cad_sha256"), f"{label}.triad_envelope.cad_sha256")
     step_sha = normalize_sha256(obj.get("step_sha256"), f"{label}.step_sha256")
     if env_sha is None:
@@ -632,16 +688,16 @@ def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requir
     op = crit.get("op")
     if op not in CRITERION_OPS:
         raise ValueError(f"{context}.criterion.op must be one of {sorted(CRITERION_OPS)}")
-    limit_val = _to_finite_float(crit.get("limit"), f"{context}.criterion.limit")
+    limit_val = _to_exact_json_number(crit.get("limit"), f"{context}.criterion.limit")
 
     abs_tol_val: float | None = None
     rel_tol_val: float | None = None
     if crit.get("abs_tol") is not None:
-        abs_tol_val = _to_finite_float(crit["abs_tol"], f"{context}.criterion.abs_tol")
+        abs_tol_val = _to_exact_json_number(crit["abs_tol"], f"{context}.criterion.abs_tol")
         if abs_tol_val < 0:
             raise ValueError(f"{context}.criterion.abs_tol must be >= 0")
     if crit.get("rel_tol") is not None:
-        rel_tol_val = _to_finite_float(crit["rel_tol"], f"{context}.criterion.rel_tol")
+        rel_tol_val = _to_exact_json_number(crit["rel_tol"], f"{context}.criterion.rel_tol")
         if rel_tol_val < 0:
             raise ValueError(f"{context}.criterion.rel_tol must be >= 0")
     if op == "within":
@@ -978,12 +1034,21 @@ def _measure_gap_from_step(
     return g_um, min_gap_mm, eff_ktol, cad_sha, collided
 
 
+def _extract_upstream_cad_revision(obj: dict[str, Any]) -> str | None:
+    env = obj.get("triad_envelope")
+    if isinstance(env, dict) and isinstance(env.get("revision"), str) and env["revision"].strip():
+        return env["revision"].strip()
+    if isinstance(obj.get("revision"), str) and obj["revision"].strip():
+        return obj["revision"].strip()
+    return None
+
+
 def _extract_gap_from_cad_report(
     report_path: Path,
     profile_id: str,
     caller_ktol_mm: Any = 0,
-) -> tuple[int, float, float, str, bool, str, list[str], str]:
-    """Extract verified g_cad_min_um from a cad_dfa_audit.py JSON report (strict envelope + provenance + status + tol)."""
+) -> tuple[int, float, float, str, bool, str, list[str], str, str | None]:
+    """Extract verified g_cad_min_um from a cad_dfa_audit.py JSON report (strict envelope + revision + provenance + status + tol)."""
     if not report_path.is_file():
         raise FileNotFoundError(f"CAD report file does not exist: {report_path}")
     rep = _loads_exact(report_path.read_text(encoding="utf-8"))
@@ -994,6 +1059,7 @@ def _extract_gap_from_cad_report(
         allowed_statuses={"PASS"},
         label="cad_report",
     )
+    up_rev = _extract_upstream_cad_revision(rep)
 
     profiles = rep.get("clearance_profiles")
     if not isinstance(profiles, list):
@@ -1065,7 +1131,7 @@ def _extract_gap_from_cad_report(
 
     collided = bool(worst.get("collision", False))
     g_um = 0 if collided else _conservative_mm_to_floor_um(gap_dec, eff_ktol_dec)
-    return g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided, up_status, dedupe_strings(up_lims), rep_gap_prov
+    return g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided, up_status, dedupe_strings(up_lims), rep_gap_prov, up_rev
 
 
 def _extract_gap_from_cad_facts(
@@ -1073,7 +1139,7 @@ def _extract_gap_from_cad_facts(
     part_a: str,
     part_b: str,
     caller_ktol_mm: Any = 0,
-) -> tuple[int, float, float, str, bool, str, list[str], str]:
+) -> tuple[int, float, float, str, bool, str, list[str], str, str | None]:
     """Extract verified g_cad_min_um from a cad_dfa_audit.py --export-cad-facts JSON file."""
     if not facts_path.is_file():
         raise FileNotFoundError(f"CAD facts file does not exist: {facts_path}")
@@ -1085,6 +1151,7 @@ def _extract_gap_from_cad_facts(
         allowed_statuses={"DIAGNOSTIC", "PASS"},
         label="cad_facts",
     )
+    up_rev = _extract_upstream_cad_revision(facts)
     # Filter only the routine extraction-only disclosure when status is valid DIAGNOSTIC; preserve all real blockers
     up_lims = [
         lim for lim in raw_up_lims
@@ -1121,7 +1188,7 @@ def _extract_gap_from_cad_facts(
         g_um = min(g_from_mm, rec_um)
     else:
         g_um = g_from_mm
-    return g_um, float(gap_dec), float(cal_ktol_dec), cad_sha, collided, eff_up_status, dedupe_strings(up_lims), rec_prov
+    return g_um, float(gap_dec), float(cal_ktol_dec), cad_sha, collided, eff_up_status, dedupe_strings(up_lims), rec_prov, up_rev
 
 
 def build_working_clearance_cad(
@@ -1165,13 +1232,16 @@ def build_working_clearance_cad(
     dg_asm_um = _to_nonneg_int(spec.get("dg_asm_um"), "dg_asm_um")
     g_req_um = _to_nonneg_int(spec["g_req_um"], "g_req_um") if spec.get("g_req_um") is not None else None
     ktol_raw = spec.get("kernel_tol_mm", Decimal("1e-6"))
-    ktol_mm = _to_finite_float(ktol_raw, "kernel_tol_mm")
-    if ktol_mm < 0:
+    ktol_dec = _to_exact_decimal(ktol_raw, "kernel_tol_mm")
+    if ktol_dec < 0:
         raise ValueError("kernel_tol_mm must be >= 0")
+    _to_exact_json_number(ktol_dec, "kernel_tol_mm")
 
     revision = spec.get("revision")
     if revision is not None and (not isinstance(revision, str) or not revision.strip()):
         raise ValueError("revision must be a non-empty string or null")
+    caller_rev: str | None = revision.strip() if isinstance(revision, str) else None
+    effective_rev: str | None = caller_rev
     mode = spec.get("mode")
     if mode is not None and (not isinstance(mode, str) or not mode.strip()):
         raise ValueError("mode must be a non-empty string or null")
@@ -1230,10 +1300,18 @@ def build_working_clearance_cad(
         full_rp = rp if rp.is_absolute() else (resolved_base / rp)
         (
             g_cad_min_um, measured_mm, eff_ktol_used, rep_sha, collided,
-            upstream_status, upstream_lims, rep_gap_prov,
+            upstream_status, upstream_lims, rep_gap_prov, up_rev,
         ) = _extract_gap_from_cad_report(full_rp, pid.strip(), caller_ktol_mm=ktol_raw)
         if explicit_sha is not None and explicit_sha != rep_sha:
             raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD report {rep_sha}")
+        # N10: inherit upstream CAD report revision and reject conflicting caller revision fail-closed!
+        if up_rev is not None:
+            if caller_rev is not None and caller_rev != up_rev:
+                raise ValueError(
+                    f"Revision mismatch: caller revision={caller_rev!r} != upstream cad_report revision={up_rev!r} "
+                    "(silently overwriting upstream CAD revision is prohibited)."
+                )
+            effective_rev = up_rev
         cad_sha = rep_sha
         # M2: preserve upstream report/profile provenance (NEVER silently upgrade agent_assumption -> measured_cad!)
         if "g_cad_min_um" in prov and prov["g_cad_min_um"] != rep_gap_prov:
@@ -1249,11 +1327,20 @@ def build_working_clearance_cad(
             raise ValueError("cad_facts_path requires non-empty 'part_a' and 'part_b'")
         fp = Path(str(spec["cad_facts_path"]))
         full_fp = fp if fp.is_absolute() else (resolved_base / fp)
-        g_cad_min_um, measured_mm, eff_ktol_used, facts_sha, collided, upstream_status, upstream_lims, rec_prov = _extract_gap_from_cad_facts(
-            full_fp, pa.strip(), pb.strip(), caller_ktol_mm=ktol_raw
-        )
+        (
+            g_cad_min_um, measured_mm, eff_ktol_used, facts_sha, collided,
+            upstream_status, upstream_lims, rec_prov, up_rev,
+        ) = _extract_gap_from_cad_facts(full_fp, pa.strip(), pb.strip(), caller_ktol_mm=ktol_raw)
         if explicit_sha is not None and explicit_sha != facts_sha:
             raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD facts {facts_sha}")
+        # N10: inherit upstream CAD facts revision and reject conflicting caller revision fail-closed!
+        if up_rev is not None:
+            if caller_rev is not None and caller_rev != up_rev:
+                raise ValueError(
+                    f"Revision mismatch: caller revision={caller_rev!r} != upstream cad_facts revision={up_rev!r} "
+                    "(silently overwriting upstream CAD revision is prohibited)."
+                )
+            effective_rev = up_rev
         cad_sha = facts_sha
         # Preserve upstream measurement provenance (NEVER silently upgrade agent_assumption -> measured_cad!)
         if "g_cad_min_um" in prov and prov["g_cad_min_um"] != rec_prov:
@@ -1348,7 +1435,7 @@ def build_working_clearance_cad(
         check_type="working_clearance_cad",
         input_sha256=in_sha,
         cad_sha256=cad_sha,
-        revision=revision.strip() if isinstance(revision, str) else None,
+        revision=effective_rev,
         modes_checked=[mode.strip()] if isinstance(mode, str) else [],
         checked_items=["g_cad_min_um", "dg_mfg_um", "dg_asm_um"],
         skipped_checks=[],

@@ -1352,3 +1352,143 @@ def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
         assert r_tiny["status"] == "INCONCLUSIVE"
         assert r_tiny["bom_qty_classification"]["CONS-MLI"]["qty_milli"] == 0
         assert any("rounds to 0 milli" in lim for lim in r_tiny["open_limitations"])
+
+
+def test_astra_reaudit_n7_exact_decimal_limit_and_n10_upstream_revision(tmp_path):
+    """Direct regressions for Astra Re-Audit P0 N7 (no float64 limit truncation) and P1 N10 (CAD revision binding)."""
+    sha = "b" * 64
+
+    # --- N7 (P0): 1050.0000000000000001 um MUST NOT silently truncate to 1050.0 via float64! ---
+    base_req = {
+        "schema": "triad_requirement.v1",
+        "id": "CLR-001",
+        "statement": "Guaranteed working radial clearance >= 1050.0000000000000001 um",
+        "source_ref": "Spec 3.2",
+        "mode": "cold_operating",
+        "load_spec": "17 W",
+        "target_object": "Shield-to-Vessel",
+        "verification_method": "analysis",
+        "owner_tool": "engcert",
+        "criterion": {"metric": "g_work_min_um", "op": ">=", "limit": "VAL", "unit": "um"},
+        "depends_on": ["material:S1"],
+        "analysis_status": "PASS",
+        "experimental_status": "NOT_REQUIRED",
+    }
+
+    # Precision-losing JSON literal 1050.0000000000000001 rejected fail-closed (exit 64, NEVER PASS 1050.0!)
+    raw_trunc = json.dumps(base_req).replace('"VAL"', "1050.0000000000000001")
+    rc_t, p_t = _run_json("triad_contract.py", ["validate-requirement", "--input", "-"], stdin_text=raw_trunc)
+    assert rc_t == 64 and p_t["error_code"] == "SCHEMA_ERROR" and "loses precision" in p_t["error"]
+
+    # Also reject precision loss on abs_tol / rel_tol and silent subnormal underflow (1e-350 -> 0.0)
+    for bad_crit in (
+        {"metric": "g_work_min_um", "op": ">=", "limit": Decimal("1050.0000000000000001"), "unit": "um"},
+        {"metric": "temp_max_K", "op": "<=", "limit": Decimal("68.000000000000000000000000001"), "unit": "K"},
+        {"metric": "heat_net_mW", "op": "within", "limit": Decimal("0"), "unit": "mW", "abs_tol": Decimal("1e-350")},
+        {"metric": "heat_net_mW", "op": "within", "limit": Decimal("0"), "unit": "mW", "abs_tol": Decimal("10.0000000000000001")},
+    ):
+        with pytest.raises(ValueError, match="loses precision"):
+            tc.validate_triad_requirement(dict(base_req, criterion=bad_crit))
+
+    # Exact float64-representable literals 1050.0001 and 1050 pass cleanly with exact value preserved!
+    for tok, expected in (("1050.0001", 1050.0001), ("1050", 1050.0)):
+        raw_ok = json.dumps(base_req).replace('"VAL"', tok)
+        rc_ok, p_ok = _run_json("triad_contract.py", ["validate-requirement", "--input", "-"], stdin_text=raw_ok)
+        assert rc_ok == 0 and p_ok["status"] == "PASS"
+        assert p_ok["requirements"][0]["criterion"]["limit"] == expected
+
+    # --- N10 (P1): CAD report / facts revision MUST be inherited and MUST NOT be overwritten on conflict! ---
+    rep_old = {
+        "schema_version": "1.0",
+        "check": "cad_dfa_audit",
+        "status": "PASS",
+        "step_sha256": sha,
+        "clearance_profiles": [{
+            "id": "gap",
+            "min_gap_mm": 2.5,
+            "kernel_tol_mm": 0.001,
+            "status": "PASS",
+            "worst_station": {"collision": False},
+        }],
+        "triad_envelope": tc.build_triad_envelope(
+            check_type="cad_dfa", status="PASS", input_sha256=sha, cad_sha256=sha,
+            checked_items=["clearance_profiles"], revision="Rev OLD",
+        ),
+    }
+    p_rep_old = tmp_path / "rep_rev_old.json"
+    p_rep_old.write_text(json.dumps(rep_old), encoding="utf-8")
+
+    # 1. Conflicting caller revision="Rev 1" vs upstream "Rev OLD" -> rejected fail-closed!
+    with pytest.raises(ValueError, match="Revision mismatch"):
+        tc.build_working_clearance_cad({
+            "clearance_id": "shield_gap",
+            "cad_report_path": str(p_rep_old),
+            "profile_id": "gap",
+            "dg_mfg_um": 300,
+            "dg_asm_um": 250,
+            "revision": "Rev 1",
+            "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+        })
+
+    # 2. Omitted caller revision -> inherits upstream "Rev OLD" into triad_envelope.revision!
+    r_inherit = tc.build_working_clearance_cad({
+        "clearance_id": "shield_gap",
+        "cad_report_path": str(p_rep_old),
+        "profile_id": "gap",
+        "dg_mfg_um": 300,
+        "dg_asm_um": 250,
+        "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+    })
+    assert r_inherit["status"] == "PASS" and r_inherit["triad_envelope"]["revision"] == "Rev OLD"
+
+    # 3. Matching caller revision="Rev OLD" -> passes with "Rev OLD"!
+    r_match = tc.build_working_clearance_cad({
+        "clearance_id": "shield_gap",
+        "cad_report_path": str(p_rep_old),
+        "profile_id": "gap",
+        "dg_mfg_um": 300,
+        "dg_asm_um": 250,
+        "revision": "Rev OLD",
+        "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+    })
+    assert r_match["status"] == "PASS" and r_match["triad_envelope"]["revision"] == "Rev OLD"
+
+    # 4. Same N10 revision binding enforced on cad_facts_path too!
+    facts_old = {
+        "schema_version": "1.0",
+        "check": "cad_dfa_audit",
+        "mode": "export_cad_facts",
+        "status": "DIAGNOSTIC",
+        "step_sha256": sha,
+        "pairwise_min_clearances": [{
+            "parts": ["A", "B"], "min_distance_mm": 2.5, "min_distance_um": 2500,
+            "collision": False, "provenance": "measured_cad",
+        }],
+        "triad_envelope": tc.build_triad_envelope(
+            check_type="cad_dfa", status="DIAGNOSTIC", input_sha256=sha, cad_sha256=sha,
+            checked_items=["pairwise_min_clearances"], revision="Rev OLD",
+        ),
+    }
+    p_facts_old = tmp_path / "facts_rev_old.json"
+    p_facts_old.write_text(json.dumps(facts_old), encoding="utf-8")
+    with pytest.raises(ValueError, match="Revision mismatch"):
+        tc.build_working_clearance_cad({
+            "clearance_id": "shield_gap_facts",
+            "cad_facts_path": str(p_facts_old),
+            "part_a": "A",
+            "part_b": "B",
+            "dg_mfg_um": 300,
+            "dg_asm_um": 250,
+            "revision": "Rev 1",
+            "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+        })
+    r_facts_inh = tc.build_working_clearance_cad({
+        "clearance_id": "shield_gap_facts",
+        "cad_facts_path": str(p_facts_old),
+        "part_a": "A",
+        "part_b": "B",
+        "dg_mfg_um": 300,
+        "dg_asm_um": 250,
+        "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+    })
+    assert r_facts_inh["status"] == "PASS" and r_facts_inh["triad_envelope"]["revision"] == "Rev OLD"
