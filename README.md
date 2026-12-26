@@ -93,6 +93,26 @@ single-source parametric walkthrough comparing Rev A and Rev B.
 
 ---
 
+## Triad End-to-End Demo (CAD → FEM → Lean 4)
+
+`mechdfx` (`v0.6.0`) stays 100% standalone with **zero Lean dependency**, and composes cleanly with
+[**`FEMis` (`v1.5.0`)**](https://github.com/test1card/femis-skill) and
+[**`EngCert` (`v4.4.0`)**](https://github.com/test1card/eng-cert-lean) through the frozen Triad 1.1
+exchange contracts (`triad_envelope.v1`, `triad_requirement.v1`, `working_clearance_cad.v1` with
+concrete disjoint `group_a`/`group_b` part-pair binding):
+
+```bash
+# Inside eng-cert-lean (with mechdfx-skill, femis-skill, OCCT, CalculiX ccx, and Lean 4 available)
+python3 examples/triad_cryo_shield_demo/run_demo.py
+```
+
+| Revision / Scenario | CAD (`MechDfX v0.6.0`) | FEM (`FEMis v1.5.0`) | Formal Kernel (`EngCert v4.4.0`) |
+|---|---|---|---|
+| **Rev A (defective / spoofed)** | Live OCCT STEP gap + `group_a`/`group_b` binding | CalculiX solve / mismatched part-pair or modal run | **`NO-GO / REFUTED`** (exact Lean diagnosis) |
+| **Rev B (valid release)** | Live OCCT STEP `working_clearance_cad.v1` (`PASS`, `part_pair_binding`) | Live CalculiX thermo-mechanical `.dat` + converged GCI (`QUALIFIED`) | **`GO / PROVED`** (`kernel_verified=true`, `0 sorryAx`, `0 ofReduceBool`) |
+
+---
+
 ## Quick install
 
 Copy or clone this repository into your project's skill directory, keeping `SKILL.md`, `references/`,

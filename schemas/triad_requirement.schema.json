@@ -136,8 +136,10 @@
         "experimental_status": {
           "enum": [
             "PENDING_HARDWARE",
+            "IN_PROGRESS",
             "PASS",
             "FAIL",
+            "FAILED",
             "INCONCLUSIVE",
             "NOT_REQUIRED"
           ]

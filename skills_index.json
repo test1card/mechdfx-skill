@@ -1,7 +1,7 @@
 {
   "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 8 Draft 2020-12 input/exchange schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
   "name": "mechdfx",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "skill": "SKILL.md",
   "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
   "governance": {
@@ -52,7 +52,7 @@
     },
     {
       "file": "scripts/triad_contract.py",
-      "summary": "Shared Triad 1.0 contract helpers (triad_envelope.v1, canonical provenance gate blocking agent_assumption), VCRM <-> Charter triad_requirement.v1 validator/exporter, working_clearance_cad.v1 witness builder (from STEP/OCCT, cad_dfa_audit reports, or cad_facts), and --print-schema."
+      "summary": "Shared Triad 1.1 contract helpers (triad_envelope.v1, canonical provenance gate blocking agent_assumption), VCRM <-> Charter triad_requirement.v1 validator/exporter (blocking failed hardware tests), working_clearance_cad.v1 witness builder with concrete disjoint group_a/group_b part-pair binding (from STEP/OCCT, cad_dfa_audit reports, or cad_facts), and --print-schema."
     }
   ],
   "evals": {

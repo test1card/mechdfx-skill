@@ -39,7 +39,7 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "triad_contract"
 TOOL_NAME = "mechdfx"
-TOOL_VERSION = "0.5.0"
+TOOL_VERSION = "0.6.0"
 TRIAD_ENVELOPE_SCHEMA = "triad_envelope.v1"
 TRIAD_REQUIREMENT_SCHEMA = "triad_requirement.v1"
 TRIAD_VCRM_SCHEMA = "triad_vcrm.v1"
@@ -129,11 +129,14 @@ ANALYSIS_STATUSES = frozenset({
 })
 EXPERIMENTAL_STATUSES = frozenset({
     "PENDING_HARDWARE",
+    "IN_PROGRESS",
     "PASS",
     "FAIL",
+    "FAILED",
     "INCONCLUSIVE",
     "NOT_REQUIRED",
 })
+FAILED_EXPERIMENTAL_STATUSES = frozenset({"FAIL", "FAILED"})
 VCRM_METHOD_MAP = {
     "I": "inspection",
     "A": "analysis",
@@ -827,10 +830,10 @@ def validate_triad_requirement_doc(doc: dict[str, Any], *, input_sha256: str | N
             open_lims.append(f"Requirement '{r['id']}' analysis_status=WARN.")
             if SEVERITY_ORDER[closure_status] < SEVERITY_ORDER["WARN"]:
                 closure_status = "WARN"
-        if r["experimental_status"] == "FAIL":
+        if r["experimental_status"] in FAILED_EXPERIMENTAL_STATUSES:
             closure_status = "FAIL"
-            open_lims.append(f"Requirement '{r['id']}' experimental_status=FAIL.")
-        elif r["experimental_status"] in ("INCONCLUSIVE", "PENDING_HARDWARE"):
+            open_lims.append(f"Requirement '{r['id']}' experimental_status={r['experimental_status']}.")
+        elif r["experimental_status"] in ("INCONCLUSIVE", "PENDING_HARDWARE", "IN_PROGRESS"):
             open_lims.append(f"Requirement '{r['id']}' experimental_status={r['experimental_status']} (physical verification not closed).")
             if SEVERITY_ORDER[closure_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
                 closure_status = "INCONCLUSIVE"
@@ -983,13 +986,55 @@ def _conservative_mm_to_floor_um(gap_mm: Any, kernel_tol_mm: Any = 0) -> int:
     return int(eff_um.numerator // eff_um.denominator)
 
 
+def _normalize_concrete_part_group(
+    raw: Any,
+    label: str,
+    *,
+    allow_duplicates: bool = False,
+) -> list[str]:
+    """Triad 1.1 §1.1: Validate non-empty, trimmed, wildcard-free concrete CAD part names, canonically sorted."""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{label} must be a non-empty list of concrete CAD part names")
+    out: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label}[{idx}] must be a non-empty string")
+        if item != item.strip():
+            raise ValueError(
+                f"{label}[{idx}] has leading/trailing whitespace ({item!r}); rejected fail-closed"
+            )
+        if "*" in item or "?" in item:
+            raise ValueError(
+                f"{label}[{idx}] contains wildcard ({item!r}); concrete CAD part names required in working_clearance_cad.v1"
+            )
+        if item in seen:
+            if not allow_duplicates:
+                raise ValueError(f"Duplicate part name {item!r} in {label}")
+            continue
+        seen.add(item)
+        out.append(item)
+    return sorted(out)
+
+
+def _validate_disjoint_part_groups(
+    group_a: list[str],
+    group_b: list[str],
+    context: str,
+) -> tuple[list[str], list[str]]:
+    overlap = sorted(set(group_a) & set(group_b))
+    if overlap:
+        raise ValueError(f"{context}: group_a and group_b overlap on part(s) {overlap}")
+    return group_a, group_b
+
+
 def _measure_gap_from_step(
     step_path: Path,
     group_a: list[str],
     group_b: list[str],
     backend_name: str = "auto",
     kernel_tol_mm: Any = Decimal("1e-6"),
-) -> tuple[int, float, float, str, bool]:
+) -> tuple[int, float, float, str, bool, list[str], list[str]]:
     """Measure exact 3D B-Rep minimum clearance between group_a and group_b directly via OCCT."""
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
@@ -1008,14 +1053,14 @@ def _measure_gap_from_step(
         all_parts = sorted(shapes)
         ga = cda._expand_part_patterns(group_a, all_parts, "working_clearance_cad.group_a")
         gb = cda._expand_part_patterns(group_b, all_parts, "working_clearance_cad.group_b")
-        overlap = sorted(set(ga) & set(gb))
-        if overlap:
-            raise ValueError(f"working_clearance_cad: group_a and group_b overlap on part(s) {overlap}")
+        resolved_ga = _normalize_concrete_part_group(sorted(set(ga)), "working_clearance_cad.group_a")
+        resolved_gb = _normalize_concrete_part_group(sorted(set(gb)), "working_clearance_cad.group_b")
+        _validate_disjoint_part_groups(resolved_ga, resolved_gb, "working_clearance_cad")
 
         min_gap_mm = float("inf")
         collided = False
-        for na in ga:
-            for nb in gb:
+        for na in resolved_ga:
+            for nb in resolved_gb:
                 ov = backend.common_volume(shapes[na], shapes[nb])
                 if ov > cda.DEFAULT_VOL_TOL_MM3:
                     collided = True
@@ -1031,7 +1076,7 @@ def _measure_gap_from_step(
         raise ValueError("Unable to compute finite minimum clearance between group_a and group_b")
     eff_ktol = _to_finite_float(kernel_tol_mm, "kernel_tol_mm")
     g_um = 0 if collided else _conservative_mm_to_floor_um(min_gap_mm, kernel_tol_mm)
-    return g_um, min_gap_mm, eff_ktol, cad_sha, collided
+    return g_um, min_gap_mm, eff_ktol, cad_sha, collided, resolved_ga, resolved_gb
 
 
 def _extract_upstream_cad_revision(obj: dict[str, Any]) -> str | None:
@@ -1047,8 +1092,8 @@ def _extract_gap_from_cad_report(
     report_path: Path,
     profile_id: str,
     caller_ktol_mm: Any = 0,
-) -> tuple[int, float, float, str, bool, str, list[str], str, str | None]:
-    """Extract verified g_cad_min_um from a cad_dfa_audit.py JSON report (strict envelope + revision + provenance + status + tol)."""
+) -> tuple[int, float, float, str, bool, str, list[str], str, str | None, list[str], list[str]]:
+    """Extract verified g_cad_min_um & part-pair binding from a cad_dfa_audit.py JSON report."""
     if not report_path.is_file():
         raise FileNotFoundError(f"CAD report file does not exist: {report_path}")
     rep = _loads_exact(report_path.read_text(encoding="utf-8"))
@@ -1070,6 +1115,16 @@ def _extract_gap_from_cad_report(
     if len(matches) > 1:
         raise ValueError(f"Ambiguous duplicate profile_id {profile_id!r} ({len(matches)} entries) in CAD report clearance_profiles")
     prof = matches[0]
+    raw_ga = prof.get("group_a_parts") if prof.get("group_a_parts") is not None else prof.get("group_a")
+    raw_gb = prof.get("group_b_parts") if prof.get("group_b_parts") is not None else prof.get("group_b")
+    if raw_ga is None or raw_gb is None:
+        raise ValueError(
+            f"Clearance profile {profile_id!r} in CAD report is missing concrete part-pair lists "
+            "('group_a_parts'/'group_b_parts' or 'group_a'/'group_b'); fail-closed per Triad 1.1 §1.1."
+        )
+    resolved_ga = _normalize_concrete_part_group(raw_ga, f"clearance_profiles[{profile_id}].group_a")
+    resolved_gb = _normalize_concrete_part_group(raw_gb, f"clearance_profiles[{profile_id}].group_b")
+    _validate_disjoint_part_groups(resolved_ga, resolved_gb, f"clearance_profiles[{profile_id}]")
     raw_gap = prof.get("min_gap_mm")
     if raw_gap is None:
         raise ValueError(f"Clearance profile {profile_id!r} has null min_gap_mm")
@@ -1131,7 +1186,10 @@ def _extract_gap_from_cad_report(
 
     collided = bool(worst.get("collision", False))
     g_um = 0 if collided else _conservative_mm_to_floor_um(gap_dec, eff_ktol_dec)
-    return g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided, up_status, dedupe_strings(up_lims), rep_gap_prov, up_rev
+    return (
+        g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided,
+        up_status, dedupe_strings(up_lims), rep_gap_prov, up_rev, resolved_ga, resolved_gb,
+    )
 
 
 def _extract_gap_from_cad_facts(
@@ -1139,8 +1197,11 @@ def _extract_gap_from_cad_facts(
     part_a: str,
     part_b: str,
     caller_ktol_mm: Any = 0,
-) -> tuple[int, float, float, str, bool, str, list[str], str, str | None]:
-    """Extract verified g_cad_min_um from a cad_dfa_audit.py --export-cad-facts JSON file."""
+) -> tuple[int, float, float, str, bool, str, list[str], str, str | None, list[str], list[str]]:
+    """Extract verified g_cad_min_um & part-pair binding from a cad_dfa_audit.py --export-cad-facts JSON file."""
+    resolved_ga = _normalize_concrete_part_group([part_a], "working_clearance_cad.part_a")
+    resolved_gb = _normalize_concrete_part_group([part_b], "working_clearance_cad.part_b")
+    _validate_disjoint_part_groups(resolved_ga, resolved_gb, "working_clearance_cad")
     if not facts_path.is_file():
         raise FileNotFoundError(f"CAD facts file does not exist: {facts_path}")
     facts = _loads_exact(facts_path.read_text(encoding="utf-8"))
@@ -1162,7 +1223,7 @@ def _extract_gap_from_cad_facts(
     pairs = facts.get("pairwise_min_clearances")
     if not isinstance(pairs, list):
         raise ValueError("CAD facts JSON does not contain 'pairwise_min_clearances'")
-    target = {part_a.strip(), part_b.strip()}
+    target = {resolved_ga[0], resolved_gb[0]}
     pair_matches = [rec for rec in pairs if isinstance(rec, dict) and set(rec.get("parts", [])) == target]
     if not pair_matches:
         raise ValueError(f"Part pair ({part_a!r}, {part_b!r}) not found in pairwise_min_clearances")
@@ -1188,7 +1249,10 @@ def _extract_gap_from_cad_facts(
         g_um = min(g_from_mm, rec_um)
     else:
         g_um = g_from_mm
-    return g_um, float(gap_dec), float(cal_ktol_dec), cad_sha, collided, eff_up_status, dedupe_strings(up_lims), rec_prov, up_rev
+    return (
+        g_um, float(gap_dec), float(cal_ktol_dec), cad_sha, collided,
+        eff_up_status, dedupe_strings(up_lims), rec_prov, up_rev, resolved_ga, resolved_gb,
+    )
 
 
 def build_working_clearance_cad(
@@ -1276,6 +1340,8 @@ def build_working_clearance_cad(
     cad_sha = explicit_sha
     upstream_status = "PASS"
     upstream_lims: list[str] = []
+    resolved_ga: list[str] = []
+    resolved_gb: list[str] = []
 
     if spec.get("step_path") is not None:
         ga = spec.get("group_a")
@@ -1284,7 +1350,7 @@ def build_working_clearance_cad(
             raise ValueError("step_path requires non-empty 'group_a' and 'group_b' part name/glob lists")
         sp = Path(str(spec["step_path"]))
         full_sp = sp if sp.is_absolute() else (resolved_base / sp)
-        g_cad_min_um, measured_mm, eff_ktol_used, step_sha, collided = _measure_gap_from_step(
+        g_cad_min_um, measured_mm, eff_ktol_used, step_sha, collided, resolved_ga, resolved_gb = _measure_gap_from_step(
             full_sp, [str(x) for x in ga], [str(x) for x in gb], backend_name=backend_name, kernel_tol_mm=ktol_raw
         )
         if explicit_sha is not None and explicit_sha != step_sha:
@@ -1300,8 +1366,19 @@ def build_working_clearance_cad(
         full_rp = rp if rp.is_absolute() else (resolved_base / rp)
         (
             g_cad_min_um, measured_mm, eff_ktol_used, rep_sha, collided,
-            upstream_status, upstream_lims, rep_gap_prov, up_rev,
+            upstream_status, upstream_lims, rep_gap_prov, up_rev, resolved_ga, resolved_gb,
         ) = _extract_gap_from_cad_report(full_rp, pid.strip(), caller_ktol_mm=ktol_raw)
+        if spec.get("group_a") is not None or spec.get("group_b") is not None:
+            cal_ga = _normalize_concrete_part_group(spec.get("group_a"), "working_clearance_cad.group_a")
+            cal_gb = _normalize_concrete_part_group(spec.get("group_b"), "working_clearance_cad.group_b")
+            _validate_disjoint_part_groups(cal_ga, cal_gb, "working_clearance_cad")
+            if not (
+                (cal_ga == resolved_ga and cal_gb == resolved_gb)
+                or (cal_ga == resolved_gb and cal_gb == resolved_ga)
+            ):
+                raise ValueError(
+                    f"Part-pair mismatch: caller ({cal_ga}, {cal_gb}) != cad_report ({resolved_ga}, {resolved_gb})"
+                )
         if explicit_sha is not None and explicit_sha != rep_sha:
             raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD report {rep_sha}")
         # N10: inherit upstream CAD report revision and reject conflicting caller revision fail-closed!
@@ -1329,8 +1406,19 @@ def build_working_clearance_cad(
         full_fp = fp if fp.is_absolute() else (resolved_base / fp)
         (
             g_cad_min_um, measured_mm, eff_ktol_used, facts_sha, collided,
-            upstream_status, upstream_lims, rec_prov, up_rev,
-        ) = _extract_gap_from_cad_facts(full_fp, pa.strip(), pb.strip(), caller_ktol_mm=ktol_raw)
+            upstream_status, upstream_lims, rec_prov, up_rev, resolved_ga, resolved_gb,
+        ) = _extract_gap_from_cad_facts(full_fp, pa, pb, caller_ktol_mm=ktol_raw)
+        if spec.get("group_a") is not None or spec.get("group_b") is not None:
+            cal_ga = _normalize_concrete_part_group(spec.get("group_a"), "working_clearance_cad.group_a")
+            cal_gb = _normalize_concrete_part_group(spec.get("group_b"), "working_clearance_cad.group_b")
+            _validate_disjoint_part_groups(cal_ga, cal_gb, "working_clearance_cad")
+            if not (
+                (cal_ga == resolved_ga and cal_gb == resolved_gb)
+                or (cal_ga == resolved_gb and cal_gb == resolved_ga)
+            ):
+                raise ValueError(
+                    f"Part-pair mismatch: caller ({cal_ga}, {cal_gb}) != cad_facts ({resolved_ga}, {resolved_gb})"
+                )
         if explicit_sha is not None and explicit_sha != facts_sha:
             raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD facts {facts_sha}")
         # N10: inherit upstream CAD facts revision and reject conflicting caller revision fail-closed!
@@ -1358,6 +1446,27 @@ def build_working_clearance_cad(
                     "g_cad_min_um without step_path, cad_report_path, or cad_facts_path; "
                     "extract from CAD or declare an honest source ('extracted_drawing' / 'confirmed_engineer')."
                 )
+        # Triad 1.1 §1.1: manual g_cad_min_um MUST declare explicit non-empty disjoint group_a/group_b (or part_a/part_b)
+        has_groups = spec.get("group_a") is not None or spec.get("group_b") is not None
+        has_parts = spec.get("part_a") is not None or spec.get("part_b") is not None
+        if not has_groups and not has_parts:
+            raise ValueError(
+                "Manual/explicit g_cad_min_um requires explicit non-empty disjoint 'group_a' & 'group_b' "
+                "(or 'part_a' & 'part_b') per Triad 1.1 §1.1 part-pair binding."
+            )
+        if has_groups:
+            resolved_ga = _normalize_concrete_part_group(spec.get("group_a"), "working_clearance_cad.group_a")
+            resolved_gb = _normalize_concrete_part_group(spec.get("group_b"), "working_clearance_cad.group_b")
+        if has_parts:
+            p_ga = _normalize_concrete_part_group([spec.get("part_a")], "working_clearance_cad.part_a")
+            p_gb = _normalize_concrete_part_group([spec.get("part_b")], "working_clearance_cad.part_b")
+            if has_groups and (p_ga != resolved_ga or p_gb != resolved_gb):
+                raise ValueError(
+                    f"Conflicting part-pair declarations: group_a/group_b ({resolved_ga}, {resolved_gb}) "
+                    f"!= part_a/part_b ({p_ga}, {p_gb})"
+                )
+            resolved_ga, resolved_gb = p_ga, p_gb
+        _validate_disjoint_part_groups(resolved_ga, resolved_gb, "working_clearance_cad")
         g_cad_min_um = _to_nonneg_int(spec["g_cad_min_um"], "g_cad_min_um")
 
     statuses: list[str] = ["PASS"]
@@ -1412,6 +1521,8 @@ def build_working_clearance_cad(
         "schema": WORKING_CLEARANCE_CAD_SCHEMA,
         "clearance_id": cid,
         "cad_sha256": cad_sha,
+        "group_a": resolved_ga,
+        "group_b": resolved_gb,
         "g_cad_min_um": g_cad_min_um,
         "dg_mfg_um": dg_mfg_um,
         "dg_asm_um": dg_asm_um,
@@ -1437,7 +1548,7 @@ def build_working_clearance_cad(
         cad_sha256=cad_sha,
         revision=effective_rev,
         modes_checked=[mode.strip()] if isinstance(mode, str) else [],
-        checked_items=["g_cad_min_um", "dg_mfg_um", "dg_asm_um"],
+        checked_items=["g_cad_min_um", "dg_mfg_um", "dg_asm_um", "part_pair_binding"],
         skipped_checks=[],
         open_limitations=open_lims,
     )
@@ -1448,6 +1559,8 @@ def _self_test() -> int:
     wc_ok = build_working_clearance_cad({
         "clearance_id": "shield_to_housing_radial",
         "cad_sha256": dummy_sha,
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
         "g_cad_min_um": 2500,
         "dg_mfg_um": 350,
         "dg_asm_um": 250,
@@ -1458,15 +1571,19 @@ def _self_test() -> int:
         },
     })
     assert wc_ok["status"] == "PASS" and wc_ok["g_cad_after_mech_um"] == 1900
+    assert wc_ok["group_a"] == ["Shield_S1"] and wc_ok["group_b"] == ["Vacuum_Vessel"]
     assert wc_ok["triad_envelope"]["schema"] == TRIAD_ENVELOPE_SCHEMA
     assert wc_ok["triad_envelope"]["check_type"] == "working_clearance_cad"
     assert wc_ok["triad_envelope"]["status"] == "PASS"
+    assert "part_pair_binding" in wc_ok["triad_envelope"]["checked_items"]
 
     # M1 guard: forged measured_cad on explicit g_cad_min_um MUST raise ValueError
     try:
         build_working_clearance_cad({
             "clearance_id": "forged_manual",
             "cad_sha256": dummy_sha,
+            "group_a": ["Shield_S1"],
+            "group_b": ["Vacuum_Vessel"],
             "g_cad_min_um": 9999,
             "dg_mfg_um": 100,
             "dg_asm_um": 100,
@@ -1488,6 +1605,8 @@ def _self_test() -> int:
     wc_assump = build_working_clearance_cad({
         "clearance_id": "shield_to_housing_radial",
         "cad_sha256": dummy_sha,
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
         "g_cad_min_um": 2500,
         "dg_mfg_um": 350,
         "dg_asm_um": 250,
@@ -1519,6 +1638,8 @@ def _self_test() -> int:
     }
     vr = validate_triad_requirement_doc(req)
     assert vr["schema_validation_status"] == "PASS" and vr["requirement_closure_status"] == "INCONCLUSIVE" and "triad_envelope" not in vr
+    vr_failed_hw = validate_triad_requirement_doc(dict(req, experimental_status="FAILED"))
+    assert vr_failed_hw["status"] == "FAIL" and vr_failed_hw["requirement_closure_status"] == "FAIL"
     req_closed = dict(req, experimental_status="NOT_REQUIRED")
     vr_closed = validate_triad_requirement_doc(req_closed)
     assert vr_closed["status"] == "PASS" and vr_closed["count"] == 1 and "triad_envelope" not in vr_closed
@@ -1705,14 +1826,18 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 if ns.step is not None:
                     spec["step_path"] = str(ns.step)
-                    spec["group_a"] = ns.group_a
-                    spec["group_b"] = ns.group_b
                 if ns.cad_report is not None:
                     spec["cad_report_path"] = str(ns.cad_report)
                     spec["profile_id"] = ns.profile_id
                 if ns.cad_facts is not None:
                     spec["cad_facts_path"] = str(ns.cad_facts)
+                if ns.group_a is not None:
+                    spec["group_a"] = ns.group_a
+                if ns.group_b is not None:
+                    spec["group_b"] = ns.group_b
+                if ns.part_a is not None:
                     spec["part_a"] = ns.part_a
+                if ns.part_b is not None:
                     spec["part_b"] = ns.part_b
                 if ns.g_cad_min_um is not None:
                     spec["g_cad_min_um"] = ns.g_cad_min_um

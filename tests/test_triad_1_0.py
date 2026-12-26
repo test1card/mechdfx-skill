@@ -1,4 +1,4 @@
-"""Triad 1.0 integration, contract, and adversarial regression tests for MechDfX (v0.5.0).
+"""Triad 1.0 / 1.1 integration, contract, and adversarial regression tests for MechDfX (v0.6.0).
 
 Covers:
   1. Shared triad_envelope.v1 emitted by all 6 deterministic scripts (and error envelopes)
@@ -84,7 +84,7 @@ def _assert_valid_envelope(payload: dict, expected_check_type: str) -> dict:
     assert set(env.keys()) == ENVELOPE_REQUIRED_KEYS
     assert env["schema"] == "triad_envelope.v1"
     assert env["tool"] == "mechdfx"
-    assert env["tool_version"] == tc.TOOL_VERSION == "0.5.0"
+    assert env["tool_version"] == tc.TOOL_VERSION == "0.6.0"
     assert env["check_type"] == expected_check_type
     assert env["check_type"] in tc.CANONICAL_CHECK_TYPE_SET
     assert env["status"] == payload["status"]
@@ -763,6 +763,8 @@ def test_working_clearance_cad_v1_sound_flooring_strict_upstream_and_cli_conflic
     bad_neg = {
         "clearance_id": "tight_radial_gap",
         "cad_sha256": "c" * 64,
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
         "g_cad_min_um": 500,
         "dg_mfg_um": 350,
         "dg_asm_um": 250,
@@ -814,6 +816,8 @@ def test_working_clearance_cad_v1_sound_flooring_strict_upstream_and_cli_conflic
         "step_sha256": sha_r,
         "clearance_profiles": [{
             "id": "gap_1",
+            "group_a_parts": ["Shield_S1"],
+            "group_b_parts": ["Vacuum_Vessel"],
             "status": "PASS",
             "min_gap_mm": 2.55,
             "kernel_tol_mm": 0.001,
@@ -941,7 +945,7 @@ def test_round2_blockers_duplicate_profiles_invalid_status_high_prec_floor_cad_o
         "step_sha256": sha_x,
         "clearance_profiles": [{"id": "g1", "status": "PASS", "min_gap_mm": 3.0, "kernel_tol_mm": 0}],
         "triad_envelope": {
-            "schema": "triad_envelope.v1", "tool": "mechdfx", "tool_version": "0.5.0",
+            "schema": "triad_envelope.v1", "tool": "mechdfx", "tool_version": "0.6.0",
             "check_type": "cad_dfa", "revision": None, "cad_sha256": sha_x, "input_sha256": sha_x,
             "modes_checked": [], "checked_items": ["clearance_profiles"], "skipped_checks": [],
             "open_limitations": [], "status": "APPROVED",
@@ -1072,7 +1076,10 @@ def test_round2_blockers_duplicate_profiles_invalid_status_high_prec_floor_cad_o
     lim_rep = tmp_path / "pass_with_lim.json"
     lim_rep.write_text(json.dumps({
         "schema_version": "1.0", "check": "cad_dfa_audit", "status": "PASS", "step_sha256": sha_x,
-        "clearance_profiles": [{"id": "g1", "status": "PASS", "min_gap_mm": 3.0, "kernel_tol_mm": 0, "worst_station": {"collision": False}}],
+        "clearance_profiles": [{
+            "id": "g1", "group_a_parts": ["A"], "group_b_parts": ["B"],
+            "status": "PASS", "min_gap_mm": 3.0, "kernel_tol_mm": 0, "worst_station": {"collision": False},
+        }],
         "triad_envelope": tc.build_triad_envelope(
             check_type="cad_dfa", status="PASS", input_sha256=sha_x, cad_sha256=sha_x,
             checked_items=["clearance_profiles"],
@@ -1178,6 +1185,8 @@ def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
     forged_wc = {
         "clearance_id": "shield_gap",
         "cad_sha256": sha,
+        "group_a": ["Shield_S1"],
+        "group_b": ["Vacuum_Vessel"],
         "g_cad_min_um": 9999,
         "dg_mfg_um": 300,
         "dg_asm_um": 250,
@@ -1211,6 +1220,8 @@ def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
         "step_sha256": sha,
         "clearance_profiles": [{
             "id": "gap",
+            "group_a_parts": ["Shield_S1"],
+            "group_b_parts": ["Vacuum_Vessel"],
             "min_gap_mm": 2.5,
             "kernel_tol_mm": 0.001,
             "status": "PASS",
@@ -1270,7 +1281,7 @@ def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
         "PROVED", "INDETERMINATE", "REFUTED", "INCONCLUSIVE", "NOT_APPLICABLE",
     }
     assert tc.EXPERIMENTAL_STATUSES == {
-        "PENDING_HARDWARE", "PASS", "FAIL", "INCONCLUSIVE", "NOT_REQUIRED"
+        "PENDING_HARDWARE", "IN_PROGRESS", "PASS", "FAIL", "FAILED", "INCONCLUSIVE", "NOT_REQUIRED"
     }
     assert tc.CRITERION_OPS == {"<=", ">=", "<", ">", "==", "within"}
     assert "dimensionless" in tc.CANONICAL_UNITS and "raw" not in tc.CANONICAL_UNITS and len(tc.CANONICAL_UNITS) == 17
@@ -1405,6 +1416,8 @@ def test_astra_reaudit_n7_exact_decimal_limit_and_n10_upstream_revision(tmp_path
         "step_sha256": sha,
         "clearance_profiles": [{
             "id": "gap",
+            "group_a_parts": ["Shield_S1"],
+            "group_b_parts": ["Vacuum_Vessel"],
             "min_gap_mm": 2.5,
             "kernel_tol_mm": 0.001,
             "status": "PASS",
@@ -1492,3 +1505,220 @@ def test_astra_reaudit_n7_exact_decimal_limit_and_n10_upstream_revision(tmp_path
         "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
     })
     assert r_facts_inh["status"] == "PASS" and r_facts_inh["triad_envelope"]["revision"] == "Rev OLD"
+    assert r_facts_inh["group_a"] == ["A"] and r_facts_inh["group_b"] == ["B"]
+
+
+def test_triad_1_1_part_pair_binding_and_failed_hardware_test(tmp_path):
+    """Triad 1.1 §1.1 (group_a/group_b part-pair binding across all 4 modes) & §3 (experimental_status=='FAILED')."""
+    sha = "d" * 64
+    wc_v = Draft202012Validator(json.loads((SCHEMAS / "working_clearance_cad.schema.json").read_text(encoding="utf-8")))
+    req_v = Draft202012Validator(json.loads((SCHEMAS / "triad_requirement.schema.json").read_text(encoding="utf-8")))
+
+    # --- 1. Manual g_cad_min_um: requires explicit disjoint concrete group_a/group_b (or part_a/part_b) ---
+    base_manual = {
+        "clearance_id": "manual_radial",
+        "cad_sha256": sha,
+        "g_cad_min_um": 2500,
+        "dg_mfg_um": 300,
+        "dg_asm_um": 200,
+        "provenance": {
+            "g_cad_min_um": "confirmed_engineer",
+            "dg_mfg_um": "extracted_drawing",
+            "dg_asm_um": "confirmed_engineer",
+        },
+    }
+    # Missing group_a/group_b and part_a/part_b -> rejected in BOTH JSON Schema and Python
+    with pytest.raises(ValidationError):
+        wc_v.validate(base_manual)
+    with pytest.raises(ValueError, match="part-pair binding"):
+        tc.build_working_clearance_cad(base_manual)
+
+    # Empty, whitespace-padded, wildcard, duplicate, or overlapping groups -> rejected fail-closed!
+    for bad_groups in (
+        {"group_a": [], "group_b": ["Vessel"]},
+        {"group_a": [" Shield "], "group_b": ["Vessel"]},
+        {"group_a": ["Shield*"], "group_b": ["Vessel"]},
+        {"group_a": ["Shield?"], "group_b": ["Vessel"]},
+        {"group_a": ["Shield", "Shield"], "group_b": ["Vessel"]},
+        {"group_a": ["Shield", "Vessel"], "group_b": ["Vessel"]},
+        {"part_a": "Shield", "part_b": "Shield"},
+        {"part_a": "Shield*", "part_b": "Vessel"},
+    ):
+        cand = dict(base_manual, **bad_groups)
+        with pytest.raises(ValueError):
+            tc.build_working_clearance_cad(cand)
+
+    # Valid manual via group_a/group_b (sorted & emitted) and via part_a/part_b shorthand
+    ok_manual = dict(base_manual, group_a=["Shield_B", "Shield_A"], group_b=["Vessel"])
+    wc_v.validate(ok_manual)
+    r_man = tc.build_working_clearance_cad(ok_manual)
+    assert r_man["status"] == "PASS"
+    assert r_man["group_a"] == ["Shield_A", "Shield_B"] and r_man["group_b"] == ["Vessel"]
+    assert r_man["triad_envelope"]["checked_items"] == ["g_cad_min_um", "dg_mfg_um", "dg_asm_um", "part_pair_binding"]
+
+    ok_parts = dict(base_manual, part_a="Shield_S1", part_b="Vacuum_Vessel")
+    wc_v.validate(ok_parts)
+    r_man_p = tc.build_working_clearance_cad(ok_parts)
+    assert r_man_p["group_a"] == ["Shield_S1"] and r_man_p["group_b"] == ["Vacuum_Vessel"]
+
+    # CLI manual --g-cad-min-um --group-a/--group-b works and emits part_pair_binding
+    rc_cli_m, p_cli_m = _run_json(
+        "triad_contract.py",
+        [
+            "working-clearance-cad", "--clearance-id", "cli_man", "--cad-sha256", sha,
+            "--g-cad-min-um", "2500", "--dg-mfg-um", "300", "--dg-asm-um", "200",
+            "--group-a", "Shield_S1", "--group-b", "Vacuum_Vessel",
+            "--prov-cad", "confirmed_engineer", "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+        ],
+    )
+    assert rc_cli_m == 0 and p_cli_m["group_a"] == ["Shield_S1"] and p_cli_m["group_b"] == ["Vacuum_Vessel"]
+    assert "part_pair_binding" in p_cli_m["triad_envelope"]["checked_items"]
+
+    # --- 2. --cad-report: rejects missing/wildcard/overlapping part-pair lists fail-closed ---
+    for bad_prof_patch in (
+        {},
+        {"group_a_parts": [], "group_b_parts": ["B"]},
+        {"group_a_parts": ["A*"], "group_b_parts": ["B"]},
+        {"group_a_parts": ["A", "B"], "group_b_parts": ["B"]},
+        {"group_a_parts": [" A "], "group_b_parts": ["B"]},
+    ):
+        rep_bad = {
+            "schema_version": "1.0", "check": "cad_dfa_audit", "status": "PASS", "step_sha256": sha,
+            "clearance_profiles": [{
+                "id": "p1", "status": "PASS", "min_gap_mm": 2.5, "kernel_tol_mm": 0.001,
+                "worst_station": {"collision": False}, **bad_prof_patch,
+            }],
+            "triad_envelope": tc.build_triad_envelope(
+                check_type="cad_dfa", status="PASS", input_sha256=sha, cad_sha256=sha,
+                checked_items=["clearance_profiles"],
+            ),
+        }
+        p_bad = tmp_path / "bad_rep_groups.json"
+        p_bad.write_text(json.dumps(rep_bad), encoding="utf-8")
+        with pytest.raises(ValueError):
+            tc.build_working_clearance_cad({
+                "clearance_id": "bad_rep", "cad_report_path": str(p_bad), "profile_id": "p1",
+                "dg_mfg_um": 100, "dg_asm_um": 100,
+                "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+            })
+
+    # --- 3. --cad-facts: rejects identical, wildcard, or padded part_a/part_b ---
+    facts_ok = tmp_path / "facts_ok_t11.json"
+    facts_ok.write_text(json.dumps({
+        "schema_version": "1.0", "check": "cad_dfa_audit", "mode": "export_cad_facts", "status": "DIAGNOSTIC",
+        "step_sha256": sha,
+        "pairwise_min_clearances": [{
+            "parts": ["Shield_S1", "Vacuum_Vessel"], "min_distance_mm": 2.5, "min_distance_um": 2500,
+            "collision": False, "provenance": "measured_cad",
+        }],
+        "triad_envelope": tc.build_triad_envelope(
+            check_type="cad_dfa", status="DIAGNOSTIC", input_sha256=sha, cad_sha256=sha,
+            checked_items=["pairwise_min_clearances"],
+        ),
+    }), encoding="utf-8")
+    r_f_ok = tc.build_working_clearance_cad({
+        "clearance_id": "from_facts", "cad_facts_path": str(facts_ok),
+        "part_a": "Shield_S1", "part_b": "Vacuum_Vessel",
+        "dg_mfg_um": 200, "dg_asm_um": 100,
+        "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+    })
+    assert r_f_ok["status"] == "PASS" and r_f_ok["group_a"] == ["Shield_S1"] and r_f_ok["group_b"] == ["Vacuum_Vessel"]
+    assert "part_pair_binding" in r_f_ok["triad_envelope"]["checked_items"]
+    for bad_pa, bad_pb in (("Shield_S1", "Shield_S1"), (" Shield_S1 ", "Vacuum_Vessel"), ("Shield*", "Vacuum_Vessel")):
+        with pytest.raises(ValueError):
+            tc.build_working_clearance_cad({
+                "clearance_id": "bad_facts", "cad_facts_path": str(facts_ok),
+                "part_a": bad_pa, "part_b": bad_pb,
+                "dg_mfg_um": 200, "dg_asm_um": 100,
+                "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+            })
+
+    # --- 4. Hole #3: experimental_status == "FAILED" forces overall FAIL (NEVER PASS or WARN!) ---
+    req_pass = {
+        "schema": "triad_requirement.v1",
+        "id": "REQ-OK",
+        "statement": "Pass control requirement",
+        "source_ref": "Spec 1.0",
+        "mode": "nominal",
+        "load_spec": None,
+        "target_object": "Assembly",
+        "verification_method": "analysis",
+        "owner_tool": "mechdfx",
+        "criterion": {"metric": "margin_mm", "op": ">=", "limit": 1.0, "unit": "mm"},
+        "depends_on": [],
+        "analysis_status": "PASS",
+        "experimental_status": "NOT_REQUIRED",
+    }
+    req_failed_hw = dict(
+        req_pass,
+        id="REQ-HW-FAILED",
+        verification_method="analysis+test",
+        analysis_status="PROVED",
+        experimental_status="FAILED",
+    )
+    req_in_prog = dict(req_pass, id="REQ-HW-PROG", experimental_status="IN_PROGRESS")
+    req_v.validate(req_failed_hw)
+    req_v.validate(req_in_prog)
+
+    rc_fhw, p_fhw = _run_json("triad_contract.py", ["validate-requirement", "--input", "-"], stdin_text=json.dumps(req_failed_hw))
+    assert rc_fhw == 2 and p_fhw["status"] == "FAIL" and p_fhw["requirement_closure_status"] == "FAIL"
+
+    bundle_mixed = {
+        "schema": "triad_vcrm.v1",
+        "revision": "Rev B",
+        "requirements": [req_pass, req_failed_hw],
+    }
+    req_v.validate(bundle_mixed)
+    rc_bm, p_bm = _run_json("triad_contract.py", ["validate-requirement", "--input", "-"], stdin_text=json.dumps(bundle_mixed))
+    assert rc_bm == 2 and p_bm["status"] == "FAIL" and p_bm["requirement_closure_status"] == "FAIL"
+
+    r_prog = tc.validate_triad_requirement_doc(req_in_prog)
+    assert r_prog["status"] == "INCONCLUSIVE" and r_prog["requirement_closure_status"] == "INCONCLUSIVE"
+
+    # --- 5. Live OCCT: --step wildcard expansion emits concrete sorted names, and live cad_dfa_audit emits group_a_parts/group_b_parts ---
+    backend = _require_occt_or_skip()
+    if backend is None:
+        return
+    step_b = EX_DIR / "rev_b_fixed.step"
+    rc_wc_glob, p_wc_glob = _run_json(
+        "triad_contract.py",
+        [
+            "working-clearance-cad",
+            "--clearance-id", "glob_expanded_clearance",
+            "--step", str(step_b),
+            "--group-a", "outer_*",
+            "--group-b", "cartridge_*",
+            "--dg-mfg-um", "350", "--dg-asm-um", "250",
+            "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+        ],
+    )
+    assert rc_wc_glob == 0 and p_wc_glob["status"] == "PASS"
+    assert p_wc_glob["group_a"] == ["outer_shroud"]
+    assert p_wc_glob["group_b"] == ["cartridge_carrier"]
+    assert all("*" not in x for x in p_wc_glob["group_a"] + p_wc_glob["group_b"])
+    assert "part_pair_binding" in p_wc_glob["triad_envelope"]["checked_items"]
+
+    # Live cad_dfa_audit Rev B report records group_a_parts/group_b_parts and feeds --cad-report seamlessly
+    rc_cad_b, rep_cad_b = _run_json(
+        "cad_dfa_audit.py",
+        ["--step", str(step_b), "--plan", str(EX_DIR / "assembly_plan.json")],
+    )
+    assert rc_cad_b == 0
+    prof0 = rep_cad_b["clearance_profiles"][0]
+    assert prof0["group_a_parts"] and prof0["group_b_parts"]
+    p_rep_b = tmp_path / "rev_b_cad_report.json"
+    p_rep_b.write_text(json.dumps(rep_cad_b), encoding="utf-8")
+    rc_wc_rep, p_wc_rep = _run_json(
+        "triad_contract.py",
+        [
+            "working-clearance-cad",
+            "--clearance-id", "from_live_rev_b_report",
+            "--cad-report", str(p_rep_b),
+            "--profile-id", prof0["id"],
+            "--dg-mfg-um", "350", "--dg-asm-um", "250",
+            "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+        ],
+    )
+    assert rc_wc_rep == 0 and p_wc_rep["status"] == "PASS"
+    assert p_wc_rep["group_a"] == prof0["group_a_parts"] and p_wc_rep["group_b"] == prof0["group_b_parts"]
+    assert "part_pair_binding" in p_wc_rep["triad_envelope"]["checked_items"]

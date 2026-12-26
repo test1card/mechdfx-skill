@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.6.0] - 2026-12-26
+
+Triad 1.1 cross-tool hardening release closing part-pair swap and failed hardware-test gaps across
+`working_clearance_cad.v1` and `triad_requirement.v1`, with zero Lean dependency.
+
+- **Canonical part-pair binding in `working_clearance_cad.v1` (`scripts/triad_contract.py`, `scripts/cad_dfa_audit.py`, `schemas/working_clearance_cad.schema.json`):**
+  - Every `working_clearance_cad.v1` witness now emits top-level `group_a` and `group_b` (sorted,
+    deduplicated, trimmed, wildcard-free, strictly disjoint concrete CAD part names) across all four
+    modes (`--step` expanded OCCT solids, `--cad-facts`, `--cad-report`, and explicit `g_cad_min_um`)
+    and records `"part_pair_binding"` in `triad_envelope.checked_items`.
+  - `cad_dfa_audit.py` now records concrete sorted `group_a_parts` and `group_b_parts` on every
+    `clearance_profiles[]` result.
+- **Failed hardware test enforcement (`scripts/triad_contract.py`, `schemas/triad_requirement.schema.json`):**
+  - Aligned `EXPERIMENTAL_STATUSES` 1:1 with Triad 1.1 (`PENDING_HARDWARE`, `IN_PROGRESS`, `PASS`,
+    `FAIL`, `FAILED`, `INCONCLUSIVE`, `NOT_REQUIRED`).
+  - Any requirement with `experimental_status == "FAILED"` (or `"FAIL"`) forces `validate_triad_requirement_doc`
+    to return `"FAIL"` (never `"PASS"` or `"WARN"`).
+- **Documentation (`README.md`):**
+  - Added the **Triad End-to-End Demo (CAD -> FEM -> Lean 4)** section linking `FEMis v1.5.0`,
+    `MechDfX v0.6.0`, and `EngCert v4.4.0`.
+
 ## [0.5.0] - 2026-12-26
 
 Triad 1.0 cross-tool contract integration (`triad_envelope.v1`, provenance gating, CAD facts extraction

@@ -41,6 +41,32 @@
     },
     {
       "required": ["g_cad_min_um"],
+      "anyOf": [
+        {
+          "required": ["group_a", "group_b"],
+          "properties": {
+            "group_a": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^([^\\s*?]|[^\\s*?][^*?]*[^\\s*?])$" }
+            },
+            "group_b": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^([^\\s*?]|[^\\s*?][^*?]*[^\\s*?])$" }
+            }
+          }
+        },
+        {
+          "required": ["part_a", "part_b"],
+          "properties": {
+            "part_a": { "type": "string", "pattern": "^([^\\s*?]|[^\\s*?][^*?]*[^\\s*?])$" },
+            "part_b": { "type": "string", "pattern": "^([^\\s*?]|[^\\s*?][^*?]*[^\\s*?])$" }
+          }
+        }
+      ],
       "properties": {
         "g_cad_min_um": { "type": "integer", "minimum": 0 },
         "step_path": { "type": "null" },

@@ -2881,6 +2881,8 @@ def audit_assembly(
         profile_statuses.append(p_status)
         profile_results.append({
             "id": cp["id"],
+            "group_a_parts": sorted(set(ga)),
+            "group_b_parts": sorted(set(gb)),
             "status": p_status,
             "min_gap_mm": None if global_min_info is None else global_min_gap,
             "min_required_gap_mm": req_gap,
