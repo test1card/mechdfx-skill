@@ -824,8 +824,8 @@ def test_working_clearance_cad_v1_sound_flooring_strict_upstream_and_cli_conflic
             "kernel_tol_mm": 0.001,
             "station_count": 1,
             "stations_evaluated": 1,
-            "worst_station": {"collision": False, "gap_mm": 2.55, "closest_pair": ["Shield_S1", "Vacuum_Vessel"]},
-            "stations": [{"collision": False, "gap_mm": 2.55, "closest_pair": ["Shield_S1", "Vacuum_Vessel"]}],
+            "worst_station": {"source": "station_slice", "collision": False, "gap_mm": 2.55, "closest_pair": ["Shield_S1", "Vacuum_Vessel"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.55, 0.0, 0.0]]},
+            "stations": [{"source": "station_slice", "collision": False, "gap_mm": 2.55, "closest_pair": ["Shield_S1", "Vacuum_Vessel"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.55, 0.0, 0.0]]}],
             "pair_min_gaps_mm": {"Shield_S1||Vacuum_Vessel": 2.55},
             "pair_collisions": {"Shield_S1||Vacuum_Vessel": False},
         }],
@@ -1086,8 +1086,8 @@ def test_round2_blockers_duplicate_profiles_invalid_status_high_prec_floor_cad_o
             "id": "g1", "group_a_parts": ["A"], "group_b_parts": ["B"],
             "status": "PASS", "min_gap_mm": 3.0, "min_required_gap_mm": 1.0, "kernel_tol_mm": 0,
             "station_count": 1, "stations_evaluated": 1,
-            "worst_station": {"collision": False, "gap_mm": 3.0, "closest_pair": ["A", "B"]},
-            "stations": [{"collision": False, "gap_mm": 3.0, "closest_pair": ["A", "B"]}],
+            "worst_station": {"source": "station_slice", "collision": False, "gap_mm": 3.0, "closest_pair": ["A", "B"], "closest_points_mm": [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]},
+            "stations": [{"source": "station_slice", "collision": False, "gap_mm": 3.0, "closest_pair": ["A", "B"], "closest_points_mm": [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0]]}],
             "pair_min_gaps_mm": {"A||B": 3.0},
             "pair_collisions": {"A||B": False},
         }],
@@ -1239,8 +1239,8 @@ def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
             "status": "PASS",
             "station_count": 1,
             "stations_evaluated": 1,
-            "worst_station": {"collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"]},
-            "stations": [{"collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"]}],
+            "worst_station": {"source": "station_slice", "collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]},
+            "stations": [{"source": "station_slice", "collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]}],
             "pair_min_gaps_mm": {"Shield_S1||Vacuum_Vessel": 2.5},
             "pair_collisions": {"Shield_S1||Vacuum_Vessel": False},
         }],
@@ -1441,8 +1441,8 @@ def test_astra_reaudit_n7_exact_decimal_limit_and_n10_upstream_revision(tmp_path
             "status": "PASS",
             "station_count": 1,
             "stations_evaluated": 1,
-            "worst_station": {"collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"]},
-            "stations": [{"collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"]}],
+            "worst_station": {"source": "station_slice", "collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]},
+            "stations": [{"source": "station_slice", "collision": False, "gap_mm": 2.5, "closest_pair": ["Shield_S1", "Vacuum_Vessel"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]}],
             "pair_min_gaps_mm": {"Shield_S1||Vacuum_Vessel": 2.5},
             "pair_collisions": {"Shield_S1||Vacuum_Vessel": False},
         }],
@@ -1785,10 +1785,10 @@ def test_astra_triad11_signoff_m1_profile_swap_and_m2_overlong_facts(tmp_path):
             "status": "PASS", "min_gap_mm": 2.5, "min_required_gap_mm": 1.0, "kernel_tol_mm": 0.001,
             "station_count": 2,
             "stations_evaluated": 2,
-            "worst_station": {"collision": False, "gap_mm": 2.5, "closest_pair": ["outer_shroud", "cartridge_carrier"]},
+            "worst_station": {"source": "station_slice", "collision": False, "gap_mm": 2.5, "closest_pair": ["outer_shroud", "cartridge_carrier"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]},
             "stations": [
-                {"collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"]},
-                {"collision": False, "gap_mm": 2.7, "closest_pair": ["outer_shroud", "cartridge_carrier"]},
+                {"source": "station_slice", "collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]},
+                {"source": "station_slice", "collision": False, "gap_mm": 2.7, "closest_pair": ["outer_shroud", "cartridge_carrier"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]},
             ],
             "pair_min_gaps_mm": {"cartridge_carrier||outer_shroud": 2.5},
             "pair_collisions": {"cartridge_carrier||outer_shroud": False},
@@ -1894,10 +1894,10 @@ def test_astra_triad11_round2_q3_q4_q5_b3_b7_regressions(tmp_path):
             "group_b_parts": ["outer_shroud"],
             "status": "PASS", "min_gap_mm": 2.5, "min_required_gap_mm": 1.0, "kernel_tol_mm": 0.001,
             "station_count": 2, "stations_evaluated": 2,
-            "worst_station": {"z_range_mm": [0.0, 5.0], "collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"]},
+            "worst_station": {"source": "station_slice", "z_range_mm": [0.0, 5.0], "collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]},
             "stations": [
-                {"z_range_mm": [0.0, 5.0], "collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"]},
-                {"z_range_mm": [5.0, 10.0], "collision": False, "gap_mm": 2.7, "closest_pair": ["cartridge_carrier", "outer_shroud"]},
+                {"source": "station_slice", "z_range_mm": [0.0, 5.0], "collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]},
+                {"source": "station_slice", "z_range_mm": [5.0, 10.0], "collision": False, "gap_mm": 2.7, "closest_pair": ["cartridge_carrier", "outer_shroud"], "closest_points_mm": [[0.0, 0.0, 0.0], [2.7, 0.0, 0.0]]},
             ],
             "pair_min_gaps_mm": {"cartridge_carrier||outer_shroud": 2.5},
             "pair_collisions": {"cartridge_carrier||outer_shroud": False},
@@ -2096,3 +2096,113 @@ def test_astra_triad11_round3_r3_04_r3_05_c5_regressions(tmp_path):
     rep_nf = copy.deepcopy(live_rep)
     rep_nf["clearance_profiles"][0]["stations"][0]["collision"] = None
     assert _run_c5(rep_nf)[0] == 64
+
+
+def test_astra_triad11_round4_r4_05_r4_06_r4_07_d5_d11_regressions(tmp_path):
+    """Direct regressions for Astra Triad 1.1 Round 4 P0s R4-05 (D5 no_details/sameContact), R4-06 (D5 gap_0p9um/strip), R4-07 (D5 no_tol & D11)."""
+    backend = _require_occt_or_skip()
+    if backend is None:
+        return
+    step_b = EX_DIR / "rev_b_fixed.step"
+    rc_live, live_rep = _run_json("cad_dfa_audit.py", ["--step", str(step_b), "--plan", str(EX_DIR / "assembly_plan.json")])
+    assert rc_live == 0
+
+    def _run_d5(rep_obj: dict, *, g_req_um: int | None = None) -> tuple[int, dict]:
+        rp = tmp_path / "d5_probe.json"
+        rp.write_text(json.dumps(rep_obj), encoding="utf-8")
+        extra = ["--g-req-um", str(g_req_um)] if g_req_um is not None else []
+        return _run_json(
+            "triad_contract.py",
+            [
+                "working-clearance-cad", "--clearance-id", "D5",
+                "--cad-report", str(rp), "--profile-id", rep_obj["clearance_profiles"][0]["id"],
+                "--dg-mfg-um", "350", "--dg-asm-um", "250",
+                "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+                *extra,
+            ],
+        )
+
+    # Control: honest1900 fails (2499 - 600 = 1899 < 1900)
+    rc_h1900, p_h1900 = _run_d5(live_rep, g_req_um=1900)
+    assert rc_h1900 == 2 and p_h1900["status"] == "FAIL" and p_h1900["g_cad_min_um"] == 2499
+
+    # R4-05: D5 no_details (remove support_checks.details while supported_by=[base_flange], min_distance_mm=0) -> REJECTED!
+    rep_nd = copy.deepcopy(live_rep)
+    pr_nd = rep_nd["clearance_profiles"][0]
+    pr_nd["group_b_parts"].append("base_flange")
+    pr_nd["pair_min_gaps_mm"]["base_flange||cartridge_carrier"] = 2.5
+    pr_nd["pair_collisions"]["base_flange||cartridge_carrier"] = False
+    sup_nd = next(s for s in rep_nd["support_checks"] if s["part"] == "cartridge_carrier")
+    sup_nd.pop("details")
+    rc_nd, p_nd = _run_d5(rep_nd)
+    assert rc_nd == 64 and "R4-05" in p_nd["error"]
+
+    # R4-05: D5 sameContact (summary min_distance_mm=0 contradicts details[base_flange].min_distance_mm=2.5) -> REJECTED!
+    rep_sc = copy.deepcopy(live_rep)
+    pr_sc = rep_sc["clearance_profiles"][0]
+    pr_sc["group_b_parts"].append("base_flange")
+    pr_sc["pair_min_gaps_mm"]["base_flange||cartridge_carrier"] = 2.5
+    pr_sc["pair_collisions"]["base_flange||cartridge_carrier"] = False
+    sup_sc = next(s for s in rep_sc["support_checks"] if s["part"] == "cartridge_carrier")
+    sup_sc["details"]["base_flange"]["min_distance_mm"] = 2.5
+    rc_sc, p_sc = _run_d5(rep_sc)
+    assert rc_sc == 64 and "R4-05" in p_sc["error"]
+
+    # R4-05 multi-supporter non-false-positive: other supporter touches (0.0), target supporter has explicit detail 2.5 mm -> allowed!
+    rep_ms = copy.deepcopy(live_rep)
+    sup_ms = next(s for s in rep_ms["support_checks"] if s["part"] == "cartridge_carrier")
+    sup_ms["supported_by"].append("outer_shroud")
+    sup_ms["details"]["outer_shroud"] = {"min_distance_mm": 2.5, "within_contact_tol": False, "preexisting_overlap_mm3": 0.0}
+    rc_ms, p_ms = _run_d5(rep_ms)
+    assert rc_ms == 0 and p_ms["status"] == "PASS"
+
+    # R4-06: D5 gap_0p9um (2.5009 mm claimed while closest_points_mm are 2.5000 mm apart) -> REJECTED!
+    rep_09 = copy.deepcopy(live_rep)
+    pr_09 = rep_09["clearance_profiles"][0]
+    pr_09["min_required_gap_mm"] = 2.5005
+    pr_09["min_gap_mm"] = pr_09["pair_min_gaps_mm"]["cartridge_carrier||outer_shroud"] = 2.5009
+    for st in [pr_09["worst_station"], *pr_09["stations"]]:
+        if st["gap_mm"] <= 2.5009:
+            st["gap_mm"] = 2.5009
+    rc_09, p_09 = _run_d5(rep_09, g_req_um=1900)
+    assert rc_09 == 64 and "R4-06" in p_09["error"]
+
+    # R4-06: D5 strip (delete BOTH closest_points_mm AND source) -> REJECTED!
+    rep_st = copy.deepcopy(live_rep)
+    pr_st = rep_st["clearance_profiles"][0]
+    pr_st["min_gap_mm"] = pr_st["pair_min_gaps_mm"]["cartridge_carrier||outer_shroud"] = 7.5
+    for st in [pr_st["worst_station"], *pr_st["stations"]]:
+        st["gap_mm"] = 7.5
+        st.pop("closest_points_mm", None)
+        st.pop("source", None)
+    rc_st, p_st = _run_d5(rep_st, g_req_um=1900)
+    assert rc_st == 64 and "R4-06" in p_st["error"]
+
+    # R4-06: D5 overflow (1e400 coordinate string) -> REJECTED!
+    rep_ov = copy.deepcopy(live_rep)
+    rep_ov["clearance_profiles"][0]["worst_station"]["closest_points_mm"][0][1] = "1e400"
+    assert _run_d5(rep_ov)[0] == 64
+
+    # R4-07: D5 no_tol (pop kernel_tol_mm while min_required_gap_mm=2.4999999) -> REJECTED!
+    rep_nt = copy.deepcopy(live_rep)
+    pr_nt = rep_nt["clearance_profiles"][0]
+    pr_nt["min_required_gap_mm"] = 2.4999999
+    pr_nt.pop("kernel_tol_mm")
+    rc_nt, p_nt = _run_d5(rep_nt)
+    assert rc_nt == 64 and "R4-07" in p_nt["error"]
+
+    # R4-07: explicit kernel_tol_mm=0 still applies DEFAULT_CAD_KERNEL_TOL_MM (1e-6) on band check -> REJECTED!
+    rep_zt = copy.deepcopy(live_rep)
+    rep_zt["clearance_profiles"][0]["min_required_gap_mm"] = 2.4999999
+    rep_zt["clearance_profiles"][0]["kernel_tol_mm"] = 0
+    rc_zt, p_zt = _run_d5(rep_zt)
+    assert rc_zt == 64 and "R4-07" in p_zt["error"]
+
+    # D11 live controls on rev_b_fixed.step: near (2.4999999 -> WARN rc 3) and above (2.5005 -> FAIL rc 2)
+    for limit_val, exp_rc, exp_st in ((2.4999999, 3, "WARN"), (2.5005, 2, "FAIL")):
+        plan_d11 = json.loads((EX_DIR / "assembly_plan.json").read_text(encoding="utf-8"))
+        plan_d11["clearance_profiles"][0]["min_required_gap_mm"] = limit_val
+        p_plan = tmp_path / f"d11_{limit_val}.json"
+        p_plan.write_text(json.dumps(plan_d11), encoding="utf-8")
+        rc_d11, r_d11 = _run_json("cad_dfa_audit.py", ["--step", str(step_b), "--plan", str(p_plan)])
+        assert rc_d11 == exp_rc and r_d11["clearance_profiles"][0]["status"] == exp_st
