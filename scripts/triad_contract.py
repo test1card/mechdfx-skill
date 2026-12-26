@@ -100,53 +100,49 @@ CANONICAL_UNITS = frozenset({
     "K", "degC",
     "Hz", "mHz",
     "kg", "g",
+    "dimensionless",
 })
 VALID_UPSTREAM_CAD_STATUSES = frozenset({"PASS", "DIAGNOSTIC", "WARN", "INCONCLUSIVE", "FAIL"})
 
 VERIFICATION_METHODS = frozenset({
-    "inspection",
     "analysis",
-    "demonstration",
+    "inspection",
     "test",
-    "inspection+analysis",
-    "inspection+demonstration",
-    "inspection+test",
-    "analysis+demonstration",
     "analysis+test",
-    "demonstration+test",
-    "I",
-    "A",
-    "D",
-    "T",
+    "inspection+analysis",
+    "demonstration",
 })
 OWNER_TOOLS = frozenset({"mechdfx", "femis", "engcert"})
-CRITERION_OPS = frozenset({"<=", ">=", "<", ">", "==", "!="})
+CRITERION_OPS = frozenset({"<=", ">=", "<", ">", "==", "within"})
 ANALYSIS_STATUSES = frozenset({
     "PENDING",
     "PASS",
     "FAIL",
     "WARN",
-    "INCONCLUSIVE",
     "DIAGNOSTIC",
     "QUALIFIED",
     "PROVED",
     "INDETERMINATE",
     "REFUTED",
+    "INCONCLUSIVE",
     "NOT_APPLICABLE",
 })
 EXPERIMENTAL_STATUSES = frozenset({
     "PENDING_HARDWARE",
-    "NOT_REQUIRED",
     "PASS",
     "FAIL",
     "INCONCLUSIVE",
-    "APPROVED",
+    "NOT_REQUIRED",
 })
 VCRM_METHOD_MAP = {
     "I": "inspection",
     "A": "analysis",
     "D": "demonstration",
     "T": "test",
+}
+_VCRM_PAIR_CANONICAL = {
+    frozenset({"analysis", "test"}): "analysis+test",
+    frozenset({"inspection", "analysis"}): "inspection+analysis",
 }
 
 
@@ -346,10 +342,12 @@ def apply_provenance_gate(
     prefix: str = "",
     open_limitations: list[str] | None = None,
     require_provenance: bool = False,
+    required_keys: list[str] | tuple[str, ...] | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Block clean PASS whenever any parameter carries provenance='agent_assumption' (or missing when required).
 
     Escalates PASS/WARN -> INCONCLUSIVE while preserving FAIL; never silently passes assumptions.
+    When `require_provenance=True` and `required_keys` is provided, every named key MUST be declared in `prov`.
     """
     assumed = find_agent_assumptions(prov, prefix=prefix)
     lims = list(open_limitations or [])
@@ -357,13 +355,23 @@ def apply_provenance_gate(
         lims.extend(assumption_limitations(assumed))
         if SEVERITY_ORDER.get(status, 0) < SEVERITY_ORDER["INCONCLUSIVE"]:
             status = "INCONCLUSIVE"
-    if require_provenance and not prov:
+    if require_provenance:
         label = prefix or "check"
-        lims.append(
-            f"--require-provenance active: '{label}' omits physical parameter provenance declarations."
-        )
-        if SEVERITY_ORDER.get(status, 0) < SEVERITY_ORDER["INCONCLUSIVE"]:
-            status = "INCONCLUSIVE"
+        if required_keys is not None:
+            prov_keys = set(prov.keys()) if isinstance(prov, dict) else set()
+            missing_keys = [k for k in required_keys if k not in prov_keys]
+            if missing_keys:
+                lims.append(
+                    f"--require-provenance active: '{label}' omits required provenance declaration(s) for {missing_keys}."
+                )
+                if SEVERITY_ORDER.get(status, 0) < SEVERITY_ORDER["INCONCLUSIVE"]:
+                    status = "INCONCLUSIVE"
+        elif not prov:
+            lims.append(
+                f"--require-provenance active: '{label}' omits physical parameter provenance declarations."
+            )
+            if SEVERITY_ORDER.get(status, 0) < SEVERITY_ORDER["INCONCLUSIVE"]:
+                status = "INCONCLUSIVE"
     return status, assumed, dedupe_strings(lims)
 
 
@@ -499,16 +507,56 @@ def validate_upstream_cad_artifact(
     skipped = env.get("skipped_checks")
     if not isinstance(checked, list) or not isinstance(skipped, list):
         raise ValueError(f"{label}.triad_envelope checked_items and skipped_checks must be lists")
-    if required_checked_item not in checked or required_checked_item in skipped:
+
+    checked_norm: list[str] = []
+    for idx, item in enumerate(checked):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label}.triad_envelope.checked_items[{idx}] must be a non-empty string")
+        if item != item.strip():
+            raise ValueError(
+                f"{label}.triad_envelope.checked_items[{idx}] has leading/trailing whitespace ({item!r}); rejected fail-closed"
+            )
+        checked_norm.append(item.strip())
+
+    skipped_norm: list[str] = []
+    for idx, item in enumerate(skipped):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{label}.triad_envelope.skipped_checks[{idx}] must be a non-empty string")
+        if item != item.strip():
+            raise ValueError(
+                f"{label}.triad_envelope.skipped_checks[{idx}] has leading/trailing whitespace ({item!r}); rejected fail-closed"
+            )
+        skipped_norm.append(item.strip())
+
+    overlap_scope = sorted(set(checked_norm) & set(skipped_norm))
+    if overlap_scope:
+        raise ValueError(
+            f"{label}.triad_envelope contradicts itself: item(s) {overlap_scope} appear in both checked_items and skipped_checks"
+        )
+    if required_checked_item not in checked_norm or required_checked_item in skipped_norm:
         raise ValueError(
             f"{label}: required scope item {required_checked_item!r} not completed "
-            f"(checked={checked}, skipped={skipped})"
+            f"(checked={checked_norm}, skipped={skipped_norm})"
         )
 
     raw_lims = env.get("open_limitations", [])
     if not isinstance(raw_lims, list):
         raise ValueError(f"{label}.triad_envelope.open_limitations must be a list")
     upstream_lims = [str(x) for x in raw_lims if str(x).strip()]
+
+    # M2: inspect top-level provenance & assumed_parameters BEFORE trusting upstream PASS/DIAGNOSTIC!
+    top_assumptions: list[str] = []
+    if obj.get("provenance") is not None:
+        top_prov_map = validate_provenance_map(obj["provenance"], f"{label}.provenance")
+        top_assumptions.extend(find_agent_assumptions(top_prov_map, prefix=label))
+    raw_assumed = obj.get("assumed_parameters")
+    if raw_assumed is not None:
+        if not isinstance(raw_assumed, list) or not all(isinstance(x, str) and x.strip() for x in raw_assumed):
+            raise ValueError(f"{label}.assumed_parameters must be a list of non-empty strings")
+        top_assumptions.extend([x.strip() for x in raw_assumed])
+    if top_assumptions:
+        upstream_lims.extend(assumption_limitations(dedupe_strings(top_assumptions)))
+
     eff_status = top_status
     if top_status not in allowed_statuses:
         upstream_lims.append(f"Upstream {label} has status={top_status!r} (expected one of {sorted(allowed_statuses)}).")
@@ -518,7 +566,7 @@ def validate_upstream_cad_artifact(
             lim for lim in upstream_lims
             if not (top_status == "DIAGNOSTIC" and lim.startswith("Geometry extraction only"))
         ]
-        if real_lims and eff_status in ("PASS", "DIAGNOSTIC"):
+        if (real_lims or top_assumptions) and eff_status in ("PASS", "DIAGNOSTIC"):
             eff_status = "INCONCLUSIVE"
     return env_sha, eff_status, dedupe_strings(upstream_lims)
 
@@ -575,15 +623,32 @@ def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requir
     crit = req.get("criterion")
     if not isinstance(crit, dict):
         raise ValueError(f"{context}.criterion must be an object")
-    _validate_allowed_keys(crit, {"metric", "op", "limit", "unit"}, f"{context}.criterion")
+    _validate_allowed_keys(crit, {"metric", "op", "limit", "unit", "abs_tol", "rel_tol"}, f"{context}.criterion")
     if not isinstance(crit.get("metric"), str) or not crit["metric"].strip():
         raise ValueError(f"{context}.criterion.metric must be a non-empty string")
     unit = crit.get("unit")
     if not isinstance(unit, str) or unit.strip() not in CANONICAL_UNITS:
         raise ValueError(f"{context}.criterion.unit must be a canonical physical unit in {sorted(CANONICAL_UNITS)}, got {unit!r}")
-    if crit.get("op") not in CRITERION_OPS:
+    op = crit.get("op")
+    if op not in CRITERION_OPS:
         raise ValueError(f"{context}.criterion.op must be one of {sorted(CRITERION_OPS)}")
     limit_val = _to_finite_float(crit.get("limit"), f"{context}.criterion.limit")
+
+    abs_tol_val: float | None = None
+    rel_tol_val: float | None = None
+    if crit.get("abs_tol") is not None:
+        abs_tol_val = _to_finite_float(crit["abs_tol"], f"{context}.criterion.abs_tol")
+        if abs_tol_val < 0:
+            raise ValueError(f"{context}.criterion.abs_tol must be >= 0")
+    if crit.get("rel_tol") is not None:
+        rel_tol_val = _to_finite_float(crit["rel_tol"], f"{context}.criterion.rel_tol")
+        if rel_tol_val < 0:
+            raise ValueError(f"{context}.criterion.rel_tol must be >= 0")
+    if op == "within":
+        if abs_tol_val is None and rel_tol_val is None:
+            raise ValueError(f"{context}.criterion with op='within' requires non-null 'abs_tol' and/or 'rel_tol'")
+    elif abs_tol_val is not None or rel_tol_val is not None:
+        raise ValueError(f"{context}.criterion.abs_tol/rel_tol are only allowed when op='within'")
 
     deps = req.get("depends_on")
     if not isinstance(deps, list) or not all(isinstance(d, str) and d.strip() for d in deps):
@@ -609,11 +674,6 @@ def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requir
             if not isinstance(hv, str) or not hv.strip():
                 raise ValueError(f"{context}.human_approval.{hf} must be a non-empty string")
             h_app_clean[hf] = hv.strip()
-    if e_st.strip() == "APPROVED" and h_app_clean is None:
-        raise ValueError(
-            f"{context}: experimental_status='APPROVED' requires explicit human_approval "
-            "(approver, approved_at, signature_ref); software never auto-approves requirements."
-        )
 
     ev_ref = req.get("evidence_ref")
     if ev_ref is not None and (not isinstance(ev_ref, str) or not ev_ref.strip()):
@@ -621,6 +681,17 @@ def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requir
 
     prov = req.get("provenance")
     prov_clean = validate_provenance_value(prov, f"{context}.provenance") if prov is not None else None
+
+    crit_out: dict[str, Any] = {
+        "metric": crit["metric"].strip(),
+        "op": op,
+        "limit": limit_val,
+        "unit": unit.strip(),
+    }
+    if abs_tol_val is not None:
+        crit_out["abs_tol"] = abs_tol_val
+    if rel_tol_val is not None:
+        crit_out["rel_tol"] = rel_tol_val
 
     out: dict[str, Any] = {
         "schema": TRIAD_REQUIREMENT_SCHEMA,
@@ -632,12 +703,7 @@ def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requir
         "target_object": req["target_object"].strip(),
         "verification_method": vm.strip(),
         "owner_tool": owner.strip(),
-        "criterion": {
-            "metric": crit["metric"].strip(),
-            "op": crit["op"],
-            "limit": limit_val,
-            "unit": unit.strip(),
-        },
+        "criterion": crit_out,
         "depends_on": [d.strip() for d in deps],
         "analysis_status": a_st.strip(),
         "experimental_status": e_st.strip(),
@@ -760,7 +826,11 @@ def convert_vcrm_to_triad_requirements(
             stmt = item.get("statement") or item.get("requirement")
             raw_method = str(item.get("verification_method") or item.get("method") or "analysis").strip()
             parts = [VCRM_METHOD_MAP.get(tok.strip(), tok.strip().lower()) for tok in re.split(r"[+,/]", raw_method) if tok.strip()]
-            norm_method = "+".join(dict.fromkeys(parts)) if parts else "analysis"
+            uniq_parts = list(dict.fromkeys(parts))
+            if len(uniq_parts) == 2 and frozenset(uniq_parts) in _VCRM_PAIR_CANONICAL:
+                norm_method = _VCRM_PAIR_CANONICAL[frozenset(uniq_parts)]
+            else:
+                norm_method = "+".join(uniq_parts) if uniq_parts else "analysis"
             if norm_method not in VERIFICATION_METHODS:
                 norm_method = raw_method
 
@@ -912,8 +982,8 @@ def _extract_gap_from_cad_report(
     report_path: Path,
     profile_id: str,
     caller_ktol_mm: Any = 0,
-) -> tuple[int, float, float, str, bool, str, list[str]]:
-    """Extract verified g_cad_min_um from a cad_dfa_audit.py JSON report (strict envelope + status + tol)."""
+) -> tuple[int, float, float, str, bool, str, list[str], str]:
+    """Extract verified g_cad_min_um from a cad_dfa_audit.py JSON report (strict envelope + provenance + status + tol)."""
     if not report_path.is_file():
         raise FileNotFoundError(f"CAD report file does not exist: {report_path}")
     rep = _loads_exact(report_path.read_text(encoding="utf-8"))
@@ -951,9 +1021,51 @@ def _extract_gap_from_cad_report(
             up_status = prof_status
 
     worst = prof.get("worst_station") if isinstance(prof.get("worst_station"), dict) else {}
+
+    # M2: inspect report-level, profile-level, and worst_station provenance BEFORE assigning measured_cad!
+    assumptions_found: list[str] = []
+    if rep.get("provenance") is not None:
+        top_p = validate_provenance_map(rep["provenance"], "cad_report.provenance")
+        assumptions_found.extend(find_agent_assumptions(top_p, prefix="cad_report"))
+    if isinstance(rep.get("assumed_parameters"), list):
+        assumptions_found.extend([str(x).strip() for x in rep["assumed_parameters"] if str(x).strip()])
+
+    explicit_gap_prov: str | None = None
+    raw_prof_prov = prof.get("provenance")
+    if raw_prof_prov is not None:
+        if isinstance(raw_prof_prov, str):
+            explicit_gap_prov = validate_provenance_value(raw_prof_prov, f"clearance_profiles[{profile_id}].provenance")
+            if explicit_gap_prov == "agent_assumption":
+                assumptions_found.append(f"clearance_profiles[{profile_id}].provenance")
+        else:
+            prof_p = validate_provenance_map(raw_prof_prov, f"clearance_profiles[{profile_id}].provenance")
+            assumptions_found.extend(find_agent_assumptions(prof_p, prefix=f"clearance_profiles[{profile_id}]"))
+            if "min_gap_mm" in prof_p:
+                explicit_gap_prov = prof_p["min_gap_mm"]
+            elif "g_cad_min_um" in prof_p:
+                explicit_gap_prov = prof_p["g_cad_min_um"]
+    if worst.get("provenance") is not None:
+        if isinstance(worst["provenance"], str):
+            wp_val = validate_provenance_value(worst["provenance"], f"clearance_profiles[{profile_id}].worst_station.provenance")
+            if wp_val == "agent_assumption":
+                assumptions_found.append(f"clearance_profiles[{profile_id}].worst_station.provenance")
+        else:
+            wp_map = validate_provenance_map(worst["provenance"], f"clearance_profiles[{profile_id}].worst_station.provenance")
+            assumptions_found.extend(find_agent_assumptions(wp_map, prefix=f"clearance_profiles[{profile_id}].worst_station"))
+
+    if assumptions_found:
+        up_lims.extend(assumption_limitations(dedupe_strings(assumptions_found)))
+        if SEVERITY_ORDER[up_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
+            up_status = "INCONCLUSIVE"
+        rep_gap_prov = "agent_assumption"
+    elif explicit_gap_prov is not None:
+        rep_gap_prov = explicit_gap_prov
+    else:
+        rep_gap_prov = "measured_cad"
+
     collided = bool(worst.get("collision", False))
     g_um = 0 if collided else _conservative_mm_to_floor_um(gap_dec, eff_ktol_dec)
-    return g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided, up_status, dedupe_strings(up_lims)
+    return g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided, up_status, dedupe_strings(up_lims), rep_gap_prov
 
 
 def _extract_gap_from_cad_facts(
@@ -994,6 +1106,14 @@ def _extract_gap_from_cad_facts(
     cal_ktol_dec = _to_exact_decimal(caller_ktol_mm, "kernel_tol_mm")
     collided = bool(rec.get("collision", False))
     rec_prov = validate_provenance_value(rec.get("provenance"), "cad_facts.pairwise_min_clearances.provenance")
+    # M2: if top-level facts provenance or assumed_parameters contains agent_assumption, never emit measured_cad!
+    facts_has_assumption = False
+    if facts.get("provenance") is not None:
+        facts_has_assumption = bool(find_agent_assumptions(validate_provenance_map(facts["provenance"], "cad_facts.provenance")))
+    if isinstance(facts.get("assumed_parameters"), list) and any(str(x).strip() for x in facts["assumed_parameters"]):
+        facts_has_assumption = True
+    if facts_has_assumption:
+        rec_prov = "agent_assumption"
     g_from_mm = 0 if collided else _conservative_mm_to_floor_um(gap_dec, cal_ktol_dec)
     if not collided and "min_distance_um" in rec and rec["min_distance_um"] is not None:
         rec_um = _to_nonneg_int(rec["min_distance_um"], "min_distance_um")
@@ -1108,13 +1228,19 @@ def build_working_clearance_cad(
             raise ValueError("cad_report_path requires non-empty 'profile_id'")
         rp = Path(str(spec["cad_report_path"]))
         full_rp = rp if rp.is_absolute() else (resolved_base / rp)
-        g_cad_min_um, measured_mm, eff_ktol_used, rep_sha, collided, upstream_status, upstream_lims = _extract_gap_from_cad_report(
-            full_rp, pid.strip(), caller_ktol_mm=ktol_raw
-        )
+        (
+            g_cad_min_um, measured_mm, eff_ktol_used, rep_sha, collided,
+            upstream_status, upstream_lims, rep_gap_prov,
+        ) = _extract_gap_from_cad_report(full_rp, pid.strip(), caller_ktol_mm=ktol_raw)
         if explicit_sha is not None and explicit_sha != rep_sha:
             raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD report {rep_sha}")
         cad_sha = rep_sha
-        prov.setdefault("g_cad_min_um", "measured_cad")
+        # M2: preserve upstream report/profile provenance (NEVER silently upgrade agent_assumption -> measured_cad!)
+        if "g_cad_min_um" in prov and prov["g_cad_min_um"] != rep_gap_prov:
+            raise ValueError(
+                f"Conflicting g_cad_min_um provenance: caller={prov['g_cad_min_um']!r} vs cad_report={rep_gap_prov!r}"
+            )
+        prov["g_cad_min_um"] = rep_gap_prov
         measurement_source = "cad_dfa_report"
     elif spec.get("cad_facts_path") is not None:
         pa = spec.get("part_a")
@@ -1137,6 +1263,14 @@ def build_working_clearance_cad(
         prov["g_cad_min_um"] = rec_prov
         measurement_source = "cad_facts"
     else:
+        # M1: manual/explicit g_cad_min_um MUST NEVER forge provenance='measured_cad'!
+        for pk, pv in prov.items():
+            if pv == "measured_cad":
+                raise ValueError(
+                    f"working_clearance_cad.provenance[{pk!r}]='measured_cad' is forbidden for manual/explicit "
+                    "g_cad_min_um without step_path, cad_report_path, or cad_facts_path; "
+                    "extract from CAD or declare an honest source ('extracted_drawing' / 'confirmed_engineer')."
+                )
         g_cad_min_um = _to_nonneg_int(spec["g_cad_min_um"], "g_cad_min_um")
 
     statuses: list[str] = ["PASS"]
@@ -1231,7 +1365,7 @@ def _self_test() -> int:
         "dg_mfg_um": 350,
         "dg_asm_um": 250,
         "provenance": {
-            "g_cad_min_um": "measured_cad",
+            "g_cad_min_um": "confirmed_engineer",
             "dg_mfg_um": "extracted_drawing",
             "dg_asm_um": "confirmed_engineer",
         },
@@ -1240,6 +1374,24 @@ def _self_test() -> int:
     assert wc_ok["triad_envelope"]["schema"] == TRIAD_ENVELOPE_SCHEMA
     assert wc_ok["triad_envelope"]["check_type"] == "working_clearance_cad"
     assert wc_ok["triad_envelope"]["status"] == "PASS"
+
+    # M1 guard: forged measured_cad on explicit g_cad_min_um MUST raise ValueError
+    try:
+        build_working_clearance_cad({
+            "clearance_id": "forged_manual",
+            "cad_sha256": dummy_sha,
+            "g_cad_min_um": 9999,
+            "dg_mfg_um": 100,
+            "dg_asm_um": 100,
+            "provenance": {
+                "g_cad_min_um": "measured_cad",
+                "dg_mfg_um": "extracted_drawing",
+                "dg_asm_um": "confirmed_engineer",
+            },
+        })
+        raise AssertionError("Expected ValueError for forged measured_cad on explicit g_cad_min_um")
+    except ValueError:
+        pass
 
     # Sound conservative flooring: 2.4999996 mm -> 2499 um (NEVER 2500!)
     assert _conservative_mm_to_floor_um(2.4999996, 0) == 2499
@@ -1253,7 +1405,7 @@ def _self_test() -> int:
         "dg_mfg_um": 350,
         "dg_asm_um": 250,
         "provenance": {
-            "g_cad_min_um": "measured_cad",
+            "g_cad_min_um": "confirmed_engineer",
             "dg_mfg_um": "extracted_drawing",
             "dg_asm_um": "agent_assumption",
         },

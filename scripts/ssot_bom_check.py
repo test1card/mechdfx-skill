@@ -42,7 +42,7 @@ import math
 import numbers
 import re
 import sys
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -238,6 +238,16 @@ def _resolve_cad_status(row: dict[str, Any], label: str) -> str:
     return status
 
 
+def _round_half_up_milli(q_frac: Fraction) -> int:
+    """Exact infinite-precision ROUND_HALF_UP for non-negative qty * 1000 (Addendum 1.0.1 §9.3 X5).
+
+    Matches exact Decimal ROUND_HALF_UP identically for all decimals:
+      1.0005 -> 1001, 0.0005 -> 1, 0.0004999... -> 0.
+    """
+    scaled = q_frac * 1000
+    return (2 * scaled.numerator + scaled.denominator) // (2 * scaled.denominator)
+
+
 def _parse_bom_qty(
     raw_qty: Any,
     cad_status: str,
@@ -268,22 +278,23 @@ def _parse_bom_qty(
         if q_frac.denominator != 1:
             if not isinstance(uom, str) or not uom.strip():
                 raise ValueError(f"{label}: non-integer {cad_status} qty requires non-empty 'uom'")
-            return q_frac, False, "continuous_milli", int(round(q_frac * 1000)), None
+            return q_frac, False, "continuous_milli", _round_half_up_milli(q_frac), None
         return q_frac, False, "discrete", None, None
     if cad_status == "modeled":
         return Fraction(_to_pos_int(raw_qty, f"{label}.qty")), False, "discrete", None, None
     return Fraction(_to_nonneg_int(raw_qty, f"{label}.qty")), False, "discrete", None, None
 
 
-def _parse_drawing_qty(raw_qty: Any, label: str) -> tuple[str | Fraction, bool]:
+def _parse_drawing_qty(raw_qty: Any, label: str) -> tuple[str | Fraction, bool, int | None]:
     if isinstance(raw_qty, str):
         if raw_qty == "AR":
-            return "AR", True
+            return "AR", True, None
         raise ValueError(f"{label}.qty string must be exact 'AR', got {raw_qty!r}")
     q = _to_fraction(raw_qty, f"{label}.qty")
     if q < 0:
         raise ValueError(f"{label}.qty must be >= 0")
-    return q, False
+    q_milli = _round_half_up_milli(q) if q.denominator != 1 else None
+    return q, False, q_milli
 
 
 def _index_unique(rows: list[dict[str, Any]], key: str, label: str, diffs: list[str]) -> dict[str, dict[str, Any]]:
@@ -961,7 +972,11 @@ def check_ssot_consistency(
                     f"Balloon '{bl}' P/N mismatch: BOM='{pn}' vs drawing='{d_row.get('part_number')}'."
                 )
             b_qty_val = bom_meta[pn]["qty"]
-            d_qty_val, _ = _parse_drawing_qty(d_row["qty"], f"drawing_callouts[{bl}]")
+            d_qty_val, _, d_qty_milli = _parse_drawing_qty(d_row["qty"], f"drawing_callouts[{bl}]")
+            if isinstance(d_qty_val, Fraction) and d_qty_val > 0 and d_qty_milli == 0:
+                inconclusive_reasons.append(
+                    f"Drawing callout '{bl}' ({pn}) positive fractional qty ({d_row['qty']}) rounds to 0 milli; use finer uom."
+                )
             if b_qty_val != d_qty_val:
                 diffs["bom_vs_drawing"].append(
                     f"Balloon '{bl}' ({pn}) qty mismatch: BOM={b_row['qty']} vs drawing={d_row['qty']}."
@@ -1272,7 +1287,13 @@ def check_ssot_consistency(
             if not isinstance(bbrow, dict):
                 raise ValueError(f"baseline.bom_items[{bbi}] must be an object")
             b_st = _resolve_cad_status(bbrow, f"baseline.bom_items[{bbi}]")
-            _parse_bom_qty(bbrow.get("qty"), b_st, bbrow.get("uom"), f"baseline.bom_items[{bbi}]", notes=bbrow.get("notes"))
+            b_q_val, _, b_q_kind, b_q_milli, _ = _parse_bom_qty(
+                bbrow.get("qty"), b_st, bbrow.get("uom"), f"baseline.bom_items[{bbi}]", notes=bbrow.get("notes")
+            )
+            if b_q_kind == "continuous_milli" and isinstance(b_q_val, Fraction) and b_q_val > 0 and b_q_milli == 0:
+                inconclusive_reasons.append(
+                    f"Baseline BOM item '{bbrow.get('part_number', bbi)}' positive fractional qty ({bbrow.get('qty')}) rounds to 0 milli; use finer uom."
+                )
             if bbrow.get("provenance") is not None:
                 bbp = tc.validate_provenance_map(bbrow["provenance"], f"baseline.bom_items[{bbi}].provenance")
                 assumed_params.extend(tc.find_agent_assumptions(bbp, prefix=f"baseline.bom_items[{bbrow.get('part_number', bbi)}]"))

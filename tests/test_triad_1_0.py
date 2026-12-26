@@ -13,6 +13,7 @@ Covers:
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -597,7 +598,7 @@ def test_agent_assumption_provenance_bypasses_and_checked_items_anti_spoofing(tm
             "type": "stock_allowance",
             "raw_stock_nom_mm": 40,
             "finished_max_mm": 36,
-            "provenance": {"raw_stock_nom_mm": "agent_assumption", "finished_max_mm": "measured_cad"},
+            "provenance": {"raw_stock_nom_mm": "agent_assumption", "finished_max_mm": "extracted_drawing"},
         }]
     })
     assert r_dfm["status"] == "INCONCLUSIVE"
@@ -742,11 +743,11 @@ def test_triad_requirement_v1_round_trip_no_ssot_spoofing_and_approval_guards(tm
     with pytest.raises(ValueError, match="canonical physical unit"):
         tc.validate_triad_requirement(bad_unit)
 
-    # P1-06: unsigned experimental_status="APPROVED" rejected; experimental_status="FAIL" forces overall FAIL!
+    # P1-06 / X4: experimental_status="APPROVED" rejected outright (Addendum 1.0.1); experimental_status="FAIL" forces FAIL!
     unsigned_app = dict(exported["requirements"][0], experimental_status="APPROVED")
     with pytest.raises(ValidationError):
         req_v.validate(unsigned_app)
-    with pytest.raises(ValueError, match="human_approval"):
+    with pytest.raises(ValueError, match="experimental_status"):
         tc.validate_triad_requirement(unsigned_app)
 
     failed_exp = dict(exported["requirements"][0], experimental_status="FAIL")
@@ -766,7 +767,7 @@ def test_working_clearance_cad_v1_sound_flooring_strict_upstream_and_cli_conflic
         "dg_mfg_um": 350,
         "dg_asm_um": 250,
         "provenance": {
-            "g_cad_min_um": "measured_cad",
+            "g_cad_min_um": "confirmed_engineer",
             "dg_mfg_um": "extracted_drawing",
             "dg_asm_um": "confirmed_engineer",
         },
@@ -1042,7 +1043,7 @@ def test_round2_blockers_duplicate_profiles_invalid_status_high_prec_floor_cad_o
         [
             "working-clearance-cad", "--clearance-id", "c1", "--g-cad-min-um", "2500", "--cad-sha256", sha_x,
             "--dg-mfg-um", "100", "--dg-asm-um", "100",
-            "--prov-cad", "measured_cad", "--prov-mfg", "agent_assumption", "--prov-mfg", "confirmed_engineer",
+            "--prov-cad", "confirmed_engineer", "--prov-mfg", "agent_assumption", "--prov-mfg", "confirmed_engineer",
             "--prov-asm", "confirmed_engineer",
         ],
     )
@@ -1127,3 +1128,227 @@ def test_round2_blockers_duplicate_profiles_invalid_status_high_prec_floor_cad_o
     r_man_req = dfm.check_stock_allowance(stock_thickness_mm=40, part_envelope_mm=[200, 200, 36], require_provenance=True)
     assert r_man_req["status"] == "INCONCLUSIVE"
 
+
+def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
+    """Direct negative regressions for every MechDfX P0 in Astra Final Sign-Off (M1, M2, X4, X5)."""
+    sha = "a" * 64
+    dfm_v = Draft202012Validator(json.loads((SCHEMAS / "dfm_inspection.schema.json").read_text(encoding="utf-8")))
+    wc_v = Draft202012Validator(json.loads((SCHEMAS / "working_clearance_cad.schema.json").read_text(encoding="utf-8")))
+    req_v = Draft202012Validator(json.loads((SCHEMAS / "triad_requirement.schema.json").read_text(encoding="utf-8")))
+
+    # --- M1: Manual stock envelope & manual clearance MUST NOT forge measured_cad ---
+    rc_m1_dfm, p_m1_dfm = _run_json(
+        "dfm_inspection_check.py",
+        [
+            "stock-allowance",
+            "--stock-thickness", "15",
+            "--part-envelope", "200", "200", "14",
+            "--require-provenance",
+            "--cad-sha256", sha,
+            "--provenance-json", '{"part_envelope_mm":"measured_cad","stock_thickness_mm":"confirmed_engineer"}',
+        ],
+    )
+    assert rc_m1_dfm == 64 and p_m1_dfm["error_code"] == "SCHEMA_ERROR"
+
+    # Unrelated provenance key cannot satisfy --require-provenance for stock_allowance
+    rc_m1_other, p_m1_other = _run_json(
+        "dfm_inspection_check.py",
+        [
+            "stock-allowance",
+            "--stock-thickness", "15",
+            "--part-envelope", "200", "200", "14",
+            "--require-provenance",
+            "--provenance-json", '{"other":"confirmed_engineer"}',
+        ],
+    )
+    assert rc_m1_other == 1 and p_m1_other["status"] == "INCONCLUSIVE"
+
+    # Schema also rejects measured_cad on stock_allowance without cad_facts_file
+    with pytest.raises(ValidationError):
+        dfm_v.validate({
+            "checks": [{
+                "type": "stock_allowance",
+                "stock_thickness_mm": 15,
+                "part_envelope_mm": [200, 200, 14],
+                "provenance": {"part_envelope_mm": "measured_cad", "stock_thickness_mm": "confirmed_engineer"},
+            }]
+        })
+
+    # Manual explicit g_cad_min_um=9999 forging measured_cad rejected in BOTH Python and JSON Schema!
+    forged_wc = {
+        "clearance_id": "shield_gap",
+        "cad_sha256": sha,
+        "g_cad_min_um": 9999,
+        "dg_mfg_um": 300,
+        "dg_asm_um": 250,
+        "provenance": {
+            "g_cad_min_um": "measured_cad",
+            "dg_mfg_um": "extracted_drawing",
+            "dg_asm_um": "confirmed_engineer",
+        },
+    }
+    with pytest.raises(ValidationError):
+        wc_v.validate(forged_wc)
+    with pytest.raises(ValueError, match="measured_cad"):
+        tc.build_working_clearance_cad(forged_wc)
+
+    # Honest explicit g_cad_min_um with confirmed_engineer works without stamping measured_cad
+    honest_wc = dict(forged_wc, provenance={
+        "g_cad_min_um": "confirmed_engineer",
+        "dg_mfg_um": "extracted_drawing",
+        "dg_asm_um": "confirmed_engineer",
+    })
+    wc_v.validate(honest_wc)
+    r_hon = tc.build_working_clearance_cad(honest_wc)
+    assert r_hon["status"] == "PASS" and r_hon["measurement_source"] == "explicit"
+    assert r_hon["provenance"]["g_cad_min_um"] == "confirmed_engineer"
+
+    # --- M2: CAD report provenance (top & profile) + whitespace-padded skipped_checks ---
+    base_rep = {
+        "schema_version": "1.0",
+        "check": "cad_dfa_audit",
+        "status": "PASS",
+        "step_sha256": sha,
+        "clearance_profiles": [{
+            "id": "gap",
+            "min_gap_mm": 2.5,
+            "kernel_tol_mm": 0.001,
+            "status": "PASS",
+            "worst_station": {"collision": False},
+        }],
+        "triad_envelope": tc.build_triad_envelope(
+            check_type="cad_dfa", status="PASS", input_sha256=sha, cad_sha256=sha,
+            checked_items=["clearance_profiles"], revision="Rev 1",
+        ),
+    }
+    base_wc_spec = {
+        "clearance_id": "shield_gap",
+        "profile_id": "gap",
+        "dg_mfg_um": 300,
+        "dg_asm_um": 250,
+        "revision": "Rev 1",
+        "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+    }
+
+    # M2 top: top-level report provenance.kernel_tol_mm = agent_assumption -> INCONCLUSIVE + agent_assumption!
+    rep_top = copy.deepcopy(base_rep)
+    rep_top["provenance"] = {"kernel_tol_mm": "agent_assumption"}
+    p_top = tmp_path / "m2_top.json"
+    p_top.write_text(json.dumps(rep_top), encoding="utf-8")
+    r_m2_top = tc.build_working_clearance_cad(dict(base_wc_spec, cad_report_path=str(p_top)))
+    assert r_m2_top["status"] == "INCONCLUSIVE"
+    assert r_m2_top["triad_envelope"]["status"] == "INCONCLUSIVE"
+    assert r_m2_top["provenance"]["g_cad_min_um"] == "agent_assumption"
+    assert r_m2_top["triad_envelope"]["open_limitations"]
+
+    # M2 profile: profile provenance.min_gap_mm = agent_assumption -> INCONCLUSIVE + agent_assumption!
+    rep_prof = copy.deepcopy(base_rep)
+    rep_prof["clearance_profiles"][0]["provenance"] = {"min_gap_mm": "agent_assumption"}
+    p_prof = tmp_path / "m2_prof.json"
+    p_prof.write_text(json.dumps(rep_prof), encoding="utf-8")
+    r_m2_prof = tc.build_working_clearance_cad(dict(base_wc_spec, cad_report_path=str(p_prof)))
+    assert r_m2_prof["status"] == "INCONCLUSIVE"
+    assert r_m2_prof["triad_envelope"]["status"] == "INCONCLUSIVE"
+    assert r_m2_prof["provenance"]["g_cad_min_um"] == "agent_assumption"
+    assert r_m2_prof["triad_envelope"]["open_limitations"]
+
+    # M2 skip: whitespace-padded skipped_checks=[" clearance_profiles "] and blank ["  "] rejected fail-closed!
+    for bad_skip in ([" clearance_profiles "], ["  "], ["clearance_profiles"]):
+        rep_skip = copy.deepcopy(base_rep)
+        rep_skip["triad_envelope"]["skipped_checks"] = bad_skip
+        p_skip = tmp_path / "m2_skip.json"
+        p_skip.write_text(json.dumps(rep_skip), encoding="utf-8")
+        with pytest.raises(ValueError):
+            tc.build_working_clearance_cad(dict(base_wc_spec, cad_report_path=str(p_skip)))
+
+    # --- X4: triad_requirement.v1 exact 1:1 alignment with Addendum 1.0.1 §9.2 ---
+    assert tc.VERIFICATION_METHODS == {
+        "analysis", "inspection", "test", "analysis+test", "inspection+analysis", "demonstration"
+    }
+    assert tc.ANALYSIS_STATUSES == {
+        "PENDING", "PASS", "FAIL", "WARN", "DIAGNOSTIC", "QUALIFIED",
+        "PROVED", "INDETERMINATE", "REFUTED", "INCONCLUSIVE", "NOT_APPLICABLE",
+    }
+    assert tc.EXPERIMENTAL_STATUSES == {
+        "PENDING_HARDWARE", "PASS", "FAIL", "INCONCLUSIVE", "NOT_REQUIRED"
+    }
+    assert tc.CRITERION_OPS == {"<=", ">=", "<", ">", "==", "within"}
+    assert "dimensionless" in tc.CANONICAL_UNITS and "raw" not in tc.CANONICAL_UNITS and len(tc.CANONICAL_UNITS) == 17
+
+    req_within_ok = {
+        "schema": "triad_requirement.v1",
+        "id": "H-001",
+        "statement": "Heat balance parity within 10 mW",
+        "source_ref": "charter.json",
+        "mode": "thermal_steady",
+        "load_spec": "17 W",
+        "target_object": "run_1",
+        "verification_method": "inspection+analysis",
+        "owner_tool": "femis",
+        "criterion": {"metric": "heat_net_mW", "op": "within", "limit": 0.0, "unit": "mW", "abs_tol": 10.0, "rel_tol": 0.0},
+        "depends_on": ["load_case:17W"],
+        "analysis_status": "NOT_APPLICABLE",
+        "experimental_status": "INCONCLUSIVE",
+    }
+    req_v.validate(req_within_ok)
+    v_within = tc.validate_triad_requirement(req_within_ok)
+    assert v_within["criterion"]["op"] == "within" and v_within["criterion"]["abs_tol"] == 10.0
+
+    # Dimensionless ratio accepted
+    req_dimless = dict(
+        req_within_ok,
+        id="B-001",
+        criterion={"metric": "buckling_factor_1", "op": ">=", "limit": 2.0, "unit": "dimensionless"},
+        analysis_status="PROVED",
+        experimental_status="NOT_REQUIRED",
+    )
+    req_v.validate(req_dimless)
+    assert tc.validate_triad_requirement(req_dimless)["criterion"]["unit"] == "dimensionless"
+
+    # Reject: raw unit, within without abs_tol/rel_tol, abs_tol on <=, APPROVED even with human_approval, legacy method
+    bad_reqs = [
+        dict(req_dimless, criterion={"metric": "max_temp_mK", "op": "<=", "limit": 70000, "unit": "raw"}),
+        dict(req_dimless, criterion={"metric": "heat_net_mW", "op": "within", "limit": 0.0, "unit": "mW"}),
+        dict(req_dimless, criterion={"metric": "temp_max_K", "op": "<=", "limit": 70.0, "unit": "K", "abs_tol": 1.0}),
+        dict(req_dimless, experimental_status="APPROVED", human_approval={"approver": "Eng", "approved_at": "2026-12-26", "signature_ref": "SIG-1"}),
+        dict(req_dimless, verification_method="inspection+test"),
+        dict(req_dimless, criterion={"metric": "m", "op": "!=", "limit": 1.0, "unit": "mm"}),
+    ]
+    for br in bad_reqs:
+        with pytest.raises(ValidationError):
+            req_v.validate(br)
+        with pytest.raises(ValueError):
+            tc.validate_triad_requirement(br)
+
+    # --- X5: Exact ROUND_HALF_UP for continuous_milli (1.0005 -> 1001, 0.0005 -> 1, <0.0005 -> INCONCLUSIVE) ---
+    def _ssot_with_qty(q_val: Decimal) -> dict:
+        return {
+            "document_header": {"designation": "X5-001", "revision": "A"},
+            "cad_parts": [{"part_number": "BODY-1", "qty": 1, "mass_each_kg": Decimal("14.70")}],
+            "bom_items": [
+                {"part_number": "BODY-1", "balloon": "1", "qty": 1, "mass_each_kg": Decimal("14.70"), "cad_status": "modeled"},
+                {
+                    "part_number": "CONS-MLI", "balloon": "2", "qty": q_val, "uom": "m2",
+                    "mass_each_kg": Decimal("0.05"), "cad_status": "bulk_consumable",
+                },
+            ],
+            "drawing_callouts": [
+                {"balloon": "1", "part_number": "BODY-1", "qty": 1},
+                {"balloon": "2", "part_number": "CONS-MLI", "qty": q_val, "uom": "m2"},
+            ],
+            "declared_total_mass_kg": Decimal("14.70") + q_val * Decimal("0.05"),
+        }
+
+    r_10005 = ssot.check_ssot_consistency(_ssot_with_qty(Decimal("1.0005")), initial_release=True)
+    assert r_10005["status"] == "PASS"
+    assert r_10005["bom_qty_classification"]["CONS-MLI"]["qty_milli"] == 1001
+
+    r_0005 = ssot.check_ssot_consistency(_ssot_with_qty(Decimal("0.0005")), initial_release=True)
+    assert r_0005["status"] == "PASS"
+    assert r_0005["bom_qty_classification"]["CONS-MLI"]["qty_milli"] == 1
+
+    for q_tiny in (Decimal("0.0004"), Decimal("0.0004999999999999999999999999999")):
+        r_tiny = ssot.check_ssot_consistency(_ssot_with_qty(q_tiny), initial_release=True)
+        assert r_tiny["status"] == "INCONCLUSIVE"
+        assert r_tiny["bom_qty_classification"]["CONS-MLI"]["qty_milli"] == 0
+        assert any("rounds to 0 milli" in lim for lim in r_tiny["open_limitations"])

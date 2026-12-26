@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0] - 2026-12-26
+
+Triad 1.0 cross-tool contract integration (`triad_envelope.v1`, provenance gating, CAD facts extraction
++ 36 mm vs 15 mm plate stock regression, RKD/SSOT alignment, VCRM ↔ Charter `triad_requirement.v1`,
+and `working_clearance_cad.v1` witness) with zero Lean dependency.
+
+- **Unified Triad envelope & provenance gates (`scripts/triad_contract.py` + all 6 calculators):**
+  - Attached canonical `triad_envelope.v1` to all 6 deterministic scripts preserving existing JSON keys
+    and exit codes (`0/1/2/3/64`).
+  - Enforced the 6-value provenance enum (`measured_cad`, `extracted_drawing`, `catalog_datasheet`,
+    `computed_solver`, `confirmed_engineer`, `agent_assumption`): `agent_assumption` blocks clean `PASS`,
+    and manual/explicit dimensions or clearances cannot forge `measured_cad`.
+- **CAD facts extraction & 3D stock-allowance gate (`scripts/cad_dfa_audit.py`, `scripts/dfm_inspection_check.py`):**
+  - Added `--export-cad-facts` (`overall_dims_mm`, `bbox_mm`, `volume_mm3`, `cog_mm`, `pairwise_min_clearances`)
+    and 3D CAD envelope stock checks in `dfm_inspection_check.py` (mandatory 36 mm flange vs 15 mm plate → `FAIL`).
+- **RKD/SSOT alignment (`scripts/ssot_bom_check.py`, `schemas/ssot_package.schema.json`):**
+  - Added canonical `document_header.designation` alias with fail-closed conflict vs `doc_id`/`document_id`,
+    `bom_qty_classification` (`discrete`, `continuous_milli`, `as_required`), and exact `ROUND_HALF_UP`
+    for `continuous_milli` with fail-closed `INCONCLUSIVE` when positive quantities round to `0 milli`.
+- **VCRM ↔ Charter & working clearance (`scripts/triad_contract.py`, `schemas/triad_requirement.schema.json`, `schemas/working_clearance_cad.schema.json`):**
+  - Aligned `triad_requirement.v1` 1:1 with Triad Addendum 1.0.1 (`verification_method`, `analysis_status`,
+    `experimental_status`, `criterion.op` incl. `within` with `abs_tol`/`rel_tol`, and §4.4 units + `dimensionless`).
+  - Added `working_clearance_cad.v1` integer-micrometer witness with exact rational floor and strict upstream CAD validation.
+
 ## [0.4.1] - 2026-12-26
 
 Adversarial security & physics hardening release closing a real O-ring groove wall breach in the

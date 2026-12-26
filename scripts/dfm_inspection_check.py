@@ -636,6 +636,24 @@ def check_stock_allowance(
 ) -> dict[str, Any]:
     """Verify raw stock thickness/billet guarantees positive cleanup allowance vs finished_max AND actual 3D CAD envelope."""
     prov = tc.validate_provenance_map(provenance, "stock_allowance.provenance")
+    # M1: forbid forged 'measured_cad' on manual inputs (only verified cad_facts_file measurements may carry measured_cad!)
+    _manual_stock_keys = frozenset({
+        "raw_stock_nom_mm", "stock_thickness_mm", "raw_stock_mm",
+        "finished_max_mm", "cad_bbox_mm", "part_envelope_mm",
+        "stock_minus_tol_mm", "warp_allowance_mm", "min_skim_per_side_mm",
+    })
+    for pk, pv in prov.items():
+        if pv == "measured_cad":
+            if cad_facts_file is None:
+                raise ValueError(
+                    f"stock_allowance.provenance[{pk!r}]='measured_cad' is forbidden without a verified 'cad_facts_file'; "
+                    "extract from CAD or declare an honest source ('extracted_drawing' / 'confirmed_engineer')."
+                )
+            if pk in _manual_stock_keys:
+                raise ValueError(
+                    f"stock_allowance.provenance[{pk!r}]='measured_cad' is forbidden for manually supplied parameter {pk!r}; "
+                    "only dimensions extracted from a verified 'cad_facts_file' may carry 'measured_cad'."
+                )
     if _is_bool_like(machined_sides) or not isinstance(machined_sides, int) or machined_sides not in (1, 2):
         raise ValueError("machined_sides must be integer 1 or 2")
     if not isinstance(stock_axis, str) or stock_axis not in STOCK_AXES:
@@ -740,6 +758,10 @@ def check_stock_allowance(
             cad_dims_candidates.append(_parse_cad_dims_from_envelope(p_info["overall_dims_mm"], f"cad_facts.parts[{chosen_part}].overall_dims_mm"))
 
         # Propagate part provenance from cad_facts (NEVER overwrite agent_assumption with measured_cad!)
+        facts_top_assumed = (
+            (facts_obj.get("provenance") is not None and bool(tc.find_agent_assumptions(tc.validate_provenance_map(facts_obj["provenance"], "cad_facts.provenance"))))
+            or (isinstance(facts_obj.get("assumed_parameters"), list) and any(str(x).strip() for x in facts_obj["assumed_parameters"]))
+        )
         if "provenance" in p_info and p_info["provenance"] is not None:
             part_prov = tc.validate_provenance_map(p_info["provenance"], f"cad_facts.parts[{chosen_part}].provenance")
             for pk in ("bbox_mm", "overall_dims_mm"):
@@ -749,10 +771,12 @@ def check_stock_allowance(
                         raise ValueError(f"Conflicting provenance for {prov_key}")
                     prov[prov_key] = part_prov[pk]
             dim_provs = [part_prov[k] for k in ("bbox_mm", "overall_dims_mm") if k in part_prov]
-            if "agent_assumption" in dim_provs:
+            if facts_top_assumed or "agent_assumption" in dim_provs:
                 prov["cad_overall_dim_mm"] = "agent_assumption"
             elif dim_provs:
                 prov.setdefault("cad_overall_dim_mm", dim_provs[0])
+        elif facts_top_assumed:
+            prov["cad_overall_dim_mm"] = "agent_assumption"
         else:
             prov.setdefault("cad_overall_dim_mm", "measured_cad")
 
@@ -884,9 +908,27 @@ def check_stock_allowance(
                 f"{float(req_raw):.4g} mm (finished_max {float(fin_max):g} + {machined_sides}*{float(skim):g} mm)."
             )
 
+    req_prov_keys: list[str] = []
+    if require_provenance:
+        if raw_stock_nom_mm is not None:
+            req_prov_keys.append("raw_stock_nom_mm")
+        if stock_thickness_mm is not None:
+            req_prov_keys.append("stock_thickness_mm")
+        if raw_stock_mm is not None:
+            req_prov_keys.append("raw_stock_mm")
+        if finished_max_mm is not None:
+            req_prov_keys.append("finished_max_mm")
+        if part_envelope_mm is not None:
+            req_prov_keys.append("part_envelope_mm")
+        if cad_bbox_mm is not None:
+            req_prov_keys.append("cad_bbox_mm")
+        if cad_facts_file is not None:
+            req_prov_keys.append("cad_overall_dim_mm")
+
     st_final, assumed, open_lims = tc.apply_provenance_gate(
         _worst_status(statuses), prov, prefix="stock_allowance",
         open_limitations=upstream_lims, require_provenance=require_provenance,
+        required_keys=req_prov_keys if require_provenance else None,
     )
     if assumed:
         reasons.extend(tc.assumption_limitations(assumed))
@@ -928,6 +970,12 @@ def evaluate_batch(
         raise ValueError("Batch input must be a JSON object")
     _validate_allowed_keys(spec, {"checks", "revision", "cad_sha256", "provenance"}, "dfm_inspection")
     top_prov = tc.validate_provenance_map(spec.get("provenance"), "dfm_inspection.provenance")
+    for tpk, tpv in top_prov.items():
+        if tpv == "measured_cad":
+            raise ValueError(
+                f"dfm_inspection.provenance[{tpk!r}]='measured_cad' is forbidden on batch-level manual provenance; "
+                "use a verified 'cad_facts_file' inside stock_allowance or declare an honest source."
+            )
     top_cad_sha = tc.normalize_sha256(spec.get("cad_sha256"), "dfm_inspection.cad_sha256")
     revision = spec.get("revision")
     if revision is not None and (not isinstance(revision, str) or not revision.strip()):

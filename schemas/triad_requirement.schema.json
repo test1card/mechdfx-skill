@@ -45,7 +45,8 @@
         "W", "mW",
         "K", "degC",
         "Hz", "mHz",
-        "kg", "g"
+        "kg", "g",
+        "dimensionless"
       ]
     },
     "requirement": {
@@ -65,14 +66,6 @@
         "analysis_status",
         "experimental_status"
       ],
-      "if": {
-        "properties": { "experimental_status": { "const": "APPROVED" } },
-        "required": ["experimental_status"]
-      },
-      "then": {
-        "required": ["human_approval"],
-        "properties": { "human_approval": { "type": "object" } }
-      },
       "properties": {
         "schema": { "const": "triad_requirement.v1" },
         "id": { "type": "string", "minLength": 1 },
@@ -83,20 +76,12 @@
         "target_object": { "type": "string", "minLength": 1 },
         "verification_method": {
           "enum": [
-            "inspection",
             "analysis",
-            "demonstration",
+            "inspection",
             "test",
-            "inspection+analysis",
-            "inspection+demonstration",
-            "inspection+test",
-            "analysis+demonstration",
             "analysis+test",
-            "demonstration+test",
-            "I",
-            "A",
-            "D",
-            "T"
+            "inspection+analysis",
+            "demonstration"
           ]
         },
         "owner_tool": { "enum": ["mechdfx", "femis", "engcert"] },
@@ -104,11 +89,29 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["metric", "op", "limit", "unit"],
+          "if": {
+            "properties": { "op": { "const": "within" } },
+            "required": ["op"]
+          },
+          "then": {
+            "anyOf": [
+              { "required": ["abs_tol"], "properties": { "abs_tol": { "type": "number", "minimum": 0 } } },
+              { "required": ["rel_tol"], "properties": { "rel_tol": { "type": "number", "minimum": 0 } } }
+            ]
+          },
+          "else": {
+            "properties": {
+              "abs_tol": { "type": "null" },
+              "rel_tol": { "type": "null" }
+            }
+          },
           "properties": {
             "metric": { "type": "string", "minLength": 1 },
-            "op": { "enum": ["<=", ">=", "<", ">", "==", "!="] },
+            "op": { "enum": ["<=", ">=", "<", ">", "==", "within"] },
             "limit": { "type": "number" },
-            "unit": { "$ref": "#/$defs/canonical_unit" }
+            "unit": { "$ref": "#/$defs/canonical_unit" },
+            "abs_tol": { "type": ["number", "null"], "minimum": 0 },
+            "rel_tol": { "type": ["number", "null"], "minimum": 0 }
           }
         },
         "depends_on": {
@@ -121,23 +124,22 @@
             "PASS",
             "FAIL",
             "WARN",
-            "INCONCLUSIVE",
             "DIAGNOSTIC",
             "QUALIFIED",
             "PROVED",
             "INDETERMINATE",
             "REFUTED",
+            "INCONCLUSIVE",
             "NOT_APPLICABLE"
           ]
         },
         "experimental_status": {
           "enum": [
             "PENDING_HARDWARE",
-            "NOT_REQUIRED",
             "PASS",
             "FAIL",
             "INCONCLUSIVE",
-            "APPROVED"
+            "NOT_REQUIRED"
           ]
         },
         "human_approval": {

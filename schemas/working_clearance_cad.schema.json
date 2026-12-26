@@ -45,7 +45,14 @@
         "g_cad_min_um": { "type": "integer", "minimum": 0 },
         "step_path": { "type": "null" },
         "cad_report_path": { "type": "null" },
-        "cad_facts_path": { "type": "null" }
+        "cad_facts_path": { "type": "null" },
+        "provenance": {
+          "properties": {
+            "g_cad_min_um": { "not": { "const": "measured_cad" } },
+            "dg_mfg_um": { "not": { "const": "measured_cad" } },
+            "dg_asm_um": { "not": { "const": "measured_cad" } }
+          }
+        }
       }
     }
   ],
