@@ -1167,6 +1167,134 @@ def _collect_node_provenance_assumptions(
     return assumptions, explicit_prov
 
 
+def _validate_closest_points_distance(
+    raw_pts: Any,
+    claimed_gap_dec: Decimal,
+    is_collision: bool,
+    context: str,
+    *,
+    require_when_non_collision: bool = False,
+) -> None:
+    """R3-04: Verify closest_points_mm [[x1,y1,z1],[x2,y2,z2]] Euclidean distance agrees with gap_mm within 1e-3 mm."""
+    if raw_pts is None:
+        if require_when_non_collision and not is_collision:
+            raise ValueError(f"{context} missing required 'closest_points_mm' coordinate witness for non-colliding gap.")
+        return
+    if not isinstance(raw_pts, list) or len(raw_pts) != 2:
+        raise ValueError(f"{context}.closest_points_mm must be a pair of 3D points [[x1,y1,z1],[x2,y2,z2]], got {raw_pts!r}")
+    coords: list[list[float]] = []
+    for pi, pt in enumerate(raw_pts):
+        if not isinstance(pt, list) or len(pt) != 3:
+            raise ValueError(f"{context}.closest_points_mm[{pi}] must be a 3-element coordinate list")
+        coords.append([float(_to_exact_decimal(v, f"{context}.closest_points_mm[{pi}][{ci}]")) for ci, v in enumerate(pt)])
+    dx = coords[0][0] - coords[1][0]
+    dy = coords[0][1] - coords[1][1]
+    dz = coords[0][2] - coords[1][2]
+    d_pts = math.sqrt(dx * dx + dy * dy + dz * dz)
+    if abs(float(claimed_gap_dec) - d_pts) > 1e-3:
+        raise ValueError(
+            f"{context}: claimed gap_mm={claimed_gap_dec} contradicts closest_points_mm Euclidean distance "
+            f"{d_pts:.6f} mm (|delta|={abs(float(claimed_gap_dec) - d_pts):.6f} > 1e-3 mm; anti-inflation R3-04)."
+        )
+
+
+def _check_report_cross_section_contacts(
+    rep: dict[str, Any],
+    pair_gap_map: dict[frozenset[str], Decimal],
+    claimed_min_gap: Decimal,
+    prof_status: str,
+    profile_id: str,
+) -> None:
+    """R3-04: Cross-check declared pair_min_gaps_mm / min_gap_mm against support_checks, static_collisions & contacts in same report."""
+    # 1. support_checks[].details[sup_name]
+    sup_checks = rep.get("support_checks")
+    if isinstance(sup_checks, list):
+        for sci, sc in enumerate(sup_checks):
+            if not isinstance(sc, dict):
+                continue
+            part_name = sc.get("part")
+            details = sc.get("details")
+            if not isinstance(part_name, str) or not isinstance(details, dict):
+                continue
+            for sup_name, det in details.items():
+                if not isinstance(sup_name, str) or not isinstance(det, dict):
+                    continue
+                fkey = frozenset((part_name.strip(), sup_name.strip()))
+                if fkey not in pair_gap_map:
+                    continue
+                claimed_pair = pair_gap_map[fkey]
+                raw_md = det.get("min_distance_mm")
+                if raw_md is not None:
+                    sup_d = _to_exact_decimal(raw_md, f"support_checks[{sci}].details[{sup_name}].min_distance_mm")
+                    if claimed_pair > sup_d + Decimal("1e-3") or claimed_min_gap > sup_d + Decimal("1e-3"):
+                        raise ValueError(
+                            f"Clearance profile {profile_id!r} claims gap ({claimed_pair} mm / min {claimed_min_gap} mm) "
+                            f"for pair ({part_name!r}, {sup_name!r}) contradicting same-report support_checks "
+                            f"min_distance_mm={sup_d} mm (R3-04 cross-section conflict; re-measure from --step)."
+                        )
+                raw_ov = det.get("preexisting_overlap_mm3")
+                if raw_ov is not None:
+                    ov_d = _to_exact_decimal(raw_ov, f"support_checks[{sci}].details[{sup_name}].preexisting_overlap_mm3")
+                    if ov_d > 0 and (claimed_pair > Decimal("1e-3") or claimed_min_gap > Decimal("1e-3")):
+                        raise ValueError(
+                            f"Clearance profile {profile_id!r} claims positive gap for pair ({part_name!r}, {sup_name!r}) "
+                            f"contradicting same-report support_checks preexisting_overlap_mm3={ov_d} (R3-04)."
+                        )
+                if det.get("within_contact_tol") is True and raw_md is None and claimed_pair > Decimal("1e-3"):
+                    raise ValueError(
+                        f"Clearance profile {profile_id!r} claims positive gap ({claimed_pair} mm) for contacting pair "
+                        f"({part_name!r}, {sup_name!r}) in same-report support_checks (R3-04)."
+                    )
+
+    # 2. static_collisions.{collisions, allowed_interferences}
+    stat_coll = rep.get("static_collisions")
+    if isinstance(stat_coll, dict):
+        for bucket in ("collisions", "allowed_interferences"):
+            rows = stat_coll.get(bucket)
+            if not isinstance(rows, list):
+                continue
+            for item in rows:
+                if not isinstance(item, dict):
+                    continue
+                pts = item.get("parts")
+                if isinstance(pts, list) and len(pts) == 2 and all(isinstance(x, str) for x in pts):
+                    fkey = frozenset((pts[0].strip(), pts[1].strip()))
+                elif isinstance(item.get("part_a"), str) and isinstance(item.get("part_b"), str):
+                    fkey = frozenset((item["part_a"].strip(), item["part_b"].strip()))
+                else:
+                    continue
+                if fkey in pair_gap_map and (pair_gap_map[fkey] > 0 or claimed_min_gap > 0 or prof_status == "PASS"):
+                    raise ValueError(
+                        f"Clearance profile {profile_id!r} contradicts same-report static_collisions.{bucket} "
+                        f"for pair {sorted(fkey)} (R3-04)."
+                    )
+
+    # 3. Optional top-level contacts / collisions lists
+    for top_key in ("contacts", "collisions"):
+        rows = rep.get(top_key)
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            pts = item.get("parts")
+            if isinstance(pts, list) and len(pts) == 2 and all(isinstance(x, str) for x in pts):
+                fkey = frozenset((pts[0].strip(), pts[1].strip()))
+            elif isinstance(item.get("part_a"), str) and isinstance(item.get("part_b"), str):
+                fkey = frozenset((item["part_a"].strip(), item["part_b"].strip()))
+            else:
+                continue
+            if fkey not in pair_gap_map:
+                continue
+            raw_d = item.get("min_distance_mm", item.get("gap_mm", 0))
+            item_d = _to_exact_decimal(raw_d, f"{top_key}.min_distance_mm")
+            if pair_gap_map[fkey] > item_d + Decimal("1e-3") or claimed_min_gap > item_d + Decimal("1e-3"):
+                raise ValueError(
+                    f"Clearance profile {profile_id!r} contradicts same-report {top_key} distance {item_d} mm "
+                    f"for pair {sorted(fkey)} (R3-04)."
+                )
+
+
 def _extract_gap_from_cad_report(
     report_path: Path,
     profile_id: str,
@@ -1222,7 +1350,20 @@ def _extract_gap_from_cad_report(
     gap_dec = _to_exact_decimal(raw_gap, "min_gap_mm")
     if gap_dec < 0:
         raise ValueError(f"Clearance profile {profile_id!r} has negative min_gap_mm={gap_dec}")
+
+    # R3-05: require finite non-negative min_required_gap_mm to re-verify upstream PASS admissibility!
+    raw_req_gap = prof.get("min_required_gap_mm")
+    if raw_req_gap is None:
+        raise ValueError(
+            f"Clearance profile {profile_id!r} missing required numeric 'min_required_gap_mm' threshold (R3-05)."
+        )
+    req_gap_dec = _to_exact_decimal(raw_req_gap, f"clearance_profiles[{profile_id}].min_required_gap_mm")
+    if req_gap_dec < 0:
+        raise ValueError(f"Clearance profile {profile_id!r} min_required_gap_mm must be >= 0")
+
     rep_ktol_dec = _to_exact_decimal(prof.get("kernel_tol_mm", 0), "cad_report.kernel_tol_mm")
+    if rep_ktol_dec < 0:
+        raise ValueError(f"Clearance profile {profile_id!r} kernel_tol_mm must be >= 0")
     cal_ktol_dec = _to_exact_decimal(caller_ktol_mm, "kernel_tol_mm")
     eff_ktol_dec = max(rep_ktol_dec, cal_ktol_dec)
 
@@ -1317,11 +1458,19 @@ def _extract_gap_from_cad_report(
     worst_gap_dec = _to_exact_decimal(worst["gap_mm"], f"clearance_profiles[{profile_id}].worst_station.gap_mm")
     if worst_gap_dec < 0:
         raise ValueError(f"Clearance profile {profile_id!r}.worst_station.gap_mm must be >= 0")
+    if "collision" in worst and worst["collision"] is None:
+        raise ValueError(f"clearance_profiles[{profile_id}].worst_station.collision must be a boolean, not null")
     worst_coll = _strict_opt_bool(worst.get("collision"), f"clearance_profiles[{profile_id}].worst_station.collision", default=False)
     if worst_coll and worst_gap_dec > 0:
         raise ValueError(
             f"Clearance profile {profile_id!r}.worst_station has collision=true with positive gap_mm={worst_gap_dec}."
         )
+    # R3-04: verify worst_station.closest_points_mm Euclidean distance matches gap_mm within 1e-3 mm!
+    _validate_closest_points_distance(
+        worst.get("closest_points_mm"), worst_gap_dec, worst_coll,
+        f"clearance_profiles[{profile_id}].worst_station",
+        require_when_non_collision=worst.get("source") in ("station_slice", "full_window_3d"),
+    )
 
     observed_gaps: list[Decimal] = [worst_gap_dec, *pair_gap_map.values()]
     any_collision = worst_coll or any(pair_coll_map.values())
@@ -1351,11 +1500,19 @@ def _extract_gap_from_cad_report(
         st_gap_dec = _to_exact_decimal(st_rec["gap_mm"], f"clearance_profiles[{profile_id}].stations[{si}].gap_mm")
         if st_gap_dec < 0:
             raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}].gap_mm must be >= 0")
+        if "collision" in st_rec and st_rec["collision"] is None:
+            raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}].collision must be a boolean, not null")
         st_coll = _strict_opt_bool(st_rec.get("collision"), f"clearance_profiles[{profile_id}].stations[{si}].collision", default=False)
         if st_coll and st_gap_dec > 0:
             raise ValueError(
                 f"clearance_profiles[{profile_id}].stations[{si}] has collision=true with positive gap_mm={st_gap_dec}."
             )
+        # R3-04: verify stations[si].closest_points_mm Euclidean distance matches gap_mm within 1e-3 mm!
+        _validate_closest_points_distance(
+            st_rec.get("closest_points_mm"), st_gap_dec, st_coll,
+            f"clearance_profiles[{profile_id}].stations[{si}]",
+            require_when_non_collision=st_rec.get("source") in ("station_slice", "full_window_3d"),
+        )
         if st_coll:
             any_collision = True
         observed_gaps.append(st_gap_dec)
@@ -1385,6 +1542,25 @@ def _extract_gap_from_cad_report(
             f"min_gap_mm={gap_dec} / status={prof_status!r} (Triad 1.1 §7 Q4)."
         )
 
+    eff_gap_dec = min(gap_dec, true_min_dec)
+
+    # R3-04: cross-check all group_a x group_b pairs against support_checks / static_collisions / contacts in same report!
+    _check_report_cross_section_contacts(rep, pair_gap_map, eff_gap_dec, prof_status, profile_id)
+
+    # R3-05: re-verify upstream PASS/WARN admissibility against profile min_required_gap_mm & kernel_tol_mm!
+    if eff_gap_dec < req_gap_dec - Decimal("1e-12"):
+        if prof_status in ("PASS", "WARN") or up_status == "PASS":
+            raise ValueError(
+                f"Clearance profile {profile_id!r} claims status={prof_status!r} but confirmed min_gap_mm={eff_gap_dec} "
+                f"< min_required_gap_mm={req_gap_dec} (upstream threshold mismatch R3-05)."
+            )
+    elif rep_ktol_dec > 0 and req_gap_dec > 0 and eff_gap_dec < req_gap_dec + rep_ktol_dec:
+        if prof_status == "PASS" or up_status == "PASS":
+            raise ValueError(
+                f"Clearance profile {profile_id!r} claims status={prof_status!r} inside kernel uncertainty band "
+                f"min_gap_mm={eff_gap_dec} < min_required_gap_mm + kernel_tol_mm ({req_gap_dec + rep_ktol_dec}) (R3-05)."
+            )
+
     if assumptions_found:
         up_lims.extend(assumption_limitations(dedupe_strings(assumptions_found)))
         if SEVERITY_ORDER[up_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
@@ -1397,7 +1573,6 @@ def _extract_gap_from_cad_report(
     else:
         rep_gap_prov = "measured_cad"
 
-    eff_gap_dec = min(gap_dec, true_min_dec)
     collided = any_collision
     g_um = 0 if collided else _conservative_mm_to_floor_um(eff_gap_dec, eff_ktol_dec)
     return (
