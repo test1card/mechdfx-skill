@@ -1088,6 +1088,30 @@ def _extract_upstream_cad_revision(obj: dict[str, Any]) -> str | None:
     return None
 
 
+def _validate_closest_pair_membership(
+    raw_pair: Any,
+    ga_set: set[str],
+    gb_set: set[str],
+    context: str,
+) -> tuple[str, str]:
+    """M1: Verify a CAD witness closest_pair is a valid 2-element pair bridging group_a <-> group_b."""
+    if not isinstance(raw_pair, list) or len(raw_pair) != 2:
+        raise ValueError(f"{context}.closest_pair must be a 2-element list of part names, got {raw_pair!r}")
+    p0, p1 = raw_pair[0], raw_pair[1]
+    if (
+        not isinstance(p0, str) or not p0.strip() or p0 != p0.strip() or "*" in p0 or "?" in p0
+        or not isinstance(p1, str) or not p1.strip() or p1 != p1.strip() or "*" in p1 or "?" in p1
+        or p0 == p1
+    ):
+        raise ValueError(f"{context}.closest_pair contains invalid part name(s): {raw_pair!r}")
+    if not ((p0 in ga_set and p1 in gb_set) or (p0 in gb_set and p1 in ga_set)):
+        raise ValueError(
+            f"{context}.closest_pair {raw_pair!r} contradicts declared part groups "
+            f"group_a={sorted(ga_set)}, group_b={sorted(gb_set)} (anti-profile-swap fail-closed)."
+        )
+    return p0, p1
+
+
 def _extract_gap_from_cad_report(
     report_path: Path,
     profile_id: str,
@@ -1125,6 +1149,18 @@ def _extract_gap_from_cad_report(
     resolved_ga = _normalize_concrete_part_group(raw_ga, f"clearance_profiles[{profile_id}].group_a")
     resolved_gb = _normalize_concrete_part_group(raw_gb, f"clearance_profiles[{profile_id}].group_b")
     _validate_disjoint_part_groups(resolved_ga, resolved_gb, f"clearance_profiles[{profile_id}]")
+
+    # M1: verify declared group_a/group_b actually exist in parts_loaded (when present)
+    if rep.get("parts_loaded") is not None:
+        loaded_parts = _normalize_concrete_part_group(rep["parts_loaded"], "cad_report.parts_loaded")
+        loaded_set = set(loaded_parts)
+        missing_loaded = sorted(p for p in (resolved_ga + resolved_gb) if p not in loaded_set)
+        if missing_loaded:
+            raise ValueError(
+                f"Clearance profile {profile_id!r} references part(s) {missing_loaded} "
+                f"absent from cad_report.parts_loaded ({loaded_parts})."
+            )
+
     raw_gap = prof.get("min_gap_mm")
     if raw_gap is None:
         raise ValueError(f"Clearance profile {profile_id!r} has null min_gap_mm")
@@ -1142,6 +1178,33 @@ def _extract_gap_from_cad_report(
             up_status = prof_status
 
     worst = prof.get("worst_station") if isinstance(prof.get("worst_station"), dict) else {}
+
+    # M1: verify worst_station.closest_pair AND every stations[].closest_pair match (group_a x group_b) U (group_b x group_a)!
+    ga_set, gb_set = set(resolved_ga), set(resolved_gb)
+    stations = prof.get("stations")
+    if stations is not None:
+        if not isinstance(stations, list):
+            raise ValueError(f"clearance_profiles[{profile_id}].stations must be a list")
+        for si, st_rec in enumerate(stations):
+            if not isinstance(st_rec, dict):
+                raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}] must be an object")
+            _validate_closest_pair_membership(
+                st_rec.get("closest_pair"), ga_set, gb_set,
+                f"clearance_profiles[{profile_id}].stations[{si}]",
+            )
+    stations_eval = prof.get("stations_evaluated")
+    if worst.get("closest_pair") is not None:
+        _validate_closest_pair_membership(
+            worst["closest_pair"], ga_set, gb_set,
+            f"clearance_profiles[{profile_id}].worst_station",
+        )
+    elif (isinstance(stations, list) and len(stations) > 0) or (
+        isinstance(stations_eval, int) and not isinstance(stations_eval, bool) and stations_eval > 0
+    ):
+        raise ValueError(
+            f"clearance_profiles[{profile_id}].worst_station missing required 'closest_pair' "
+            "witness for evaluated clearance profile."
+        )
 
     # M2: inspect report-level, profile-level, and worst_station provenance BEFORE assigning measured_cad!
     assumptions_found: list[str] = []
@@ -1223,8 +1286,34 @@ def _extract_gap_from_cad_facts(
     pairs = facts.get("pairwise_min_clearances")
     if not isinstance(pairs, list):
         raise ValueError("CAD facts JSON does not contain 'pairwise_min_clearances'")
+    if isinstance(facts.get("parts"), dict):
+        known_parts = set(facts["parts"].keys())
+        missing_fp = sorted(p for p in (resolved_ga[0], resolved_gb[0]) if p not in known_parts)
+        if missing_fp:
+            raise ValueError(f"CAD facts missing declared part(s) {missing_fp} in 'parts'")
     target = {resolved_ga[0], resolved_gb[0]}
-    pair_matches = [rec for rec in pairs if isinstance(rec, dict) and set(rec.get("parts", [])) == target]
+    pair_matches: list[dict[str, Any]] = []
+    for idx, rec in enumerate(pairs):
+        if not isinstance(rec, dict):
+            raise ValueError(f"cad_facts.pairwise_min_clearances[{idx}] must be an object")
+        raw_parts = rec.get("parts")
+        # M2: strictly require a 2-element list of distinct valid concrete part names BEFORE set comparison!
+        if not isinstance(raw_parts, list) or len(raw_parts) != 2:
+            raise ValueError(
+                f"cad_facts.pairwise_min_clearances[{idx}].parts must be a 2-element list of distinct part names, "
+                f"got {raw_parts!r}"
+            )
+        p0, p1 = raw_parts[0], raw_parts[1]
+        if (
+            not isinstance(p0, str) or not p0.strip() or p0 != p0.strip() or "*" in p0 or "?" in p0
+            or not isinstance(p1, str) or not p1.strip() or p1 != p1.strip() or "*" in p1 or "?" in p1
+            or p0 == p1
+        ):
+            raise ValueError(
+                f"cad_facts.pairwise_min_clearances[{idx}].parts contains invalid or duplicate part names: {raw_parts!r}"
+            )
+        if {p0, p1} == target:
+            pair_matches.append(rec)
     if not pair_matches:
         raise ValueError(f"Part pair ({part_a!r}, {part_b!r}) not found in pairwise_min_clearances")
     if len(pair_matches) > 1:

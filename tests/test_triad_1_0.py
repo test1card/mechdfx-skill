@@ -1722,3 +1722,135 @@ def test_triad_1_1_part_pair_binding_and_failed_hardware_test(tmp_path):
     assert rc_wc_rep == 0 and p_wc_rep["status"] == "PASS"
     assert p_wc_rep["group_a"] == prof0["group_a_parts"] and p_wc_rep["group_b"] == prof0["group_b_parts"]
     assert "part_pair_binding" in p_wc_rep["triad_envelope"]["checked_items"]
+
+
+def test_astra_triad11_signoff_m1_profile_swap_and_m2_overlong_facts(tmp_path):
+    """Direct regressions for Astra Triad 1.1 Sign-Off P0 M1 (A8 profile_swap) & P1 M2 (A3 facts_overlong)."""
+    sha = "e" * 64
+
+    # --- M2 (P1): pairwise_min_clearances with overlong/duplicate parts list [A, B, A] or [A, A] rejected fail-closed ---
+    for bad_parts in (["A", "B", "A"], ["A", "A"], ["A"], [" A ", "B"], ["A*", "B"]):
+        facts_bad = tmp_path / "facts_bad_parts.json"
+        facts_bad.write_text(json.dumps({
+            "schema_version": "1.0", "check": "cad_dfa_audit", "mode": "export_cad_facts", "status": "DIAGNOSTIC",
+            "step_sha256": sha,
+            "pairwise_min_clearances": [{
+                "parts": bad_parts, "min_distance_mm": 2.5, "min_distance_um": 2500,
+                "collision": False, "provenance": "measured_cad",
+            }],
+            "triad_envelope": tc.build_triad_envelope(
+                check_type="cad_dfa", status="DIAGNOSTIC", input_sha256=sha, cad_sha256=sha,
+                checked_items=["pairwise_min_clearances"],
+            ),
+        }), encoding="utf-8")
+        with pytest.raises(ValueError, match="pairwise_min_clearances"):
+            tc.build_working_clearance_cad({
+                "clearance_id": "m2_overlong", "cad_facts_path": str(facts_bad),
+                "part_a": "A", "part_b": "B",
+                "dg_mfg_um": 100, "dg_asm_um": 100,
+                "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+            })
+
+    # --- M1 (P0): synthetic report checks — absent parts_loaded, mismatched worst_station.closest_pair, mismatched stations[].closest_pair ---
+    clean_rep = {
+        "schema_version": "1.0", "check": "cad_dfa_audit", "status": "PASS", "step_sha256": sha,
+        "parts_loaded": ["cartridge_carrier", "outer_shroud", "base_flange"],
+        "clearance_profiles": [{
+            "id": "radial_gap",
+            "group_a_parts": ["cartridge_carrier"],
+            "group_b_parts": ["outer_shroud"],
+            "status": "PASS", "min_gap_mm": 2.5, "kernel_tol_mm": 0.001,
+            "stations_evaluated": 2,
+            "worst_station": {"collision": False, "gap_mm": 2.5, "closest_pair": ["outer_shroud", "cartridge_carrier"]},
+            "stations": [
+                {"collision": False, "gap_mm": 2.5, "closest_pair": ["cartridge_carrier", "outer_shroud"]},
+                {"collision": False, "gap_mm": 2.7, "closest_pair": ["outer_shroud", "cartridge_carrier"]},
+            ],
+        }],
+        "triad_envelope": tc.build_triad_envelope(
+            check_type="cad_dfa", status="PASS", input_sha256=sha, cad_sha256=sha,
+            checked_items=["clearance_profiles"],
+        ),
+    }
+    p_clean = tmp_path / "m1_clean.json"
+    p_clean.write_text(json.dumps(clean_rep), encoding="utf-8")
+    r_ok = tc.build_working_clearance_cad({
+        "clearance_id": "m1_ok", "cad_report_path": str(p_clean), "profile_id": "radial_gap",
+        "dg_mfg_um": 350, "dg_asm_um": 250,
+        "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+    })
+    assert r_ok["status"] == "PASS" and r_ok["g_cad_min_um"] == 2499
+
+    # 1. Swapped group_b_parts -> base_flange while closest_pair still says outer_shroud -> rejected!
+    rep_swap = copy.deepcopy(clean_rep)
+    rep_swap["clearance_profiles"][0]["group_b_parts"] = ["base_flange"]
+    p_swap = tmp_path / "m1_swap.json"
+    p_swap.write_text(json.dumps(rep_swap), encoding="utf-8")
+    with pytest.raises(ValueError, match="anti-profile-swap"):
+        tc.build_working_clearance_cad({
+            "clearance_id": "m1_swap", "cad_report_path": str(p_swap), "profile_id": "radial_gap",
+            "group_a": ["cartridge_carrier"], "group_b": ["base_flange"],
+            "dg_mfg_um": 350, "dg_asm_um": 250,
+            "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+        })
+
+    # 2. Station 1 closest_pair contradicts declared groups -> rejected!
+    rep_bad_st = copy.deepcopy(clean_rep)
+    rep_bad_st["clearance_profiles"][0]["stations"][1]["closest_pair"] = ["cartridge_carrier", "base_flange"]
+    p_bad_st = tmp_path / "m1_bad_station.json"
+    p_bad_st.write_text(json.dumps(rep_bad_st), encoding="utf-8")
+    with pytest.raises(ValueError, match="anti-profile-swap"):
+        tc.build_working_clearance_cad({
+            "clearance_id": "m1_bad_st", "cad_report_path": str(p_bad_st), "profile_id": "radial_gap",
+            "dg_mfg_um": 350, "dg_asm_um": 250,
+            "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+        })
+
+    # 3. Part absent from parts_loaded -> rejected!
+    rep_ghost = copy.deepcopy(clean_rep)
+    rep_ghost["parts_loaded"] = ["cartridge_carrier", "base_flange"]
+    p_ghost = tmp_path / "m1_ghost.json"
+    p_ghost.write_text(json.dumps(rep_ghost), encoding="utf-8")
+    with pytest.raises(ValueError, match="parts_loaded"):
+        tc.build_working_clearance_cad({
+            "clearance_id": "m1_ghost", "cad_report_path": str(p_ghost), "profile_id": "radial_gap",
+            "dg_mfg_um": 350, "dg_asm_um": 250,
+            "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+        })
+
+    # 4. Stripping worst_station.closest_pair from an evaluated profile -> rejected!
+    rep_stripped = copy.deepcopy(clean_rep)
+    del rep_stripped["clearance_profiles"][0]["worst_station"]["closest_pair"]
+    p_stripped = tmp_path / "m1_stripped.json"
+    p_stripped.write_text(json.dumps(rep_stripped), encoding="utf-8")
+    with pytest.raises(ValueError, match="closest_pair"):
+        tc.build_working_clearance_cad({
+            "clearance_id": "m1_stripped", "cad_report_path": str(p_stripped), "profile_id": "radial_gap",
+            "dg_mfg_um": 350, "dg_asm_um": 250,
+            "provenance": {"dg_mfg_um": "extracted_drawing", "dg_asm_um": "confirmed_engineer"},
+        })
+
+    # --- M1 live OCCT A8 exact reproducer on rev_b_fixed.step ---
+    backend = _require_occt_or_skip()
+    if backend is None:
+        return
+    step_b = EX_DIR / "rev_b_fixed.step"
+    rc_live, live_rep = _run_json("cad_dfa_audit.py", ["--step", str(step_b), "--plan", str(EX_DIR / "assembly_plan.json")])
+    assert rc_live == 0
+    shifted = copy.deepcopy(live_rep)
+    shifted["clearance_profiles"][0]["group_b_parts"] = ["base_flange"]
+    p_shifted = tmp_path / "a8_shifted_rev_b.json"
+    p_shifted.write_text(json.dumps(shifted), encoding="utf-8")
+    rc_a8, p_a8 = _run_json(
+        "triad_contract.py",
+        [
+            "working-clearance-cad",
+            "--clearance-id", "A8_profile_swap",
+            "--cad-report", str(p_shifted),
+            "--profile-id", shifted["clearance_profiles"][0]["id"],
+            "--group-a", "cartridge_carrier", "--group-b", "base_flange",
+            "--dg-mfg-um", "350", "--dg-asm-um", "250",
+            "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+        ],
+    )
+    assert rc_a8 == 64 and p_a8["error_code"] == "SCHEMA_ERROR" and "anti-profile-swap" in p_a8["error"]
