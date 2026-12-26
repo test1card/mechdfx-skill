@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/test1card/mechdfx-skill/schemas/working_clearance_cad.schema.json",
+  "title": "Triad 1.0 CAD/Tolerance Working Clearance Witness Input",
+  "description": "Strict input contract for scripts/triad_contract.py working-clearance-cad (--input).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["clearance_id", "dg_mfg_um", "dg_asm_um"],
+  "oneOf": [
+    {
+      "required": ["step_path", "group_a", "group_b"],
+      "properties": {
+        "step_path": { "type": "string", "minLength": 1 },
+        "group_a": { "type": "array", "minItems": 1 },
+        "group_b": { "type": "array", "minItems": 1 },
+        "cad_report_path": { "type": "null" },
+        "cad_facts_path": { "type": "null" },
+        "g_cad_min_um": { "type": "null" }
+      }
+    },
+    {
+      "required": ["cad_report_path", "profile_id"],
+      "properties": {
+        "cad_report_path": { "type": "string", "minLength": 1 },
+        "profile_id": { "type": "string", "minLength": 1 },
+        "step_path": { "type": "null" },
+        "cad_facts_path": { "type": "null" },
+        "g_cad_min_um": { "type": "null" }
+      }
+    },
+    {
+      "required": ["cad_facts_path", "part_a", "part_b"],
+      "properties": {
+        "cad_facts_path": { "type": "string", "minLength": 1 },
+        "part_a": { "type": "string", "minLength": 1 },
+        "part_b": { "type": "string", "minLength": 1 },
+        "step_path": { "type": "null" },
+        "cad_report_path": { "type": "null" },
+        "g_cad_min_um": { "type": "null" }
+      }
+    },
+    {
+      "required": ["g_cad_min_um"],
+      "properties": {
+        "g_cad_min_um": { "type": "integer", "minimum": 0 },
+        "step_path": { "type": "null" },
+        "cad_report_path": { "type": "null" },
+        "cad_facts_path": { "type": "null" }
+      }
+    }
+  ],
+  "properties": {
+    "clearance_id": { "type": "string", "minLength": 1 },
+    "revision": { "type": ["string", "null"], "minLength": 1 },
+    "mode": { "type": ["string", "null"], "minLength": 1 },
+    "cad_sha256": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        { "type": "null" }
+      ]
+    },
+    "step_path": { "type": ["string", "null"], "minLength": 1 },
+    "group_a": {
+      "type": ["array", "null"],
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "group_b": {
+      "type": ["array", "null"],
+      "minItems": 1,
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "cad_report_path": { "type": ["string", "null"], "minLength": 1 },
+    "profile_id": { "type": ["string", "null"], "minLength": 1 },
+    "cad_facts_path": { "type": ["string", "null"], "minLength": 1 },
+    "part_a": { "type": ["string", "null"], "minLength": 1 },
+    "part_b": { "type": ["string", "null"], "minLength": 1 },
+    "g_cad_min_um": { "type": ["integer", "null"], "minimum": 0 },
+    "dg_mfg_um": { "type": "integer", "minimum": 0 },
+    "dg_asm_um": { "type": "integer", "minimum": 0 },
+    "g_req_um": { "type": ["integer", "null"], "minimum": 0 },
+    "kernel_tol_mm": { "type": "number", "minimum": 0 },
+    "provenance": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "g_cad_min_um": { "$ref": "#/$defs/provenance_enum" },
+        "dg_mfg_um": { "$ref": "#/$defs/provenance_enum" },
+        "dg_asm_um": { "$ref": "#/$defs/provenance_enum" }
+      }
+    }
+  },
+  "$defs": {
+    "provenance_enum": {
+      "enum": [
+        "measured_cad",
+        "extracted_drawing",
+        "catalog_datasheet",
+        "computed_solver",
+        "confirmed_engineer",
+        "agent_assumption"
+      ]
+    }
+  }
+}

@@ -42,6 +42,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import triad_contract as tc  # noqa: E402
+
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "tolerance_bearing"
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "tolerance_batch.schema.json"
@@ -2365,10 +2370,21 @@ def check_pin_locating(
     }
 
 
-def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
+def evaluate_batch(
+    spec: dict[str, Any],
+    *,
+    input_sha256: str | None = None,
+    require_provenance: bool = False,
+) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise ValueError("Batch input must be a JSON object")
-    _validate_allowed_keys(spec, {"checks"}, "tolerance_batch")
+    _validate_allowed_keys(spec, {"checks", "revision", "cad_sha256", "provenance"}, "tolerance_batch")
+    top_prov = tc.validate_provenance_map(spec.get("provenance"), "tolerance_batch.provenance")
+    cad_sha = tc.normalize_sha256(spec.get("cad_sha256"), "tolerance_batch.cad_sha256")
+    revision = spec.get("revision")
+    if revision is not None and (not isinstance(revision, str) or not revision.strip()):
+        raise ValueError("tolerance_batch.revision must be a non-empty string or null")
+
     dispatch = {
         "bearing_wall": check_bearing_wall,
         "blind_tap": check_blind_tap,
@@ -2381,6 +2397,10 @@ def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(checks, list) or not checks:
         raise ValueError("Batch JSON must contain a non-empty 'checks' list")
     results = []
+    open_lims: list[str] = []
+    assumed_all: list[str] = []
+    checked_items: list[str] = []
+    skipped_checks: list[str] = []
     for idx, item in enumerate(checks):
         if not isinstance(item, dict):
             raise ValueError(f"checks[{idx}] must be an object")
@@ -2388,21 +2408,59 @@ def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
         if kind not in dispatch:
             raise ValueError(f"checks[{idx}].type must be one of {sorted(dispatch)}")
         fn = dispatch[kind]
-        allowed_params = set(inspect.signature(fn).parameters.keys()) | {"type", "id"}
+        allowed_params = set(inspect.signature(fn).parameters.keys()) | {"type", "id", "provenance"}
         _validate_allowed_keys(item, allowed_params, f"checks[{idx}] ({kind})")
-        params = {k: v for k, v in item.items() if k not in ("type", "id")}
+        item_prov = tc.validate_provenance_map(item.get("provenance"), f"checks[{idx}].provenance")
+        params = {k: v for k, v in item.items() if k not in ("type", "id", "provenance")}
         res = fn(**params)
+        tag = str(item.get("id") or kind)
         if "id" in item:
             res["id"] = item["id"]
+        # P1-01: checked_items MUST reflect executed dispatch type, never untrusted user item IDs!
+        checked_items.append(kind)
+        if res.get("unverified_checks"):
+            skipped_checks.extend(f"{kind}.{u}" for u in res["unverified_checks"])
+        st_res, assumed_item, item_lims = tc.apply_provenance_gate(
+            res["status"], item_prov, prefix=tag, require_provenance=(require_provenance and not top_prov)
+        )
+        res["status"] = st_res
+        if item_prov:
+            res["provenance"] = item_prov
+        if assumed_item:
+            res["assumed_parameters"] = assumed_item
+        if item_lims:
+            res["open_limitations"] = item_lims
+            res.setdefault("reasons", []).extend(item_lims)
+            assumed_all.extend(assumed_item)
+            open_lims.extend(item_lims)
         results.append(res)
     overall = _worst_status([r["status"] for r in results])
-    return {
+    overall, top_assumed, open_lims = tc.apply_provenance_gate(
+        overall, top_prov, prefix="tolerance_batch", open_limitations=open_lims
+    )
+    assumed_all = tc.dedupe_strings(assumed_all + top_assumed)
+    in_sha = input_sha256 or tc.hash_canonical_json(spec)
+    out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
         "status": overall,
         "count": len(results),
         "results": results,
+        "open_limitations": open_lims,
     }
+    if assumed_all:
+        out["assumed_parameters"] = assumed_all
+    return tc.attach_triad_envelope(
+        out,
+        check_type="tolerance_bearing",
+        input_sha256=in_sha,
+        cad_sha256=cad_sha,
+        revision=revision.strip() if isinstance(revision, str) else None,
+        modes_checked=[],
+        checked_items=checked_items,
+        skipped_checks=skipped_checks,
+        open_limitations=open_lims,
+    )
 
 
 def _self_test() -> int:
@@ -2463,12 +2521,16 @@ def _build_parser() -> _SilentArgParser:
         description="Deterministic mechanical tolerance, bearing, blind-tap, O-ring, bolt-torque, spring & pin checker."
     )
     p.add_argument("--input", help="Batch JSON input file or '-' for stdin (mutually exclusive with subcommands)")
+    p.add_argument("--provenance-json", action="append", default=None, help="Optional inline JSON or file mapping parameter -> provenance enum")
+    p.add_argument("--require-provenance", action="store_true", help="Fail closed (INCONCLUSIVE) if physical provenance is omitted")
     p.add_argument("--print-schema", action="store_true", help="Print the Draft 2020-12 JSON Schema and exit 0")
     p.add_argument("--json", action="store_true", dest="as_json", default=False, help="Emit strict JSON output")
     sub = p.add_subparsers(dest="cmd")
 
     def add_json(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+        sp.add_argument("--provenance-json", action="append", default=argparse.SUPPRESS)
+        sp.add_argument("--require-provenance", action="store_true", default=argparse.SUPPRESS)
 
     bw = sub.add_parser("bearing-wall", help="Worst-case bearing land, projected stress & lug tear-out check")
     bw.add_argument("--t-min", default=None)
@@ -2655,13 +2717,20 @@ def _emit(payload: dict[str, Any], as_json: bool) -> int:
 
 def _emit_error(as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR") -> int:
     if as_json:
-        print(json.dumps({
+        payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "check": CHECK_NAME,
             "status": status,
             "error_code": error_code,
             "error": msg,
-        }, indent=2, allow_nan=False))
+        }
+        tc.attach_triad_envelope(
+            payload,
+            check_type="tolerance_bearing",
+            input_sha256=tc.hash_canonical_json({"error_code": error_code, "error": msg}),
+            open_limitations=[msg],
+        )
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         print(f"ERROR [{error_code}]: {msg}", file=sys.stderr)
     return EXIT_CODES[status]
@@ -2686,10 +2755,14 @@ def main(argv: list[str] | None = None) -> int:
             return _print_schema()
         if ns.input is not None and ns.cmd is not None:
             return _emit_error(as_json, "INVALID_ARGS", "Cannot combine --input batch file with a subcommand")
+        cli_prov = tc.parse_provenance_cli(getattr(ns, "provenance_json", None))
+        req_prov = bool(getattr(ns, "require_provenance", False))
         if ns.input is not None:
+            if cli_prov is not None:
+                return _emit_error(as_json, "INVALID_ARGS", "Cannot combine --input with --provenance-json; place provenance inside the batch JSON")
             text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
             raw = _loads_exact(text)
-            payload = evaluate_batch(raw)
+            payload = evaluate_batch(raw, input_sha256=tc.hash_text(text), require_provenance=req_prov)
         elif ns.cmd == "bearing-wall":
             payload = check_bearing_wall(
                 t_min_mm=_parse_cli_decimal(ns.t_min, "--t-min"),
@@ -2866,9 +2939,29 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(as_json, "IO_ERROR", str(exc))
     except _JSONFormatError as exc:
         return _emit_error(as_json, "INVALID_JSON", str(exc))
-    except (ValueError, InvalidOperation, KeyError, TypeError) as exc:
+    except (ValueError, InvalidOperation, KeyError, TypeError, OverflowError) as exc:
         return _emit_error(as_json, "SCHEMA_ERROR", str(exc))
 
+    if "triad_envelope" not in payload:
+        st_sub, assumed_sub, lims_sub = tc.apply_provenance_gate(
+            payload["status"], cli_prov, prefix=str(payload.get("check", CHECK_NAME)),
+            open_limitations=list(payload.get("open_limitations", [])), require_provenance=req_prov,
+        )
+        payload["status"] = st_sub
+        payload["open_limitations"] = lims_sub
+        if cli_prov:
+            payload["provenance"] = cli_prov
+        if assumed_sub:
+            payload["assumed_parameters"] = assumed_sub
+            payload.setdefault("reasons", []).extend(tc.assumption_limitations(assumed_sub))
+        tc.attach_triad_envelope(
+            payload,
+            check_type="tolerance_bearing",
+            input_sha256=tc.hash_canonical_json({"cmd": ns.cmd, "args": args_list}),
+            checked_items=[str(payload.get("check", CHECK_NAME))],
+            skipped_checks=list(payload.get("unverified_checks", [])),
+            open_limitations=lims_sub,
+        )
     return _emit(payload, as_json)
 
 

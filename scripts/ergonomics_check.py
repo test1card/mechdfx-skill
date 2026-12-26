@@ -41,6 +41,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import triad_contract as tc  # noqa: E402
+
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "ergonomics"
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "ergonomics.schema.json"
@@ -950,39 +955,130 @@ def check_disassembly_force(
     }
 
 
-def evaluate_batch(spec: dict[str, Any]) -> dict[str, Any]:
+def evaluate_batch(
+    spec: dict[str, Any],
+    *,
+    input_sha256: str | None = None,
+    require_provenance: bool = False,
+) -> dict[str, Any]:
     if not isinstance(spec, dict):
         raise ValueError("Batch input must be a JSON object")
-    _validate_allowed_keys(spec, {"handling", "cog_stability", "disassembly"}, "ergonomics")
-    handling_keys = set(inspect.signature(check_part_handling).parameters.keys())
-    cog_keys = set(inspect.signature(check_cog_stability).parameters.keys())
-    dis_keys = set(inspect.signature(check_disassembly_force).parameters.keys())
+    _validate_allowed_keys(
+        spec, {"handling", "cog_stability", "disassembly", "revision", "cad_sha256", "provenance"}, "ergonomics"
+    )
+    top_prov = tc.validate_provenance_map(spec.get("provenance"), "ergonomics.provenance")
+    cad_sha = tc.normalize_sha256(spec.get("cad_sha256"), "ergonomics.cad_sha256")
+    revision = spec.get("revision")
+    if revision is not None and (not isinstance(revision, str) or not revision.strip()):
+        raise ValueError("ergonomics.revision must be a non-empty string or null")
+
+    handling_keys = set(inspect.signature(check_part_handling).parameters.keys()) | {"provenance"}
+    cog_keys = set(inspect.signature(check_cog_stability).parameters.keys()) | {"provenance"}
+    dis_keys = set(inspect.signature(check_disassembly_force).parameters.keys()) | {"provenance"}
     results = []
+    open_lims: list[str] = []
+    assumed_all: list[str] = []
+    checked_items: list[str] = []
+    modes_checked: list[str] = []
+
     for idx, item in enumerate(spec.get("handling", [])):
         if not isinstance(item, dict):
             raise ValueError(f"handling[{idx}] must be an object")
         _validate_allowed_keys(item, handling_keys, f"handling[{idx}]")
-        results.append(check_part_handling(**item))
+        item_prov = tc.validate_provenance_map(item.get("provenance"), f"handling[{idx}].provenance")
+        params = {k: v for k, v in item.items() if k != "provenance"}
+        res = check_part_handling(**params)
+        tag = f"handling:{res['part_id']}"
+        checked_items.append("part_handling")
+        st_r, assump, lims = tc.apply_provenance_gate(
+            res["status"], item_prov, prefix=tag, require_provenance=(require_provenance and not top_prov)
+        )
+        res["status"] = st_r
+        if item_prov:
+            res["provenance"] = item_prov
+        if assump:
+            res["assumed_parameters"] = assump
+        if lims:
+            res["open_limitations"] = lims
+            res["reasons"].extend(lims)
+            assumed_all.extend(assump)
+            open_lims.extend(lims)
+        results.append(res)
     if "cog_stability" in spec:
         cs = spec["cog_stability"]
         if not isinstance(cs, dict):
             raise ValueError("cog_stability must be an object")
         _validate_allowed_keys(cs, cog_keys, "cog_stability")
-        results.append(check_cog_stability(**cs))
+        cs_prov = tc.validate_provenance_map(cs.get("provenance"), "cog_stability.provenance")
+        params = {k: v for k, v in cs.items() if k != "provenance"}
+        res = check_cog_stability(**params)
+        checked_items.append("cog_stability")
+        modes_checked.extend(st["name"] for st in res.get("states", []))
+        st_r, assump, lims = tc.apply_provenance_gate(
+            res["status"], cs_prov, prefix="cog_stability", require_provenance=(require_provenance and not top_prov)
+        )
+        res["status"] = st_r
+        if cs_prov:
+            res["provenance"] = cs_prov
+        if assump:
+            res["assumed_parameters"] = assump
+        if lims:
+            res["open_limitations"] = lims
+            assumed_all.extend(assump)
+            open_lims.extend(lims)
+        results.append(res)
     for idx, item in enumerate(spec.get("disassembly", [])):
         if not isinstance(item, dict):
             raise ValueError(f"disassembly[{idx}] must be an object")
         _validate_allowed_keys(item, dis_keys, f"disassembly[{idx}]")
-        results.append(check_disassembly_force(**item))
+        item_prov = tc.validate_provenance_map(item.get("provenance"), f"disassembly[{idx}].provenance")
+        params = {k: v for k, v in item.items() if k != "provenance"}
+        res = check_disassembly_force(**params)
+        tag = f"disassembly:{res['joint_id']}"
+        checked_items.append("disassembly_force")
+        st_r, assump, lims = tc.apply_provenance_gate(
+            res["status"], item_prov, prefix=tag, require_provenance=(require_provenance and not top_prov)
+        )
+        res["status"] = st_r
+        if item_prov:
+            res["provenance"] = item_prov
+        if assump:
+            res["assumed_parameters"] = assump
+        if lims:
+            res["open_limitations"] = lims
+            res["reasons"].extend(lims)
+            assumed_all.extend(assump)
+            open_lims.extend(lims)
+        results.append(res)
     if not results:
         raise ValueError("Input JSON must include at least one of 'handling', 'cog_stability', or 'disassembly'")
-    return {
+    overall = _worst_status([r["status"] for r in results])
+    overall, top_assumed, open_lims = tc.apply_provenance_gate(
+        overall, top_prov, prefix="ergonomics", open_limitations=open_lims
+    )
+    assumed_all = tc.dedupe_strings(assumed_all + top_assumed)
+    in_sha = input_sha256 or tc.hash_canonical_json(spec)
+    out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
-        "status": _worst_status([r["status"] for r in results]),
+        "status": overall,
         "count": len(results),
         "results": results,
+        "open_limitations": open_lims,
     }
+    if assumed_all:
+        out["assumed_parameters"] = assumed_all
+    return tc.attach_triad_envelope(
+        out,
+        check_type="ergonomics",
+        input_sha256=in_sha,
+        cad_sha256=cad_sha,
+        revision=revision.strip() if isinstance(revision, str) else None,
+        modes_checked=modes_checked,
+        checked_items=checked_items,
+        skipped_checks=[],
+        open_limitations=open_lims,
+    )
 
 
 def _self_test() -> int:
@@ -1036,13 +1132,20 @@ def _self_test() -> int:
 
 def _emit_error(as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR") -> int:
     if as_json:
-        print(json.dumps({
+        payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "check": CHECK_NAME,
             "status": status,
             "error_code": error_code,
             "error": msg,
-        }, indent=2, allow_nan=False))
+        }
+        tc.attach_triad_envelope(
+            payload,
+            check_type="ergonomics",
+            input_sha256=tc.hash_canonical_json({"error_code": error_code, "error": msg}),
+            open_limitations=[msg],
+        )
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         print(f"ERROR [{error_code}]: {msg}", file=sys.stderr)
     return EXIT_CODES[status]
@@ -1057,6 +1160,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Ergonomics screening, third-hand handling, bench CoG tilt/stability, and disassembly audit."
     )
     p.add_argument("--input", default=None, help="JSON specification file (or '-' for stdin)")
+    p.add_argument("--require-provenance", action="store_true", help="Fail closed (INCONCLUSIVE) if physical provenance is omitted")
     p.add_argument("--print-schema", action="store_true", help="Print the Draft 2020-12 JSON Schema and exit 0")
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
@@ -1073,14 +1177,14 @@ def main(argv: list[str] | None = None) -> int:
             return _emit_error(ns.json, "INVALID_ARGS", "Provide --input <file.json|-> or --print-schema")
         text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
         raw = _loads_exact(text)
-        payload = evaluate_batch(raw)
+        payload = evaluate_batch(raw, input_sha256=tc.hash_text(text), require_provenance=bool(ns.require_provenance))
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))
     except OSError as exc:
         return _emit_error(ns.json, "IO_ERROR", str(exc))
     except _JSONFormatError as exc:
         return _emit_error(ns.json, "INVALID_JSON", str(exc))
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
         return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
 
     if ns.json:

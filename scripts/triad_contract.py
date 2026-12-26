@@ -1,0 +1,1538 @@
+#!/usr/bin/env python3
+"""Shared Triad 1.0 contract helpers, VCRM <-> Charter requirement export, and working_clearance_cad.v1 witness.
+
+Pure Python stdlib (Python 3.10+), zero external runtime dependencies, zero Lean dependency.
+Optional lazy import of cad_dfa_audit.py only when measuring g_cad_min_um directly from a 3D STEP file.
+
+Implements frozen Triad 1.0 contracts:
+  - triad_envelope.v1       : standardized minimal report envelope for all MechDfX scripts
+  - provenance enum         : measured_cad | extracted_drawing | catalog_datasheet |
+                              computed_solver | confirmed_engineer | agent_assumption
+                              (agent_assumption blocks PASS and logs explicit open_limitations)
+  - triad_requirement.v1    : unified VCRM <-> Charter requirement record + validator/exporter
+  - working_clearance_cad.v1: integer-micrometer CAD/tolerance clearance witness feeding cross-tool proofs
+
+Fail-closed exit codes:
+  0  : PASS
+  1  : INCONCLUSIVE (missing cad_sha256, unconfirmed agent_assumption, or OCCT unavailable)
+  2  : FAIL / REJECT (negative mechanical clearance, collision, or unmet g_req_um)
+  3  : WARN / MARGINAL
+  64 : USAGE_ERROR (invalid CLI arguments, missing file, invalid JSON, or schema error)
+
+Run with no arguments for a built-in self-test.
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import json
+import math
+import numbers
+import re
+import sys
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "1.0"
+CHECK_NAME = "triad_contract"
+TOOL_NAME = "mechdfx"
+TOOL_VERSION = "0.5.0"
+TRIAD_ENVELOPE_SCHEMA = "triad_envelope.v1"
+TRIAD_REQUIREMENT_SCHEMA = "triad_requirement.v1"
+TRIAD_VCRM_SCHEMA = "triad_vcrm.v1"
+WORKING_CLEARANCE_CAD_SCHEMA = "working_clearance_cad.v1"
+
+SCHEMAS_DIR = Path(__file__).resolve().parent.parent / "schemas"
+REQUIREMENT_SCHEMA_FILE = SCHEMAS_DIR / "triad_requirement.schema.json"
+CLEARANCE_SCHEMA_FILE = SCHEMAS_DIR / "working_clearance_cad.schema.json"
+
+EXIT_CODES = {
+    "PASS": 0,
+    "DIAGNOSTIC": 0,
+    "INCONCLUSIVE": 1,
+    "FAIL": 2,
+    "REJECT": 2,
+    "WARN": 3,
+    "MARGINAL": 3,
+    "USAGE_ERROR": 64,
+}
+SEVERITY_ORDER = {
+    "PASS": 0,
+    "WARN": 1,
+    "MARGINAL": 1,
+    "DIAGNOSTIC": 2,
+    "INCONCLUSIVE": 2,
+    "FAIL": 3,
+    "REJECT": 3,
+    "USAGE_ERROR": 4,
+}
+SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+PROVENANCE_VALUES: tuple[str, ...] = (
+    "measured_cad",
+    "extracted_drawing",
+    "catalog_datasheet",
+    "computed_solver",
+    "confirmed_engineer",
+    "agent_assumption",
+)
+PROVENANCE_SET = frozenset(PROVENANCE_VALUES)
+
+CANONICAL_CHECK_TYPES: tuple[str, ...] = (
+    "cad_dfa",
+    "tolerance_bearing",
+    "dfm_inspection",
+    "ergonomics",
+    "cots_envelope",
+    "ssot_bom",
+    "working_clearance_cad",
+)
+CANONICAL_CHECK_TYPE_SET = frozenset(CANONICAL_CHECK_TYPES)
+
+CANONICAL_UNITS = frozenset({
+    "m", "mm", "um",
+    "N", "mN",
+    "Pa", "kPa", "MPa",
+    "W", "mW",
+    "K", "degC",
+    "Hz", "mHz",
+    "kg", "g",
+})
+VALID_UPSTREAM_CAD_STATUSES = frozenset({"PASS", "DIAGNOSTIC", "WARN", "INCONCLUSIVE", "FAIL"})
+
+VERIFICATION_METHODS = frozenset({
+    "inspection",
+    "analysis",
+    "demonstration",
+    "test",
+    "inspection+analysis",
+    "inspection+demonstration",
+    "inspection+test",
+    "analysis+demonstration",
+    "analysis+test",
+    "demonstration+test",
+    "I",
+    "A",
+    "D",
+    "T",
+})
+OWNER_TOOLS = frozenset({"mechdfx", "femis", "engcert"})
+CRITERION_OPS = frozenset({"<=", ">=", "<", ">", "==", "!="})
+ANALYSIS_STATUSES = frozenset({
+    "PENDING",
+    "PASS",
+    "FAIL",
+    "WARN",
+    "INCONCLUSIVE",
+    "DIAGNOSTIC",
+    "QUALIFIED",
+    "PROVED",
+    "INDETERMINATE",
+    "REFUTED",
+    "NOT_APPLICABLE",
+})
+EXPERIMENTAL_STATUSES = frozenset({
+    "PENDING_HARDWARE",
+    "NOT_REQUIRED",
+    "PASS",
+    "FAIL",
+    "INCONCLUSIVE",
+    "APPROVED",
+})
+VCRM_METHOD_MAP = {
+    "I": "inspection",
+    "A": "analysis",
+    "D": "demonstration",
+    "T": "test",
+}
+
+
+class _CLIUsageError(Exception):
+    pass
+
+
+class _JSONFormatError(ValueError):
+    pass
+
+
+class _SilentArgParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise _CLIUsageError(message)
+
+
+def _is_bool_like(val: object) -> bool:
+    return isinstance(val, bool) or type(val).__name__ == "bool_"
+
+
+def _validate_allowed_keys(obj: dict[str, Any], allowed: set[str], context: str) -> None:
+    extra = sorted(set(obj.keys()) - allowed)
+    if not extra:
+        return
+    allowed_sorted = sorted(allowed)
+    hints = []
+    for k in extra:
+        close = difflib.get_close_matches(k, allowed_sorted, n=1, cutoff=0.5)
+        hints.append(f"{k!r} (did you mean {close[0]!r}?)" if close else repr(k))
+    raise ValueError(f"{context}: unknown key(s) {', '.join(hints)}; allowed keys: {allowed_sorted}")
+
+
+def _reject_constant(val: str) -> Any:
+    raise _JSONFormatError(f"Non-standard JSON numeric constant not allowed: {val!r}")
+
+
+def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _JSONFormatError(f"Duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
+def _loads_exact(text: str) -> Any:
+    try:
+        return json.loads(
+            text, parse_float=Decimal, parse_constant=_reject_constant, object_pairs_hook=_unique_pairs
+        )
+    except json.JSONDecodeError as exc:
+        raise _JSONFormatError(str(exc)) from exc
+
+
+def _to_nonneg_int(val: object, name: str) -> int:
+    if _is_bool_like(val) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+    return val
+
+
+def _to_finite_float(val: object, name: str) -> float:
+    if _is_bool_like(val) or not isinstance(val, (int, float, Decimal, numbers.Real)):
+        raise ValueError(f"{name} must be a finite real number, got {type(val).__name__}")
+    try:
+        fv = float(val)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError(f"{name} out of finite float64 range: {val!r}") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite")
+    return fv
+
+
+def _to_exact_decimal(val: object, name: str) -> Decimal:
+    if _is_bool_like(val):
+        raise ValueError(f"{name} must be a finite real number, got bool")
+    if isinstance(val, Decimal):
+        if not val.is_finite():
+            raise ValueError(f"{name} must be finite")
+        return val
+    if isinstance(val, int):
+        return Decimal(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"{name} must be finite")
+        # Conservative exact lower representation across binary float and decimal text
+        return min(Decimal(str(val)), Decimal.from_float(val))
+    raise ValueError(f"{name} must be a finite real number, got {type(val).__name__}")
+
+
+def hash_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def hash_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _canonical_default(obj: Any) -> Any:
+    if isinstance(obj, Decimal):
+        return str(obj)
+    if isinstance(obj, Path):
+        return str(obj)
+    return str(obj)
+
+
+def hash_canonical_json(obj: Any) -> str:
+    encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), default=_canonical_default).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def normalize_sha256(val: Any, name: str = "cad_sha256") -> str | None:
+    if val is None:
+        return None
+    if not isinstance(val, str) or not SHA256_RE.fullmatch(val.strip()):
+        raise ValueError(f"{name} must be a 64-character hex SHA-256 digest (or null), got {val!r}")
+    return val.strip().lower()
+
+
+def validate_provenance_value(val: Any, name: str = "provenance") -> str:
+    if not isinstance(val, str) or val.strip() not in PROVENANCE_SET:
+        raise ValueError(f"{name} must be one of {list(PROVENANCE_VALUES)}, got {val!r}")
+    return val.strip()
+
+
+def validate_provenance_map(raw: Any, context: str = "provenance") -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context} must be a JSON object mapping parameter -> provenance enum")
+    out: dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValueError(f"{context} keys must be non-empty strings")
+        k_clean = k.strip()
+        if k != k_clean:
+            raise ValueError(f"{context}: key {k!r} contains leading/trailing whitespace")
+        if k_clean in out:
+            raise ValueError(f"{context}: duplicate provenance key {k_clean!r}")
+        out[k_clean] = validate_provenance_value(v, f"{context}.{k_clean}")
+    return out
+
+
+def parse_provenance_cli(raw: str | list[str] | None) -> dict[str, str] | None:
+    """Parse optional CLI --provenance-json (inline JSON object or path to JSON file; rejects duplicates)."""
+    if raw is None:
+        return None
+    if isinstance(raw, list):
+        if not raw:
+            return None
+        if len(raw) > 1:
+            raise ValueError("--provenance-json may be specified at most once (repeated flags prohibited)")
+        raw = raw[0]
+    text = raw.strip()
+    if text.startswith("{"):
+        parsed = _loads_exact(text)
+    else:
+        p = Path(text)
+        if not p.is_file():
+            raise FileNotFoundError(f"Provenance JSON file not found: {p}")
+        parsed = _loads_exact(p.read_text(encoding="utf-8"))
+    return validate_provenance_map(parsed, "--provenance-json")
+
+
+def find_agent_assumptions(prov: dict[str, str] | None, prefix: str = "") -> list[str]:
+    if not prov:
+        return []
+    assumed: list[str] = []
+    for k in sorted(prov):
+        if prov[k] == "agent_assumption":
+            assumed.append(f"{prefix}.{k}" if prefix else k)
+    return assumed
+
+
+def assumption_limitations(assumed_params: list[str]) -> list[str]:
+    return [
+        f"Unconfirmed agent_assumption on parameter '{p}': explicit engineer confirmation "
+        "('confirmed_engineer') or authoritative primary source required before release."
+        for p in assumed_params
+    ]
+
+
+def dedupe_strings(items: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for x in items:
+        s = str(x).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def apply_provenance_gate(
+    status: str,
+    prov: dict[str, str] | None,
+    *,
+    prefix: str = "",
+    open_limitations: list[str] | None = None,
+    require_provenance: bool = False,
+) -> tuple[str, list[str], list[str]]:
+    """Block clean PASS whenever any parameter carries provenance='agent_assumption' (or missing when required).
+
+    Escalates PASS/WARN -> INCONCLUSIVE while preserving FAIL; never silently passes assumptions.
+    """
+    assumed = find_agent_assumptions(prov, prefix=prefix)
+    lims = list(open_limitations or [])
+    if assumed:
+        lims.extend(assumption_limitations(assumed))
+        if SEVERITY_ORDER.get(status, 0) < SEVERITY_ORDER["INCONCLUSIVE"]:
+            status = "INCONCLUSIVE"
+    if require_provenance and not prov:
+        label = prefix or "check"
+        lims.append(
+            f"--require-provenance active: '{label}' omits physical parameter provenance declarations."
+        )
+        if SEVERITY_ORDER.get(status, 0) < SEVERITY_ORDER["INCONCLUSIVE"]:
+            status = "INCONCLUSIVE"
+    return status, assumed, dedupe_strings(lims)
+
+
+def build_triad_envelope(
+    *,
+    check_type: str,
+    status: str,
+    input_sha256: str,
+    cad_sha256: str | None = None,
+    revision: str | None = None,
+    modes_checked: list[str] | None = None,
+    checked_items: list[str] | None = None,
+    skipped_checks: list[str] | None = None,
+    open_limitations: list[str] | None = None,
+) -> dict[str, Any]:
+    """Construct a strict triad_envelope.v1 object conforming to Triad 1.0 contract section 3."""
+    if check_type not in CANONICAL_CHECK_TYPE_SET:
+        raise ValueError(f"Unsupported check_type {check_type!r}; expected one of {list(CANONICAL_CHECK_TYPES)}")
+    in_sha = normalize_sha256(input_sha256, "input_sha256")
+    if in_sha is None:
+        raise ValueError("input_sha256 must be a non-null 64-character hex SHA-256 digest")
+    cad_sha = normalize_sha256(cad_sha256, "cad_sha256")
+    rev_clean: str | None = None
+    if revision is not None:
+        if not isinstance(revision, str) or not revision.strip():
+            raise ValueError("revision must be a non-empty string or null")
+        rev_clean = revision.strip()
+    return {
+        "schema": TRIAD_ENVELOPE_SCHEMA,
+        "tool": TOOL_NAME,
+        "tool_version": TOOL_VERSION,
+        "check_type": check_type,
+        "revision": rev_clean,
+        "cad_sha256": cad_sha,
+        "input_sha256": in_sha,
+        "modes_checked": dedupe_strings(list(modes_checked or [])),
+        "checked_items": dedupe_strings(list(checked_items or [])),
+        "skipped_checks": dedupe_strings(list(skipped_checks or [])),
+        "open_limitations": dedupe_strings(list(open_limitations or [])),
+        "status": status,
+    }
+
+
+def attach_triad_envelope(
+    payload: dict[str, Any],
+    *,
+    check_type: str,
+    input_sha256: str,
+    cad_sha256: str | None = None,
+    revision: str | None = None,
+    modes_checked: list[str] | None = None,
+    checked_items: list[str] | None = None,
+    skipped_checks: list[str] | None = None,
+    open_limitations: list[str] | None = None,
+) -> dict[str, Any]:
+    """Attach triad_envelope.v1 directly to a tool output dict with matching top-level status."""
+    status = str(payload["status"])
+    env = build_triad_envelope(
+        check_type=check_type,
+        status=status,
+        input_sha256=input_sha256,
+        cad_sha256=cad_sha256,
+        revision=revision,
+        modes_checked=modes_checked,
+        checked_items=checked_items,
+        skipped_checks=skipped_checks,
+        open_limitations=open_limitations,
+    )
+    payload["triad_envelope"] = env
+    return payload
+
+
+def validate_upstream_cad_artifact(
+    obj: Any,
+    *,
+    required_checked_item: str,
+    allowed_modes: set[str] | None,
+    allowed_statuses: set[str],
+    label: str,
+) -> tuple[str, str, list[str]]:
+    """Strictly validate an upstream MechDfX cad_dfa JSON artifact (anti-spoofing, digest, scope & status).
+
+    Returns (cad_sha256, upstream_status, upstream_open_limitations).
+    """
+    if not isinstance(obj, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    env = obj.get("triad_envelope")
+    if not isinstance(env, dict):
+        raise ValueError(f"{label} missing required 'triad_envelope' (unverified/non-Triad CAD artifact rejected)")
+    if env.get("schema") != TRIAD_ENVELOPE_SCHEMA:
+        raise ValueError(f"{label}.triad_envelope.schema must be {TRIAD_ENVELOPE_SCHEMA!r}, got {env.get('schema')!r}")
+    if env.get("tool") != TOOL_NAME or env.get("check_type") != "cad_dfa":
+        raise ValueError(
+            f"Anti-spoofing failure in {label}: triad_envelope has tool={env.get('tool')!r}, "
+            f"check_type={env.get('check_type')!r} (expected tool='mechdfx', check_type='cad_dfa')."
+        )
+    if obj.get("check") != "cad_dfa_audit":
+        raise ValueError(f"{label}.check={obj.get('check')!r} is not 'cad_dfa_audit'")
+
+    top_status = obj.get("status")
+    env_status = env.get("status")
+    if not isinstance(top_status, str) or top_status not in VALID_UPSTREAM_CAD_STATUSES:
+        raise ValueError(
+            f"{label}: invalid upstream status {top_status!r}; expected one of {sorted(VALID_UPSTREAM_CAD_STATUSES)}"
+        )
+    if top_status != env_status:
+        raise ValueError(f"{label}: status mismatch between top-level ({top_status!r}) and triad_envelope ({env_status!r})")
+    if allowed_modes is not None:
+        mode = obj.get("mode")
+        if mode not in allowed_modes:
+            raise ValueError(f"{label}.mode={mode!r} not in allowed modes {sorted(allowed_modes)}")
+
+    env_sha = normalize_sha256(env.get("cad_sha256"), f"{label}.triad_envelope.cad_sha256")
+    step_sha = normalize_sha256(obj.get("step_sha256"), f"{label}.step_sha256")
+    if env_sha is None:
+        raise ValueError(f"{label}.triad_envelope.cad_sha256 is required (64-hex SHA-256)")
+    geom_manifest = obj.get("geometry_files_sha256")
+    if isinstance(geom_manifest, dict):
+        expected_manifest_sha = hash_canonical_json(geom_manifest)
+        if expected_manifest_sha != env_sha:
+            raise ValueError(
+                f"{label}: geometry_files_sha256 manifest digest ({expected_manifest_sha}) "
+                f"!= triad_envelope.cad_sha256 ({env_sha})"
+            )
+        if step_sha is not None and geom_manifest.get("primary_step_sha256") != step_sha:
+            raise ValueError(
+                f"{label}: conflicting step_sha256 ({step_sha}) and geometry_files_sha256.primary_step_sha256"
+            )
+    elif step_sha is not None and step_sha != env_sha:
+        raise ValueError(f"{label}: conflicting step_sha256 ({step_sha}) and triad_envelope.cad_sha256 ({env_sha})")
+
+    checked = env.get("checked_items")
+    skipped = env.get("skipped_checks")
+    if not isinstance(checked, list) or not isinstance(skipped, list):
+        raise ValueError(f"{label}.triad_envelope checked_items and skipped_checks must be lists")
+    if required_checked_item not in checked or required_checked_item in skipped:
+        raise ValueError(
+            f"{label}: required scope item {required_checked_item!r} not completed "
+            f"(checked={checked}, skipped={skipped})"
+        )
+
+    raw_lims = env.get("open_limitations", [])
+    if not isinstance(raw_lims, list):
+        raise ValueError(f"{label}.triad_envelope.open_limitations must be a list")
+    upstream_lims = [str(x) for x in raw_lims if str(x).strip()]
+    eff_status = top_status
+    if top_status not in allowed_statuses:
+        upstream_lims.append(f"Upstream {label} has status={top_status!r} (expected one of {sorted(allowed_statuses)}).")
+    else:
+        # Never allow an upstream PASS/DIAGNOSTIC carrying real non-extraction limitations (e.g. agent_assumption) to pass silently!
+        real_lims = [
+            lim for lim in upstream_lims
+            if not (top_status == "DIAGNOSTIC" and lim.startswith("Geometry extraction only"))
+        ]
+        if real_lims and eff_status in ("PASS", "DIAGNOSTIC"):
+            eff_status = "INCONCLUSIVE"
+    return env_sha, eff_status, dedupe_strings(upstream_lims)
+
+
+# ---------------------------------------------------------------------------
+# Unified Requirement (triad_requirement.v1 — VCRM <-> Charter)
+# ---------------------------------------------------------------------------
+
+REQUIREMENT_KEYS = frozenset({
+    "schema",
+    "id",
+    "statement",
+    "source_ref",
+    "mode",
+    "load_spec",
+    "target_object",
+    "verification_method",
+    "owner_tool",
+    "criterion",
+    "depends_on",
+    "analysis_status",
+    "experimental_status",
+    "human_approval",
+    "evidence_ref",
+    "provenance",
+})
+
+
+def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requirement") -> dict[str, Any]:
+    """Strictly validate a canonical triad_requirement.v1 dict."""
+    if not isinstance(req, dict):
+        raise ValueError(f"{context} must be a JSON object")
+    _validate_allowed_keys(req, set(REQUIREMENT_KEYS), context)
+    if req.get("schema") != TRIAD_REQUIREMENT_SCHEMA:
+        raise ValueError(f"{context}.schema must be {TRIAD_REQUIREMENT_SCHEMA!r}")
+
+    for field in ("id", "statement", "source_ref", "mode", "target_object"):
+        val = req.get(field)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{context}.{field} must be a non-empty string")
+
+    load_spec = req.get("load_spec")
+    if load_spec is not None and not isinstance(load_spec, str):
+        raise ValueError(f"{context}.load_spec must be a string or null")
+
+    vm = req.get("verification_method")
+    if not isinstance(vm, str) or vm.strip() not in VERIFICATION_METHODS:
+        raise ValueError(f"{context}.verification_method must be one of {sorted(VERIFICATION_METHODS)}")
+
+    owner = req.get("owner_tool")
+    if not isinstance(owner, str) or owner.strip() not in OWNER_TOOLS:
+        raise ValueError(f"{context}.owner_tool must be one of {sorted(OWNER_TOOLS)}")
+
+    crit = req.get("criterion")
+    if not isinstance(crit, dict):
+        raise ValueError(f"{context}.criterion must be an object")
+    _validate_allowed_keys(crit, {"metric", "op", "limit", "unit"}, f"{context}.criterion")
+    if not isinstance(crit.get("metric"), str) or not crit["metric"].strip():
+        raise ValueError(f"{context}.criterion.metric must be a non-empty string")
+    unit = crit.get("unit")
+    if not isinstance(unit, str) or unit.strip() not in CANONICAL_UNITS:
+        raise ValueError(f"{context}.criterion.unit must be a canonical physical unit in {sorted(CANONICAL_UNITS)}, got {unit!r}")
+    if crit.get("op") not in CRITERION_OPS:
+        raise ValueError(f"{context}.criterion.op must be one of {sorted(CRITERION_OPS)}")
+    limit_val = _to_finite_float(crit.get("limit"), f"{context}.criterion.limit")
+
+    deps = req.get("depends_on")
+    if not isinstance(deps, list) or not all(isinstance(d, str) and d.strip() for d in deps):
+        raise ValueError(f"{context}.depends_on must be a list of non-empty strings")
+
+    a_st = req.get("analysis_status")
+    if not isinstance(a_st, str) or a_st.strip() not in ANALYSIS_STATUSES:
+        raise ValueError(f"{context}.analysis_status must be one of {sorted(ANALYSIS_STATUSES)}")
+
+    e_st = req.get("experimental_status")
+    if not isinstance(e_st, str) or e_st.strip() not in EXPERIMENTAL_STATUSES:
+        raise ValueError(f"{context}.experimental_status must be one of {sorted(EXPERIMENTAL_STATUSES)}")
+
+    h_app_raw = req.get("human_approval")
+    h_app_clean: dict[str, str] | None = None
+    if h_app_raw is not None:
+        if not isinstance(h_app_raw, dict):
+            raise ValueError(f"{context}.human_approval must be an object or null")
+        _validate_allowed_keys(h_app_raw, {"approver", "approved_at", "signature_ref"}, f"{context}.human_approval")
+        h_app_clean = {}
+        for hf in ("approver", "approved_at", "signature_ref"):
+            hv = h_app_raw.get(hf)
+            if not isinstance(hv, str) or not hv.strip():
+                raise ValueError(f"{context}.human_approval.{hf} must be a non-empty string")
+            h_app_clean[hf] = hv.strip()
+    if e_st.strip() == "APPROVED" and h_app_clean is None:
+        raise ValueError(
+            f"{context}: experimental_status='APPROVED' requires explicit human_approval "
+            "(approver, approved_at, signature_ref); software never auto-approves requirements."
+        )
+
+    ev_ref = req.get("evidence_ref")
+    if ev_ref is not None and (not isinstance(ev_ref, str) or not ev_ref.strip()):
+        raise ValueError(f"{context}.evidence_ref must be a non-empty string or null")
+
+    prov = req.get("provenance")
+    prov_clean = validate_provenance_value(prov, f"{context}.provenance") if prov is not None else None
+
+    out: dict[str, Any] = {
+        "schema": TRIAD_REQUIREMENT_SCHEMA,
+        "id": req["id"].strip(),
+        "statement": req["statement"].strip(),
+        "source_ref": req["source_ref"].strip(),
+        "mode": req["mode"].strip(),
+        "load_spec": load_spec.strip() if isinstance(load_spec, str) else None,
+        "target_object": req["target_object"].strip(),
+        "verification_method": vm.strip(),
+        "owner_tool": owner.strip(),
+        "criterion": {
+            "metric": crit["metric"].strip(),
+            "op": crit["op"],
+            "limit": limit_val,
+            "unit": unit.strip(),
+        },
+        "depends_on": [d.strip() for d in deps],
+        "analysis_status": a_st.strip(),
+        "experimental_status": e_st.strip(),
+    }
+    if h_app_clean is not None:
+        out["human_approval"] = h_app_clean
+    if ev_ref is not None:
+        out["evidence_ref"] = ev_ref.strip()
+    if prov_clean is not None:
+        out["provenance"] = prov_clean
+    return out
+
+
+def validate_triad_requirement_doc(doc: dict[str, Any], *, input_sha256: str | None = None) -> dict[str, Any]:
+    """Validate a triad_requirement.v1 or triad_vcrm.v1 document (standalone report — NEVER impersonates ssot_bom)."""
+    if not isinstance(doc, dict):
+        raise ValueError("Requirement document must be a JSON object")
+    in_sha = input_sha256 or hash_canonical_json(doc)
+    schema = doc.get("schema")
+    reqs_validated: list[dict[str, Any]] = []
+    revision: str | None = None
+    cad_sha: str | None = None
+
+    if schema == TRIAD_REQUIREMENT_SCHEMA:
+        reqs_validated.append(validate_triad_requirement(doc))
+    elif schema == TRIAD_VCRM_SCHEMA:
+        _validate_allowed_keys(doc, {"schema", "revision", "cad_sha256", "requirements"}, "triad_vcrm")
+        if doc.get("revision") is not None:
+            if not isinstance(doc["revision"], str) or not doc["revision"].strip():
+                raise ValueError("triad_vcrm.revision must be a non-empty string or null")
+            revision = doc["revision"].strip()
+        cad_sha = normalize_sha256(doc.get("cad_sha256"), "triad_vcrm.cad_sha256")
+        raw_reqs = doc.get("requirements")
+        if not isinstance(raw_reqs, list) or not raw_reqs:
+            raise ValueError("triad_vcrm.requirements must be a non-empty list")
+        seen_ids: set[str] = set()
+        for idx, r in enumerate(raw_reqs):
+            vr = validate_triad_requirement(r, f"requirements[{idx}]")
+            if vr["id"] in seen_ids:
+                raise ValueError(f"Duplicate requirement id {vr['id']!r} in triad_vcrm.requirements")
+            seen_ids.add(vr["id"])
+            reqs_validated.append(vr)
+    else:
+        raise ValueError(
+            f"Unsupported requirement schema {schema!r}; expected {TRIAD_REQUIREMENT_SCHEMA!r} or {TRIAD_VCRM_SCHEMA!r}"
+        )
+
+    open_lims: list[str] = []
+    closure_status = "PASS"
+    for r in reqs_validated:
+        if r.get("provenance") == "agent_assumption":
+            open_lims.append(
+                f"Requirement '{r['id']}' carries provenance='agent_assumption': engineer confirmation required."
+            )
+            if SEVERITY_ORDER[closure_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
+                closure_status = "INCONCLUSIVE"
+        if r["analysis_status"] in ("FAIL", "REFUTED"):
+            closure_status = "FAIL"
+            open_lims.append(f"Requirement '{r['id']}' analysis_status={r['analysis_status']}.")
+        elif r["analysis_status"] in ("PENDING", "INCONCLUSIVE", "INDETERMINATE", "DIAGNOSTIC"):
+            open_lims.append(f"Requirement '{r['id']}' analysis_status={r['analysis_status']} (not yet closed).")
+            if SEVERITY_ORDER[closure_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
+                closure_status = "INCONCLUSIVE"
+        elif r["analysis_status"] == "WARN":
+            open_lims.append(f"Requirement '{r['id']}' analysis_status=WARN.")
+            if SEVERITY_ORDER[closure_status] < SEVERITY_ORDER["WARN"]:
+                closure_status = "WARN"
+        if r["experimental_status"] == "FAIL":
+            closure_status = "FAIL"
+            open_lims.append(f"Requirement '{r['id']}' experimental_status=FAIL.")
+        elif r["experimental_status"] in ("INCONCLUSIVE", "PENDING_HARDWARE"):
+            open_lims.append(f"Requirement '{r['id']}' experimental_status={r['experimental_status']} (physical verification not closed).")
+            if SEVERITY_ORDER[closure_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
+                closure_status = "INCONCLUSIVE"
+
+    out: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "check": "triad_requirement_validation",
+        "schema": schema,
+        "input_sha256": in_sha,
+        "schema_validation_status": "PASS",
+        "requirement_closure_status": closure_status,
+        "status": closure_status,
+        "count": len(reqs_validated),
+        "requirements": reqs_validated,
+        "open_limitations": dedupe_strings(open_lims),
+    }
+    if revision is not None:
+        out["revision"] = revision
+    if cad_sha is not None:
+        out["cad_sha256"] = cad_sha
+    return out
+
+
+def convert_vcrm_to_triad_requirements(
+    vcrm_doc: dict[str, Any],
+    *,
+    revision: str | None = None,
+    cad_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Convert MechDfX VCRM entries into a pure schema-valid triad_vcrm.v1 bundle (round-trippable)."""
+    if not isinstance(vcrm_doc, dict):
+        raise ValueError("VCRM input must be a JSON object")
+    entries = vcrm_doc.get("entries") if "entries" in vcrm_doc else vcrm_doc.get("requirements")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("VCRM input must contain a non-empty 'entries' or 'requirements' list")
+
+    rev = revision or vcrm_doc.get("revision")
+    csha = normalize_sha256(cad_sha256 if cad_sha256 is not None else vcrm_doc.get("cad_sha256"), "cad_sha256")
+    out_reqs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for idx, item in enumerate(entries):
+        if not isinstance(item, dict):
+            raise ValueError(f"VCRM entry[{idx}] must be an object")
+        if item.get("schema") == TRIAD_REQUIREMENT_SCHEMA:
+            vr = validate_triad_requirement(item, f"entries[{idx}]")
+        else:
+            rid = item.get("id") or item.get("req_id")
+            stmt = item.get("statement") or item.get("requirement")
+            raw_method = str(item.get("verification_method") or item.get("method") or "analysis").strip()
+            parts = [VCRM_METHOD_MAP.get(tok.strip(), tok.strip().lower()) for tok in re.split(r"[+,/]", raw_method) if tok.strip()]
+            norm_method = "+".join(dict.fromkeys(parts)) if parts else "analysis"
+            if norm_method not in VERIFICATION_METHODS:
+                norm_method = raw_method
+
+            raw_status = str(item.get("status", "PENDING")).strip().lower()
+            if "analysis_status" in item:
+                a_st = str(item["analysis_status"]).strip()
+            elif raw_status in ("verified", "pass"):
+                a_st = "PASS"
+            elif raw_status in ("failed", "fail"):
+                a_st = "FAIL"
+            elif raw_status == "pending_hardware":
+                a_st = "NOT_APPLICABLE" if norm_method in ("test", "demonstration") else "PENDING"
+            else:
+                a_st = "PENDING"
+
+            if "experimental_status" in item:
+                e_st = str(item["experimental_status"]).strip()
+            elif "test" in norm_method or "demonstration" in norm_method or norm_method in ("T", "D"):
+                e_st = "PENDING_HARDWARE"
+            else:
+                e_st = "NOT_REQUIRED"
+
+            crit = item.get("criterion")
+            if not isinstance(crit, dict):
+                raise ValueError(
+                    f"VCRM entry[{idx}] ({rid!r}) requires structured 'criterion': {{metric, op, limit, unit}} "
+                    "for Charter synchronization."
+                )
+
+            candidate: dict[str, Any] = {
+                "schema": TRIAD_REQUIREMENT_SCHEMA,
+                "id": rid,
+                "statement": stmt,
+                "source_ref": item.get("source_ref") or "VCRM",
+                "mode": item.get("mode") or item.get("phase") or "nominal",
+                "load_spec": item.get("load_spec"),
+                "target_object": item.get("target_object") or item.get("level") or "assembly",
+                "verification_method": norm_method,
+                "owner_tool": item.get("owner_tool") or "mechdfx",
+                "criterion": crit,
+                "depends_on": item.get("depends_on") if item.get("depends_on") is not None else [],
+                "analysis_status": a_st,
+                "experimental_status": e_st,
+            }
+            if item.get("human_approval") is not None:
+                candidate["human_approval"] = item["human_approval"]
+            if item.get("evidence_ref") is not None:
+                candidate["evidence_ref"] = item["evidence_ref"]
+            if item.get("provenance") is not None:
+                candidate["provenance"] = item["provenance"]
+            vr = validate_triad_requirement(candidate, f"entries[{idx}]")
+
+        if vr["id"] in seen_ids:
+            raise ValueError(f"Duplicate requirement id {vr['id']!r}")
+        seen_ids.add(vr["id"])
+        out_reqs.append(vr)
+
+    return {
+        "schema": TRIAD_VCRM_SCHEMA,
+        "revision": rev.strip() if isinstance(rev, str) and rev.strip() else None,
+        "cad_sha256": csha,
+        "requirements": out_reqs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cross-Disciplinary CAD Working Clearance Witness (working_clearance_cad.v1)
+# ---------------------------------------------------------------------------
+
+def _conservative_mm_to_floor_um(gap_mm: Any, kernel_tol_mm: Any = 0) -> int:
+    """Exact-rational conservative floor conversion from mm to integer um — ZERO upward rounding at any precision."""
+    g_frac = Fraction(_to_exact_decimal(gap_mm, "gap_mm"))
+    if g_frac < 0:
+        raise ValueError(f"Measured CAD gap must be >= 0, got {gap_mm!r}")
+    if _is_bool_like(kernel_tol_mm):
+        raise ValueError("kernel_tol_mm must be a finite real number, got bool")
+    if isinstance(kernel_tol_mm, Decimal):
+        if not kernel_tol_mm.is_finite():
+            raise ValueError("kernel_tol_mm must be finite")
+        k_frac = Fraction(kernel_tol_mm)
+    elif isinstance(kernel_tol_mm, int):
+        k_frac = Fraction(kernel_tol_mm)
+    elif isinstance(kernel_tol_mm, float):
+        if not math.isfinite(kernel_tol_mm):
+            raise ValueError("kernel_tol_mm must be finite")
+        k_frac = max(Fraction(Decimal(str(kernel_tol_mm))), Fraction(Decimal.from_float(kernel_tol_mm)))
+    else:
+        raise ValueError(f"kernel_tol_mm must be a finite real number, got {type(kernel_tol_mm).__name__}")
+    if k_frac < 0:
+        raise ValueError(f"kernel_tol_mm must be >= 0, got {kernel_tol_mm!r}")
+    eff_um = (g_frac - k_frac) * 1000
+    if eff_um <= 0:
+        return 0
+    return int(eff_um.numerator // eff_um.denominator)
+
+
+def _measure_gap_from_step(
+    step_path: Path,
+    group_a: list[str],
+    group_b: list[str],
+    backend_name: str = "auto",
+    kernel_tol_mm: Any = Decimal("1e-6"),
+) -> tuple[int, float, float, str, bool]:
+    """Measure exact 3D B-Rep minimum clearance between group_a and group_b directly via OCCT."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import cad_dfa_audit as cda  # noqa: E402
+
+    if not step_path.is_file():
+        raise FileNotFoundError(f"STEP file does not exist: {step_path}")
+    cad_sha = hash_bytes(step_path.read_bytes())
+    backend = cda.load_occt_backend(backend_name)
+    if backend is None:
+        raise RuntimeError("OCCT_UNAVAILABLE: No OCCT Python kernel found for direct STEP clearance measurement.")
+
+    with cda._suppress_c_stdout(True):
+        shapes = backend.load_step(step_path)
+        all_parts = sorted(shapes)
+        ga = cda._expand_part_patterns(group_a, all_parts, "working_clearance_cad.group_a")
+        gb = cda._expand_part_patterns(group_b, all_parts, "working_clearance_cad.group_b")
+        overlap = sorted(set(ga) & set(gb))
+        if overlap:
+            raise ValueError(f"working_clearance_cad: group_a and group_b overlap on part(s) {overlap}")
+
+        min_gap_mm = float("inf")
+        collided = False
+        for na in ga:
+            for nb in gb:
+                ov = backend.common_volume(shapes[na], shapes[nb])
+                if ov > cda.DEFAULT_VOL_TOL_MM3:
+                    collided = True
+                    min_gap_mm = 0.0
+                    break
+                d_val, _, _ = backend.min_distance(shapes[na], shapes[nb])
+                if d_val < min_gap_mm:
+                    min_gap_mm = d_val
+            if collided:
+                break
+
+    if not math.isfinite(min_gap_mm):
+        raise ValueError("Unable to compute finite minimum clearance between group_a and group_b")
+    eff_ktol = _to_finite_float(kernel_tol_mm, "kernel_tol_mm")
+    g_um = 0 if collided else _conservative_mm_to_floor_um(min_gap_mm, kernel_tol_mm)
+    return g_um, min_gap_mm, eff_ktol, cad_sha, collided
+
+
+def _extract_gap_from_cad_report(
+    report_path: Path,
+    profile_id: str,
+    caller_ktol_mm: Any = 0,
+) -> tuple[int, float, float, str, bool, str, list[str]]:
+    """Extract verified g_cad_min_um from a cad_dfa_audit.py JSON report (strict envelope + status + tol)."""
+    if not report_path.is_file():
+        raise FileNotFoundError(f"CAD report file does not exist: {report_path}")
+    rep = _loads_exact(report_path.read_text(encoding="utf-8"))
+    cad_sha, up_status, up_lims = validate_upstream_cad_artifact(
+        rep,
+        required_checked_item="clearance_profiles",
+        allowed_modes=None,
+        allowed_statuses={"PASS"},
+        label="cad_report",
+    )
+
+    profiles = rep.get("clearance_profiles")
+    if not isinstance(profiles, list):
+        raise ValueError("CAD report does not contain a 'clearance_profiles' list")
+    matches = [p for p in profiles if isinstance(p, dict) and p.get("id") == profile_id]
+    if not matches:
+        raise ValueError(f"profile_id {profile_id!r} not found in CAD report clearance_profiles")
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous duplicate profile_id {profile_id!r} ({len(matches)} entries) in CAD report clearance_profiles")
+    prof = matches[0]
+    raw_gap = prof.get("min_gap_mm")
+    if raw_gap is None:
+        raise ValueError(f"Clearance profile {profile_id!r} has null min_gap_mm")
+    gap_dec = _to_exact_decimal(raw_gap, "min_gap_mm")
+    rep_ktol_dec = _to_exact_decimal(prof.get("kernel_tol_mm", 0), "cad_report.kernel_tol_mm")
+    cal_ktol_dec = _to_exact_decimal(caller_ktol_mm, "kernel_tol_mm")
+    eff_ktol_dec = max(rep_ktol_dec, cal_ktol_dec)
+
+    prof_status = prof.get("status")
+    if not isinstance(prof_status, str) or prof_status not in VALID_UPSTREAM_CAD_STATUSES:
+        raise ValueError(f"Clearance profile {profile_id!r} has invalid status {prof_status!r}")
+    if prof_status != "PASS":
+        up_lims.append(f"Selected clearance profile '{profile_id}' has status={prof_status!r}.")
+        if SEVERITY_ORDER[prof_status] > SEVERITY_ORDER[up_status]:
+            up_status = prof_status
+
+    worst = prof.get("worst_station") if isinstance(prof.get("worst_station"), dict) else {}
+    collided = bool(worst.get("collision", False))
+    g_um = 0 if collided else _conservative_mm_to_floor_um(gap_dec, eff_ktol_dec)
+    return g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided, up_status, dedupe_strings(up_lims)
+
+
+def _extract_gap_from_cad_facts(
+    facts_path: Path,
+    part_a: str,
+    part_b: str,
+    caller_ktol_mm: Any = 0,
+) -> tuple[int, float, float, str, bool, str, list[str], str]:
+    """Extract verified g_cad_min_um from a cad_dfa_audit.py --export-cad-facts JSON file."""
+    if not facts_path.is_file():
+        raise FileNotFoundError(f"CAD facts file does not exist: {facts_path}")
+    facts = _loads_exact(facts_path.read_text(encoding="utf-8"))
+    cad_sha, up_status, raw_up_lims = validate_upstream_cad_artifact(
+        facts,
+        required_checked_item="pairwise_min_clearances",
+        allowed_modes={"export_cad_facts"},
+        allowed_statuses={"DIAGNOSTIC", "PASS"},
+        label="cad_facts",
+    )
+    # Filter only the routine extraction-only disclosure when status is valid DIAGNOSTIC; preserve all real blockers
+    up_lims = [
+        lim for lim in raw_up_lims
+        if not (up_status == "DIAGNOSTIC" and lim.startswith("Geometry extraction only"))
+    ]
+    eff_up_status = "PASS" if up_status == "DIAGNOSTIC" else up_status
+
+    pairs = facts.get("pairwise_min_clearances")
+    if not isinstance(pairs, list):
+        raise ValueError("CAD facts JSON does not contain 'pairwise_min_clearances'")
+    target = {part_a.strip(), part_b.strip()}
+    pair_matches = [rec for rec in pairs if isinstance(rec, dict) and set(rec.get("parts", [])) == target]
+    if not pair_matches:
+        raise ValueError(f"Part pair ({part_a!r}, {part_b!r}) not found in pairwise_min_clearances")
+    if len(pair_matches) > 1:
+        raise ValueError(f"Ambiguous duplicate part pair ({part_a!r}, {part_b!r}) in pairwise_min_clearances")
+    rec = pair_matches[0]
+    gap_dec = _to_exact_decimal(rec["min_distance_mm"], "min_distance_mm")
+    cal_ktol_dec = _to_exact_decimal(caller_ktol_mm, "kernel_tol_mm")
+    collided = bool(rec.get("collision", False))
+    rec_prov = validate_provenance_value(rec.get("provenance"), "cad_facts.pairwise_min_clearances.provenance")
+    g_from_mm = 0 if collided else _conservative_mm_to_floor_um(gap_dec, cal_ktol_dec)
+    if not collided and "min_distance_um" in rec and rec["min_distance_um"] is not None:
+        rec_um = _to_nonneg_int(rec["min_distance_um"], "min_distance_um")
+        # Exact rational floor ONCE from unrounded mm; never exceed certified rec_um (prevents double-quantization!)
+        g_um = min(g_from_mm, rec_um)
+    else:
+        g_um = g_from_mm
+    return g_um, float(gap_dec), float(cal_ktol_dec), cad_sha, collided, eff_up_status, dedupe_strings(up_lims), rec_prov
+
+
+def build_working_clearance_cad(
+    spec: dict[str, Any],
+    *,
+    base_dir: Path | None = None,
+    backend_name: str = "auto",
+    input_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Build and verify a Triad 1.0 working_clearance_cad.v1 witness JSON."""
+    if not isinstance(spec, dict):
+        raise ValueError("working_clearance_cad specification must be a JSON object")
+    allowed = {
+        "clearance_id",
+        "revision",
+        "mode",
+        "cad_sha256",
+        "step_path",
+        "group_a",
+        "group_b",
+        "cad_report_path",
+        "profile_id",
+        "cad_facts_path",
+        "part_a",
+        "part_b",
+        "g_cad_min_um",
+        "dg_mfg_um",
+        "dg_asm_um",
+        "g_req_um",
+        "kernel_tol_mm",
+        "provenance",
+    }
+    _validate_allowed_keys(spec, allowed, "working_clearance_cad")
+
+    cid = spec.get("clearance_id")
+    if not isinstance(cid, str) or not cid.strip():
+        raise ValueError("working_clearance_cad requires non-empty 'clearance_id'")
+    cid = cid.strip()
+
+    dg_mfg_um = _to_nonneg_int(spec.get("dg_mfg_um"), "dg_mfg_um")
+    dg_asm_um = _to_nonneg_int(spec.get("dg_asm_um"), "dg_asm_um")
+    g_req_um = _to_nonneg_int(spec["g_req_um"], "g_req_um") if spec.get("g_req_um") is not None else None
+    ktol_raw = spec.get("kernel_tol_mm", Decimal("1e-6"))
+    ktol_mm = _to_finite_float(ktol_raw, "kernel_tol_mm")
+    if ktol_mm < 0:
+        raise ValueError("kernel_tol_mm must be >= 0")
+
+    revision = spec.get("revision")
+    if revision is not None and (not isinstance(revision, str) or not revision.strip()):
+        raise ValueError("revision must be a non-empty string or null")
+    mode = spec.get("mode")
+    if mode is not None and (not isinstance(mode, str) or not mode.strip()):
+        raise ValueError("mode must be a non-empty string or null")
+
+    prov = validate_provenance_map(spec.get("provenance"), "working_clearance_cad.provenance")
+    extra_prov = set(prov.keys()) - {"g_cad_min_um", "dg_mfg_um", "dg_asm_um"}
+    if extra_prov:
+        raise ValueError(f"working_clearance_cad.provenance: unexpected key(s) {sorted(extra_prov)}")
+
+    resolved_base = Path(base_dir).resolve() if base_dir is not None else Path.cwd()
+    sources = sum(
+        1
+        for flag in (
+            spec.get("step_path") is not None,
+            spec.get("cad_report_path") is not None,
+            spec.get("cad_facts_path") is not None,
+            spec.get("g_cad_min_um") is not None,
+        )
+        if flag
+    )
+    if sources != 1:
+        raise ValueError(
+            "Provide exactly one CAD clearance source: 'step_path' (+group_a/group_b), "
+            "'cad_report_path' (+profile_id), 'cad_facts_path' (+part_a/part_b), or explicit 'g_cad_min_um'."
+        )
+
+    explicit_sha = normalize_sha256(spec.get("cad_sha256"), "cad_sha256")
+    measured_mm: float | None = None
+    eff_ktol_used: float | None = None
+    collided = False
+    measurement_source = "explicit"
+    cad_sha = explicit_sha
+    upstream_status = "PASS"
+    upstream_lims: list[str] = []
+
+    if spec.get("step_path") is not None:
+        ga = spec.get("group_a")
+        gb = spec.get("group_b")
+        if not isinstance(ga, list) or not ga or not isinstance(gb, list) or not gb:
+            raise ValueError("step_path requires non-empty 'group_a' and 'group_b' part name/glob lists")
+        sp = Path(str(spec["step_path"]))
+        full_sp = sp if sp.is_absolute() else (resolved_base / sp)
+        g_cad_min_um, measured_mm, eff_ktol_used, step_sha, collided = _measure_gap_from_step(
+            full_sp, [str(x) for x in ga], [str(x) for x in gb], backend_name=backend_name, kernel_tol_mm=ktol_raw
+        )
+        if explicit_sha is not None and explicit_sha != step_sha:
+            raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != STEP file {step_sha}")
+        cad_sha = step_sha
+        prov.setdefault("g_cad_min_um", "measured_cad")
+        measurement_source = "step_occt"
+    elif spec.get("cad_report_path") is not None:
+        pid = spec.get("profile_id")
+        if not isinstance(pid, str) or not pid.strip():
+            raise ValueError("cad_report_path requires non-empty 'profile_id'")
+        rp = Path(str(spec["cad_report_path"]))
+        full_rp = rp if rp.is_absolute() else (resolved_base / rp)
+        g_cad_min_um, measured_mm, eff_ktol_used, rep_sha, collided, upstream_status, upstream_lims = _extract_gap_from_cad_report(
+            full_rp, pid.strip(), caller_ktol_mm=ktol_raw
+        )
+        if explicit_sha is not None and explicit_sha != rep_sha:
+            raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD report {rep_sha}")
+        cad_sha = rep_sha
+        prov.setdefault("g_cad_min_um", "measured_cad")
+        measurement_source = "cad_dfa_report"
+    elif spec.get("cad_facts_path") is not None:
+        pa = spec.get("part_a")
+        pb = spec.get("part_b")
+        if not isinstance(pa, str) or not pa.strip() or not isinstance(pb, str) or not pb.strip():
+            raise ValueError("cad_facts_path requires non-empty 'part_a' and 'part_b'")
+        fp = Path(str(spec["cad_facts_path"]))
+        full_fp = fp if fp.is_absolute() else (resolved_base / fp)
+        g_cad_min_um, measured_mm, eff_ktol_used, facts_sha, collided, upstream_status, upstream_lims, rec_prov = _extract_gap_from_cad_facts(
+            full_fp, pa.strip(), pb.strip(), caller_ktol_mm=ktol_raw
+        )
+        if explicit_sha is not None and explicit_sha != facts_sha:
+            raise ValueError(f"cad_sha256 mismatch: supplied {explicit_sha} != CAD facts {facts_sha}")
+        cad_sha = facts_sha
+        # Preserve upstream measurement provenance (NEVER silently upgrade agent_assumption -> measured_cad!)
+        if "g_cad_min_um" in prov and prov["g_cad_min_um"] != rec_prov:
+            raise ValueError(
+                f"Conflicting g_cad_min_um provenance: caller={prov['g_cad_min_um']!r} vs cad_facts={rec_prov!r}"
+            )
+        prov["g_cad_min_um"] = rec_prov
+        measurement_source = "cad_facts"
+    else:
+        g_cad_min_um = _to_nonneg_int(spec["g_cad_min_um"], "g_cad_min_um")
+
+    statuses: list[str] = ["PASS"]
+    reasons: list[str] = []
+    open_lims: list[str] = list(upstream_lims)
+
+    if upstream_status != "PASS":
+        statuses.append(upstream_status)
+        reasons.extend(upstream_lims)
+
+    if cad_sha is None:
+        statuses.append("INCONCLUSIVE")
+        msg = "Missing cad_sha256: working_clearance_cad.v1 requires a 64-hex SHA-256 STEP digest for cross-tool binding."
+        reasons.append(msg)
+        open_lims.append(msg)
+
+    for pkey in ("g_cad_min_um", "dg_mfg_um", "dg_asm_um"):
+        if pkey not in prov:
+            statuses.append("INCONCLUSIVE")
+            msg = f"Missing provenance declaration for '{pkey}'."
+            reasons.append(msg)
+            open_lims.append(msg)
+
+    g_after_mech_um = g_cad_min_um - dg_mfg_um - dg_asm_um
+    if collided:
+        statuses.append("FAIL")
+        reasons.append("CAD parts collide in nominal geometry (g_cad_min_um = 0 um).")
+    if g_after_mech_um < 0:
+        statuses.append("FAIL")
+        reasons.append(
+            f"Mechanical clearance already negative before FEM deformations: "
+            f"g_cad_min_um ({g_cad_min_um}) - dg_mfg_um ({dg_mfg_um}) - dg_asm_um ({dg_asm_um}) = {g_after_mech_um} um < 0."
+        )
+    elif g_req_um is not None and g_after_mech_um < g_req_um:
+        statuses.append("FAIL")
+        reasons.append(
+            f"Mechanical clearance {g_after_mech_um} um < required g_req_um {g_req_um} um "
+            "(even before FEM thermal/mechanical deformations)."
+        )
+
+    status = max(statuses, key=lambda s: SEVERITY_ORDER.get(s, 2))
+    status, assumed_params, open_lims = apply_provenance_gate(
+        status, prov, prefix=cid, open_limitations=open_lims
+    )
+    if assumed_params:
+        reasons.extend(assumption_limitations(assumed_params))
+
+    in_sha = input_sha256 or hash_canonical_json(spec)
+    out: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "check": CHECK_NAME,
+        "schema": WORKING_CLEARANCE_CAD_SCHEMA,
+        "clearance_id": cid,
+        "cad_sha256": cad_sha,
+        "g_cad_min_um": g_cad_min_um,
+        "dg_mfg_um": dg_mfg_um,
+        "dg_asm_um": dg_asm_um,
+        "g_cad_after_mech_um": g_after_mech_um,
+        "measurement_source": measurement_source,
+        "provenance": prov,
+        "status": status,
+        "reasons": dedupe_strings(reasons),
+        "open_limitations": open_lims,
+    }
+    if measured_mm is not None:
+        out["g_cad_measured_mm"] = measured_mm
+        out["kernel_tol_mm"] = eff_ktol_used
+    if g_req_um is not None:
+        out["g_req_um"] = g_req_um
+    if assumed_params:
+        out["assumed_parameters"] = assumed_params
+
+    return attach_triad_envelope(
+        out,
+        check_type="working_clearance_cad",
+        input_sha256=in_sha,
+        cad_sha256=cad_sha,
+        revision=revision.strip() if isinstance(revision, str) else None,
+        modes_checked=[mode.strip()] if isinstance(mode, str) else [],
+        checked_items=["g_cad_min_um", "dg_mfg_um", "dg_asm_um"],
+        skipped_checks=[],
+        open_limitations=open_lims,
+    )
+
+
+def _self_test() -> int:
+    dummy_sha = "a" * 64
+    wc_ok = build_working_clearance_cad({
+        "clearance_id": "shield_to_housing_radial",
+        "cad_sha256": dummy_sha,
+        "g_cad_min_um": 2500,
+        "dg_mfg_um": 350,
+        "dg_asm_um": 250,
+        "provenance": {
+            "g_cad_min_um": "measured_cad",
+            "dg_mfg_um": "extracted_drawing",
+            "dg_asm_um": "confirmed_engineer",
+        },
+    })
+    assert wc_ok["status"] == "PASS" and wc_ok["g_cad_after_mech_um"] == 1900
+    assert wc_ok["triad_envelope"]["schema"] == TRIAD_ENVELOPE_SCHEMA
+    assert wc_ok["triad_envelope"]["check_type"] == "working_clearance_cad"
+    assert wc_ok["triad_envelope"]["status"] == "PASS"
+
+    # Sound conservative flooring: 2.4999996 mm -> 2499 um (NEVER 2500!)
+    assert _conservative_mm_to_floor_um(2.4999996, 0) == 2499
+    assert _conservative_mm_to_floor_um(2.5000006, Decimal("0.000001")) == 2499
+
+    # agent_assumption blocks PASS
+    wc_assump = build_working_clearance_cad({
+        "clearance_id": "shield_to_housing_radial",
+        "cad_sha256": dummy_sha,
+        "g_cad_min_um": 2500,
+        "dg_mfg_um": 350,
+        "dg_asm_um": 250,
+        "provenance": {
+            "g_cad_min_um": "measured_cad",
+            "dg_mfg_um": "extracted_drawing",
+            "dg_asm_um": "agent_assumption",
+        },
+    })
+    assert wc_assump["status"] == "INCONCLUSIVE"
+    assert wc_assump["triad_envelope"]["status"] == "INCONCLUSIVE"
+    assert wc_assump["triad_envelope"]["open_limitations"]
+
+    # Unified requirement validation + round-trip VCRM export (NO fake ssot_bom envelope!)
+    req = {
+        "schema": TRIAD_REQUIREMENT_SCHEMA,
+        "id": "CL-001",
+        "statement": "Working radial clearance >= 1000 um across operating range",
+        "source_ref": "Spec section 3.2",
+        "mode": "cold_operating",
+        "load_spec": "1 bar external pressure + thermal contraction",
+        "target_object": "Shield-to-Housing Radial Gap",
+        "verification_method": "analysis+test",
+        "owner_tool": "mechdfx",
+        "criterion": {"metric": "g_work_min_um", "op": ">=", "limit": 1000.0, "unit": "um"},
+        "depends_on": ["material:shield", "wall_thickness:housing"],
+        "analysis_status": "PASS",
+        "experimental_status": "PENDING_HARDWARE",
+    }
+    vr = validate_triad_requirement_doc(req)
+    assert vr["schema_validation_status"] == "PASS" and vr["requirement_closure_status"] == "INCONCLUSIVE" and "triad_envelope" not in vr
+    req_closed = dict(req, experimental_status="NOT_REQUIRED")
+    vr_closed = validate_triad_requirement_doc(req_closed)
+    assert vr_closed["status"] == "PASS" and vr_closed["count"] == 1 and "triad_envelope" not in vr_closed
+    print("OK: triad_contract self-test passed (triad_envelope.v1, provenance gate, triad_requirement.v1, working_clearance_cad.v1).")
+    return 0
+
+
+def _print_schema(kind: str) -> int:
+    target = REQUIREMENT_SCHEMA_FILE if kind == "requirement" else CLEARANCE_SCHEMA_FILE
+    if not target.is_file():
+        raise FileNotFoundError(f"Schema file not found: {target}")
+    print(target.read_text(encoding="utf-8"), end="")
+    return 0
+
+
+def _emit_error(as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR", check_type: str | None = None) -> int:
+    if as_json:
+        payload: dict[str, Any] = {
+            "schema_version": SCHEMA_VERSION,
+            "check": CHECK_NAME,
+            "status": status,
+            "error_code": error_code,
+            "error": msg,
+        }
+        if check_type is not None:
+            attach_triad_envelope(
+                payload,
+                check_type=check_type,
+                input_sha256=hash_canonical_json({"error_code": error_code, "error": msg}),
+                open_limitations=[msg],
+            )
+        print(json.dumps(payload, indent=2, allow_nan=False))
+    else:
+        print(f"ERROR [{error_code}]: {msg}", file=sys.stderr)
+    return EXIT_CODES[status]
+
+
+def _build_parser() -> _SilentArgParser:
+    p = _SilentArgParser(
+        description="Triad 1.0 VCRM <-> Charter requirement validator/exporter and working_clearance_cad.v1 witness."
+    )
+    p.add_argument("--print-schema", action="store_true", help="Print JSON Schema and exit 0")
+    p.add_argument(
+        "--schema-kind",
+        choices=("working-clearance", "requirement"),
+        default="working-clearance",
+        help="Schema to print with --print-schema",
+    )
+    p.add_argument("--input", default=None, help="Shortcut batch input for working-clearance-cad")
+    p.add_argument("--json", action="store_true", dest="as_json", default=False, help="Emit strict JSON output")
+    sub = p.add_subparsers(dest="cmd")
+
+    def add_json(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
+
+    wc = sub.add_parser("working-clearance-cad", help="Build and verify a working_clearance_cad.v1 witness")
+    wc.add_argument("--input", default=None, help="JSON input file or '-' for stdin")
+    wc.add_argument("--clearance-id", default=None)
+    wc.add_argument("--step", type=Path, default=None)
+    wc.add_argument("--group-a", nargs="+", default=None)
+    wc.add_argument("--group-b", nargs="+", default=None)
+    wc.add_argument("--cad-report", type=Path, default=None)
+    wc.add_argument("--profile-id", default=None)
+    wc.add_argument("--cad-facts", type=Path, default=None)
+    wc.add_argument("--part-a", default=None)
+    wc.add_argument("--part-b", default=None)
+    wc.add_argument("--g-cad-min-um", type=int, default=None)
+    wc.add_argument("--cad-sha256", default=None)
+    wc.add_argument("--dg-mfg-um", type=int, default=None)
+    wc.add_argument("--dg-asm-um", type=int, default=None)
+    wc.add_argument("--g-req-um", type=int, default=None)
+    wc.add_argument("--kernel-tol-mm", default=None)
+    wc.add_argument("--prov-cad", action="append", default=None)
+    wc.add_argument("--prov-mfg", action="append", default=None)
+    wc.add_argument("--prov-asm", action="append", default=None)
+    wc.add_argument("--revision", default=None)
+    wc.add_argument("--mode", default=None)
+    wc.add_argument("--base-dir", default=None)
+    wc.add_argument("--backend", default="auto", choices=("auto", "freecad", "ocp"))
+    add_json(wc)
+
+    vr = sub.add_parser("validate-requirement", help="Validate triad_requirement.v1 or triad_vcrm.v1 JSON")
+    vr.add_argument("--input", required=True, help="JSON file or '-' for stdin")
+    add_json(vr)
+
+    ve = sub.add_parser("vcrm-export", help="Convert MechDfX VCRM JSON to canonical triad_vcrm.v1 / triad_requirement.v1")
+    ve.add_argument("--input", required=True, help="VCRM JSON file or '-' for stdin")
+    ve.add_argument("--revision", default=None)
+    ve.add_argument("--cad-sha256", default=None)
+    add_json(ve)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_list = sys.argv[1:] if argv is None else argv
+    if not args_list:
+        return _self_test()
+    want_json = "--json" in args_list
+    invoked_wc = ("working-clearance-cad" in args_list) or ("--input" in args_list and "validate-requirement" not in args_list and "vcrm-export" not in args_list)
+    err_check_type = "working_clearance_cad" if invoked_wc else None
+    parser = _build_parser()
+    try:
+        ns = parser.parse_args(args_list)
+    except SystemExit as exc:
+        return 0 if exc.code == 0 else _emit_error(want_json, "INVALID_ARGS", "Invalid CLI arguments", check_type=err_check_type)
+    except _CLIUsageError as exc:
+        return _emit_error(want_json, "INVALID_ARGS", str(exc), check_type=err_check_type)
+
+    as_json = bool(getattr(ns, "as_json", False) or want_json)
+    if ns.cmd == "working-clearance-cad" or (ns.cmd is None and ns.input is not None):
+        err_check_type = "working_clearance_cad"
+    else:
+        err_check_type = None
+
+    try:
+        if ns.print_schema:
+            return _print_schema(ns.schema_kind)
+
+        if ns.cmd is None and ns.input is not None:
+            if ns.input == "-":
+                text = sys.stdin.read()
+                base_dir = Path.cwd()
+            else:
+                in_path = Path(ns.input)
+                text = in_path.read_text(encoding="utf-8")
+                base_dir = in_path.resolve().parent
+            raw = _loads_exact(text)
+            payload = build_working_clearance_cad(raw, base_dir=base_dir, input_sha256=hash_text(text))
+        elif ns.cmd == "working-clearance-cad":
+            if ns.input is not None:
+                # Reject conflicting CLI parameter flags alongside --input (fail-closed!)
+                conflict_flags = [
+                    name for name, val in (
+                        ("--clearance-id", ns.clearance_id), ("--step", ns.step),
+                        ("--group-a", ns.group_a), ("--group-b", ns.group_b),
+                        ("--cad-report", ns.cad_report), ("--profile-id", ns.profile_id),
+                        ("--cad-facts", ns.cad_facts), ("--part-a", ns.part_a), ("--part-b", ns.part_b),
+                        ("--g-cad-min-um", ns.g_cad_min_um), ("--cad-sha256", ns.cad_sha256),
+                        ("--dg-mfg-um", ns.dg_mfg_um), ("--dg-asm-um", ns.dg_asm_um),
+                        ("--g-req-um", ns.g_req_um), ("--kernel-tol-mm", ns.kernel_tol_mm),
+                        ("--prov-cad", ns.prov_cad), ("--prov-mfg", ns.prov_mfg), ("--prov-asm", ns.prov_asm),
+                        ("--revision", ns.revision), ("--mode", ns.mode),
+                    )
+                    if val is not None
+                ]
+                if conflict_flags:
+                    return _emit_error(
+                        as_json,
+                        "INVALID_ARGS",
+                        f"Cannot combine --input with explicit CLI parameter flag(s): {', '.join(conflict_flags)}",
+                        check_type="working_clearance_cad",
+                    )
+                if ns.input == "-":
+                    text = sys.stdin.read()
+                    base_dir = Path(ns.base_dir) if ns.base_dir else Path.cwd()
+                else:
+                    in_path = Path(ns.input)
+                    text = in_path.read_text(encoding="utf-8")
+                    base_dir = Path(ns.base_dir) if ns.base_dir else in_path.resolve().parent
+                raw = _loads_exact(text)
+                payload = build_working_clearance_cad(
+                    raw, base_dir=base_dir, backend_name=ns.backend, input_sha256=hash_text(text)
+                )
+            else:
+                prov: dict[str, str] = {}
+                for flag_name, key_name, raw_vals in (
+                    ("--prov-cad", "g_cad_min_um", ns.prov_cad),
+                    ("--prov-mfg", "dg_mfg_um", ns.prov_mfg),
+                    ("--prov-asm", "dg_asm_um", ns.prov_asm),
+                ):
+                    if raw_vals is not None:
+                        if len(raw_vals) > 1:
+                            return _emit_error(
+                                as_json, "INVALID_ARGS",
+                                f"{flag_name} may be specified at most once (repeated provenance flags prohibited)",
+                                check_type="working_clearance_cad",
+                            )
+                        prov[key_name] = raw_vals[0]
+                spec: dict[str, Any] = {
+                    "clearance_id": ns.clearance_id,
+                    "dg_mfg_um": ns.dg_mfg_um,
+                    "dg_asm_um": ns.dg_asm_um,
+                    "kernel_tol_mm": Decimal(ns.kernel_tol_mm) if ns.kernel_tol_mm is not None else Decimal("1e-6"),
+                }
+                if ns.step is not None:
+                    spec["step_path"] = str(ns.step)
+                    spec["group_a"] = ns.group_a
+                    spec["group_b"] = ns.group_b
+                if ns.cad_report is not None:
+                    spec["cad_report_path"] = str(ns.cad_report)
+                    spec["profile_id"] = ns.profile_id
+                if ns.cad_facts is not None:
+                    spec["cad_facts_path"] = str(ns.cad_facts)
+                    spec["part_a"] = ns.part_a
+                    spec["part_b"] = ns.part_b
+                if ns.g_cad_min_um is not None:
+                    spec["g_cad_min_um"] = ns.g_cad_min_um
+                if ns.cad_sha256 is not None:
+                    spec["cad_sha256"] = ns.cad_sha256
+                if ns.g_req_um is not None:
+                    spec["g_req_um"] = ns.g_req_um
+                if ns.revision is not None:
+                    spec["revision"] = ns.revision
+                if ns.mode is not None:
+                    spec["mode"] = ns.mode
+                if prov:
+                    spec["provenance"] = prov
+                base_dir = Path(ns.base_dir) if ns.base_dir else Path.cwd()
+                payload = build_working_clearance_cad(spec, base_dir=base_dir, backend_name=ns.backend)
+        elif ns.cmd == "validate-requirement":
+            text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
+            raw = _loads_exact(text)
+            payload = validate_triad_requirement_doc(raw, input_sha256=hash_text(text))
+        elif ns.cmd == "vcrm-export":
+            text = sys.stdin.read() if ns.input == "-" else Path(ns.input).read_text(encoding="utf-8")
+            raw = _loads_exact(text)
+            # Emit pure schema-valid triad_vcrm.v1 bundle (round-trips directly into validate-requirement)
+            bundle = convert_vcrm_to_triad_requirements(raw, revision=ns.revision, cad_sha256=ns.cad_sha256)
+            if as_json:
+                print(json.dumps(bundle, indent=2, allow_nan=False))
+            else:
+                print(f"EXPORTED: {len(bundle['requirements'])} requirement(s) ({TRIAD_VCRM_SCHEMA})")
+            return 0
+        else:
+            return _emit_error(
+                as_json,
+                "INVALID_ARGS",
+                "Provide --print-schema, --input <clearance.json>, or subcommand: working-clearance-cad, validate-requirement, vcrm-export",
+                check_type=err_check_type,
+            )
+    except FileNotFoundError as exc:
+        return _emit_error(as_json, "MISSING_FILE", str(exc), check_type=err_check_type)
+    except OSError as exc:
+        return _emit_error(as_json, "IO_ERROR", str(exc), check_type=err_check_type)
+    except _JSONFormatError as exc:
+        return _emit_error(as_json, "INVALID_JSON", str(exc), check_type=err_check_type)
+    except RuntimeError as exc:
+        if "OCCT_UNAVAILABLE" in str(exc):
+            return _emit_error(as_json, "OCCT_UNAVAILABLE", str(exc), status="INCONCLUSIVE", check_type="working_clearance_cad")
+        return _emit_error(as_json, "RUNTIME_ERROR", str(exc), status="INCONCLUSIVE", check_type=err_check_type)
+    except (ValueError, InvalidOperation, KeyError, TypeError, OverflowError) as exc:
+        return _emit_error(as_json, "SCHEMA_ERROR", str(exc), check_type=err_check_type)
+
+    if as_json:
+        print(json.dumps(payload, indent=2, allow_nan=False))
+    else:
+        print(f"STATUS: {payload['status']}")
+        for r in payload.get("reasons", []):
+            print(f"  - {r}")
+        for lim in payload.get("open_limitations", []):
+            print(f"  - [limitation] {lim}")
+    return EXIT_CODES[payload["status"]]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

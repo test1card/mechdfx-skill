@@ -25,6 +25,7 @@ ALL_SCRIPTS = (
     ("cots_envelope_check.py", "cots_envelope"),
     ("ssot_bom_check.py", "ssot_bom"),
     ("cad_dfa_audit.py", "cad_dfa_audit"),
+    ("triad_contract.py", "triad_contract"),
     ("run_skill_evals.py", "skill_evals"),
 )
 
@@ -47,6 +48,8 @@ def test_all_six_json_schemas_valid_draft_2020_12_and_validate_fixtures():
         "cots_envelope.schema.json",
         "ssot_package.schema.json",
         "dfm_inspection.schema.json",
+        "triad_requirement.schema.json",
+        "working_clearance_cad.schema.json",
     }
     found = {p.name for p in SCHEMAS.glob("*.schema.json")}
     assert found == expected_schemas

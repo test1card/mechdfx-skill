@@ -47,6 +47,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import triad_contract as tc  # noqa: E402
+
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "cots_envelope"
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "cots_envelope.schema.json"
@@ -628,13 +633,21 @@ def check_cots_envelope(
     base_dir: Path | None = None,
     require_evidence_files: bool = False,
     allow_self_attested: bool = False,
+    input_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Audit COTS items with multi-mode survival/active envelopes, separated provenance & optional safety interlocks."""
     if not isinstance(spec, dict):
         raise ValueError("Specification must be a JSON object")
     _validate_allowed_keys(
-        spec, {"operating_envelope", "operating_modes", "items", "safety_interlocks"}, "cots_envelope"
+        spec,
+        {"operating_envelope", "operating_modes", "items", "safety_interlocks", "revision", "cad_sha256", "provenance"},
+        "cots_envelope",
     )
+    top_prov = tc.validate_provenance_map(spec.get("provenance"), "cots_envelope.provenance")
+    cad_sha = tc.normalize_sha256(spec.get("cad_sha256"), "cots_envelope.cad_sha256")
+    revision = spec.get("revision")
+    if revision is not None and (not isinstance(revision, str) or not revision.strip()):
+        raise ValueError("cots_envelope.revision must be a non-empty string or null")
     items = spec.get("items")
     if not isinstance(items, list) or not items:
         raise ValueError("'items' must be a non-empty list")
@@ -699,8 +712,11 @@ def check_cots_envelope(
         "evidence_file", "evidence_sha256", "evidence_quote",
         "override_environments", "operating", "operating_modes", "inactive_in_modes",
         "rated", "rated_survival", "margin_required", "warn_headroom",
-        "derating_factor", "derating_curve",
+        "derating_factor", "derating_curve", "provenance",
     }
+    assumed_all: list[str] = []
+    open_lims: list[str] = []
+    modes_checked: list[str] = [m["name"] for m in top_modes]
 
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
@@ -1120,12 +1136,28 @@ def check_cots_envelope(
                     "reasons": m_reasons,
                 })
 
+        item_prov = tc.validate_provenance_map(item.get("provenance"), f"{cid}.provenance")
+        item_assumed = tc.find_agent_assumptions(item_prov, prefix=cid)
+        if item_assumed:
+            item_assump_lims = tc.assumption_limitations(item_assumed)
+            prov_statuses.append("INCONCLUSIVE")
+            reasons.extend(item_assump_lims)
+            assumed_all.extend(item_assumed)
+            open_lims.extend(item_assump_lims)
+
         num_st = _worst_status(num_statuses)
         prov_st = _worst_status(prov_statuses)
+        item_status = _worst_status([num_st, prov_st])
+        if evidence_status == "self_attested" and prov_st != "PASS":
+            open_lims.append(f"COTS item '{cid}' is self_attested without a SHA-256 pinned evidence_file.")
+        elif evidence_status == "unverified":
+            open_lims.append(f"COTS item '{cid}' lacks verified primary datasheet provenance.")
+        if mode_results:
+            modes_checked.extend(m["mode"] for m in mode_results)
         item_rec: dict[str, Any] = {
             "id": cid,
             "part_number": pn_clean,
-            "status": _worst_status([num_st, prov_st]),
+            "status": item_status,
             "numeric_status": num_st,
             "provenance_status": prov_st,
             "evidence_status": evidence_status,
@@ -1134,8 +1166,12 @@ def check_cots_envelope(
             "datasheet_source": source if isinstance(source, str) else None,
             "source_type": source_type_norm,
             "checked_parameters": checked_params_all,
-            "reasons": reasons,
+            "reasons": tc.dedupe_strings(reasons),
         }
+        if item_prov:
+            item_rec["provenance"] = item_prov
+        if item_assumed:
+            item_rec["assumed_parameters"] = item_assumed
         if mode_results:
             item_rec["modes"] = mode_results
         if ev_file is not None:
@@ -1159,6 +1195,14 @@ def check_cots_envelope(
     overall = _worst_status(status_pool)
     overall_num = _worst_status([r["numeric_status"] for r in item_results] + ([safety_out["status"]] if safety_out else []))
     overall_prov = _worst_status([r["provenance_status"] for r in item_results])
+    overall, top_assumed, open_lims = tc.apply_provenance_gate(
+        overall, top_prov, prefix="cots_envelope", open_limitations=open_lims
+    )
+    if top_assumed:
+        overall_prov = _worst_status([overall_prov, "INCONCLUSIVE"])
+    assumed_all = tc.dedupe_strings(assumed_all + top_assumed)
+    checked_items = ["cots_operating_envelope"] + (["safety_interlocks"] if safety_out else [])
+    in_sha = input_sha256 or tc.hash_canonical_json(spec)
     out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
@@ -1170,6 +1214,7 @@ def check_cots_envelope(
         "failed_items": [r["id"] for r in item_results if r["status"] == "FAIL"],
         "unverified_items": [r["id"] for r in item_results if r["status"] == "INCONCLUSIVE"],
         "warn_items": [r["id"] for r in item_results if r["status"] == "WARN"],
+        "open_limitations": open_lims,
         "evidence_summary": {
             "artifact_hashed": [r["id"] for r in item_results if r["evidence_status"] == "artifact_hashed"],
             "self_attested": [r["id"] for r in item_results if r["evidence_status"] == "self_attested"],
@@ -1178,9 +1223,21 @@ def check_cots_envelope(
         },
         "items": item_results,
     }
+    if assumed_all:
+        out["assumed_parameters"] = assumed_all
     if safety_out is not None:
         out["safety_interlocks"] = safety_out
-    return out
+    return tc.attach_triad_envelope(
+        out,
+        check_type="cots_envelope",
+        input_sha256=in_sha,
+        cad_sha256=cad_sha,
+        revision=revision.strip() if isinstance(revision, str) else None,
+        modes_checked=modes_checked if modes_checked else ["default"],
+        checked_items=checked_items,
+        skipped_checks=[],
+        open_limitations=open_lims,
+    )
 
 
 def _self_test() -> int:
@@ -1235,13 +1292,20 @@ def _self_test() -> int:
 
 def _emit_error(as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR") -> int:
     if as_json:
-        print(json.dumps({
+        payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "check": CHECK_NAME,
             "status": status,
             "error_code": error_code,
             "error": msg,
-        }, indent=2, allow_nan=False))
+        }
+        tc.attach_triad_envelope(
+            payload,
+            check_type="cots_envelope",
+            input_sha256=tc.hash_canonical_json({"error_code": error_code, "error": msg}),
+            open_limitations=[msg],
+        )
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         print(f"ERROR [{error_code}]: {msg}", file=sys.stderr)
     return EXIT_CODES[status]
@@ -1292,6 +1356,7 @@ def main(argv: list[str] | None = None) -> int:
             base_dir=base_dir,
             require_evidence_files=bool(ns.require_evidence_files),
             allow_self_attested=bool(ns.allow_self_attested),
+            input_sha256=tc.hash_text(text),
         )
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))
@@ -1299,7 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(ns.json, "IO_ERROR", str(exc))
     except _JSONFormatError as exc:
         return _emit_error(ns.json, "INVALID_JSON", str(exc))
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
         return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
 
     if ns.json:

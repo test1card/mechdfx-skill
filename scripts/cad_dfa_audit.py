@@ -46,6 +46,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import triad_contract as triad_c  # noqa: E402
+
 
 def _flush_c_stdio() -> None:
     """Flush both Python stdout and libc FILE* buffers so redirected C++/OCCT output never leaks onto a pipe."""
@@ -308,6 +313,8 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
     _check_keys(
         plan,
         {
+            "revision",
+            "provenance",
             "vol_tol_mm3",
             "min_substep_mm",
             "kernel_tol_mm",
@@ -326,6 +333,10 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         },
         "assembly_plan",
     )
+    if plan.get("revision") is not None and (not isinstance(plan["revision"], str) or not plan["revision"].strip()):
+        raise ValueError("assembly_plan.revision must be a non-empty string or null")
+    if plan.get("provenance") is not None:
+        triad_c.validate_provenance_map(plan["provenance"], "assembly_plan.provenance")
 
     if _finite_float(plan.get("vol_tol_mm3", DEFAULT_VOL_TOL_MM3), "vol_tol_mm3") <= 0:
         raise ValueError("vol_tol_mm3 must be > 0")
@@ -556,6 +567,7 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         if sc.get("max_settling_mm") is not None and _finite_float(sc["max_settling_mm"], "max_settling_mm") <= 0:
             raise ValueError(f"support_checks[{i}].max_settling_mm must be > 0")
 
+    seen_prof_ids: set[str] = set()
     axis_names = {"x", "y", "z"}
     for i, cp in enumerate(plan.get("clearance_profiles", [])):
         if not isinstance(cp, dict):
@@ -567,6 +579,10 @@ def validate_assembly_plan(plan: dict[str, Any]) -> None:
         )
         if not isinstance(cp.get("id"), str) or not cp["id"].strip():
             raise ValueError(f"clearance_profiles[{i}] requires non-empty 'id'")
+        cp_id = cp["id"].strip()
+        if cp_id in seen_prof_ids:
+            raise ValueError(f"Duplicate clearance_profiles id {cp_id!r}")
+        seen_prof_ids.add(cp_id)
         for grp in ("group_a", "group_b"):
             g = cp.get(grp)
             if not isinstance(g, list) or not g or not all(isinstance(x, str) and x.strip() for x in g):
@@ -792,7 +808,7 @@ class _FreeCADBackend:
         return {
             "volume_mm3": round(vol, 6),
             "cog_mm": [round(cx, 4), round(cy, 4), round(cz, 4)],
-            "bbox_mm": [round(v, 4) for v in self.bbox(shape)],
+            "bbox_mm": [float(v) for v in self.bbox(shape)],
             "solid_count": len(solids),
         }
 
@@ -1210,7 +1226,7 @@ class _OCPBackend:
         return {
             "volume_mm3": round(vol, 6),
             "cog_mm": [round(float(com.X()), 4), round(float(com.Y()), 4), round(float(com.Z()), 4)],
-            "bbox_mm": [round(v, 4) for v in self.bbox(shape)],
+            "bbox_mm": [float(v) for v in self.bbox(shape)],
             "solid_count": len(solids),
         }
 
@@ -1788,15 +1804,37 @@ def _make_line_segment_cylinder(
     return backend.make_cylinder(start_mm, (dx / ln, dy / ln, dz / ln), radius_mm, ln)
 
 
-def _match_density(part_name: str, densities: dict[str, Any]) -> float | None:
+def _parse_density_entry(val: Any, label: str) -> tuple[float, str]:
+    if isinstance(val, dict):
+        _check_keys(val, {"density_kg_m3", "provenance"}, label)
+        rho = _finite_float(val.get("density_kg_m3"), f"{label}.density_kg_m3")
+        prov = triad_c.validate_provenance_value(val.get("provenance", "confirmed_engineer"), f"{label}.provenance")
+        return rho, prov
+    return _finite_float(val, label), "confirmed_engineer"
+
+
+def _match_density(part_name: str, densities: dict[str, Any]) -> tuple[float, str] | None:
     if part_name in densities:
-        return _finite_float(densities[part_name], f"densities[{part_name!r}]")
+        return _parse_density_entry(densities[part_name], f"densities[{part_name!r}]")
     for pat, val in densities.items():
         if _is_glob_pattern(pat) and fnmatch.fnmatchcase(part_name, pat):
-            return _finite_float(val, f"densities[{pat!r}]")
+            return _parse_density_entry(val, f"densities[{pat!r}]")
     if "default" in densities:
-        return _finite_float(densities["default"], "densities['default']")
+        return _parse_density_entry(densities["default"], "densities['default']")
     return None
+
+
+EXTRACTION_SKIPPED_DFA_CHECKS = [
+    "static_collisions",
+    "trajectory_sweep",
+    "tool_checks",
+    "support_checks",
+    "clearance_profiles",
+]
+EXTRACTION_ONLY_LIMITATION = (
+    "Geometry extraction only — assembly DFA checks (static collisions, sweeps, tool access, "
+    "support graph, clearance profiles) were not executed."
+)
 
 
 def export_mass_properties(
@@ -1804,51 +1842,223 @@ def export_mass_properties(
     backend: Any,
     densities_kg_m3: dict[str, Any] | None = None,
     disconnected_tol_mm: float = 0.05,
+    *,
+    step_sha256: str | None = None,
+    densities_sha256: str | None = None,
+    revision: str | None = None,
 ) -> dict[str, Any]:
-    """Export exact B-Rep volume, centroid CoG, bbox, solid count, and optional mass_kg for ergonomics/SSOT."""
+    """Export exact B-Rep volume, centroid CoG, full-precision bbox, overall_dims_mm, solid count & optional mass_kg."""
     parts_out: dict[str, dict[str, Any]] = {}
     comp_lib: dict[str, dict[str, Any]] = {}
     total_vol = 0.0
     total_mass = 0.0
     all_have_mass = bool(densities_kg_m3)
+    asm_bb: list[float] | None = None
+    open_lims: list[str] = [EXTRACTION_ONLY_LIMITATION]
+    assumed_params: list[str] = []
     for name in sorted(shapes):
         mp = backend.mass_properties(shapes[name])
         dc = _check_disconnected_solids(backend, shapes[name], disconnected_tol_mm)
+        bb = [float(v) for v in mp["bbox_mm"]]
+        dx = bb[3] - bb[0]
+        dy = bb[4] - bb[1]
+        dz = bb[5] - bb[2]
+        dims_sorted = sorted((dx, dy, dz))
+        if asm_bb is None:
+            asm_bb = list(bb)
+        else:
+            asm_bb = [
+                min(asm_bb[0], bb[0]), min(asm_bb[1], bb[1]), min(asm_bb[2], bb[2]),
+                max(asm_bb[3], bb[3]), max(asm_bb[4], bb[4]), max(asm_bb[5], bb[5]),
+            ]
         rec = dict(mp)
+        rec["bbox_mm"] = bb
+        rec["overall_dims_mm"] = [dx, dy, dz]
+        rec["min_dim_mm"] = dims_sorted[0]
+        rec["mid_dim_mm"] = dims_sorted[1]
+        rec["max_dim_mm"] = dims_sorted[2]
         rec["disconnected"] = dc["disconnected"]
         rec["component_count"] = dc["component_count"]
+        if dc["disconnected"]:
+            open_lims.append(f"Part '{name}' has {dc['component_count']} disconnected solid components.")
+        rec["provenance"] = {
+            "bbox_mm": "measured_cad",
+            "overall_dims_mm": "measured_cad",
+            "volume_mm3": "measured_cad",
+            "cog_mm": "measured_cad",
+        }
         total_vol += mp["volume_mm3"]
         if densities_kg_m3 is not None:
-            rho = _match_density(name, densities_kg_m3)
-            if rho is not None:
+            matched = _match_density(name, densities_kg_m3)
+            if matched is not None:
+                rho, rho_prov = matched
                 if rho <= 0:
                     raise ValueError(f"Density for {name!r} must be > 0 kg/m^3")
                 m_kg = round(mp["volume_mm3"] * rho * 1e-9, 6)
                 rec["density_kg_m3"] = rho
                 rec["mass_kg"] = m_kg
+                rec["provenance"]["density_kg_m3"] = rho_prov
+                rec["provenance"]["mass_kg"] = "agent_assumption" if rho_prov == "agent_assumption" else "computed_solver"
+                if rho_prov == "agent_assumption":
+                    assumed_params.append(f"{name}.density_kg_m3")
                 comp_lib[name] = {"mass_kg": m_kg, "cog_mm": mp["cog_mm"]}
                 total_mass += m_kg
             else:
                 all_have_mass = False
         parts_out[name] = rec
-    return {
+    if assumed_params:
+        open_lims.extend(triad_c.assumption_limitations(assumed_params))
+    asm_dims = (
+        [asm_bb[3] - asm_bb[0], asm_bb[4] - asm_bb[1], asm_bb[5] - asm_bb[2]]
+        if asm_bb is not None
+        else None
+    )
+    eff_dens_sha = densities_sha256 or (
+        triad_c.hash_canonical_json(densities_kg_m3) if densities_kg_m3 is not None else None
+    )
+    in_sha = triad_c.hash_canonical_json({
+        "mode": "export_mass_props",
+        "step_sha256": step_sha256,
+        "densities_sha256": eff_dens_sha,
+        "parts": sorted(parts_out),
+    })
+    out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
         "mode": "export_mass_props",
         "backend": backend.name,
-        "status": "PASS",
+        "status": "DIAGNOSTIC",
         "part_count": len(parts_out),
         "total_volume_mm3": round(total_vol, 6),
         "total_mass_kg": round(total_mass, 6) if all_have_mass else None,
+        "assembly_bbox_mm": asm_bb,
+        "assembly_overall_dims_mm": asm_dims,
         "parts": parts_out,
         "ergonomics_component_library": comp_lib if comp_lib else None,
+        "open_limitations": triad_c.dedupe_strings(open_lims),
     }
+    if assumed_params:
+        out["assumed_parameters"] = assumed_params
+    if step_sha256 is not None:
+        out["step_sha256"] = step_sha256
+    return triad_c.attach_triad_envelope(
+        out,
+        check_type="cad_dfa",
+        input_sha256=in_sha,
+        cad_sha256=step_sha256,
+        revision=revision,
+        modes_checked=["cad_geometry"],
+        checked_items=["mass_properties", "bounding_boxes", "disconnected_solids"],
+        skipped_checks=list(EXTRACTION_SKIPPED_DFA_CHECKS),
+        open_limitations=out["open_limitations"],
+    )
+
+
+def export_cad_facts(
+    shapes: dict[str, Any],
+    backend: Any,
+    densities_kg_m3: dict[str, Any] | None = None,
+    disconnected_tol_mm: float = 0.05,
+    vol_tol_mm3: float = DEFAULT_VOL_TOL_MM3,
+    *,
+    step_sha256: str | None = None,
+    densities_sha256: str | None = None,
+    revision: str | None = None,
+    max_clearance_parts: int = 50,
+) -> dict[str, Any]:
+    """Export full CAD B-Rep facts: exact overall dims, volumes, optional masses, CoG, and unrounded pairwise clearances."""
+    base = export_mass_properties(
+        shapes,
+        backend,
+        densities_kg_m3=densities_kg_m3,
+        disconnected_tol_mm=disconnected_tol_mm,
+        step_sha256=step_sha256,
+        densities_sha256=densities_sha256,
+        revision=revision,
+    )
+    base["mode"] = "export_cad_facts"
+    part_names = sorted(shapes)
+    clearances: list[dict[str, Any]] = []
+    skipped: list[str] = list(EXTRACTION_SKIPPED_DFA_CHECKS)
+    open_lims: list[str] = list(base.get("open_limitations", []))
+    global_min_mm: float | None = None
+    collision_count = 0
+
+    if len(part_names) <= max_clearance_parts:
+        for i in range(len(part_names)):
+            for j in range(i + 1, len(part_names)):
+                na, nb = part_names[i], part_names[j]
+                ov = backend.common_volume(shapes[na], shapes[nb])
+                if ov > vol_tol_mm3:
+                    d_mm = 0.0
+                    d_um = 0
+                    coll = True
+                    collision_count += 1
+                    pts = None
+                else:
+                    d_val, p1, p2 = backend.min_distance(shapes[na], shapes[nb])
+                    d_mm = float(d_val)
+                    d_um = triad_c._conservative_mm_to_floor_um(d_mm, 0)
+                    coll = False
+                    pts = [[round(float(v), 4) for v in p1], [round(float(v), 4) for v in p2]]
+                if global_min_mm is None or d_mm < global_min_mm:
+                    global_min_mm = d_mm
+                clearances.append({
+                    "parts": [na, nb],
+                    "min_distance_mm": d_mm,
+                    "min_distance_um": d_um,
+                    "collision": coll,
+                    "closest_points_mm": pts,
+                    "provenance": "measured_cad",
+                })
+    else:
+        skipped.append("pairwise_min_clearances")
+        open_lims.append(
+            f"Pairwise clearance matrix skipped ({len(part_names)} parts > limit {max_clearance_parts}); "
+            "use clearance_profiles or working-clearance-cad for targeted pairs."
+        )
+
+    if collision_count > 0:
+        open_lims.append(f"Detected {collision_count} colliding part pair(s) during pairwise geometry extraction.")
+
+    base["pairwise_min_clearances"] = clearances
+    base["global_min_clearance_mm"] = global_min_mm
+    base["collision_pair_count"] = collision_count
+    base["open_limitations"] = triad_c.dedupe_strings(open_lims)
+    checked = ["mass_properties", "bounding_boxes", "disconnected_solids"]
+    if "pairwise_min_clearances" not in skipped:
+        checked.append("pairwise_min_clearances")
+    eff_dens_sha = densities_sha256 or (
+        triad_c.hash_canonical_json(densities_kg_m3) if densities_kg_m3 is not None else None
+    )
+    in_sha = triad_c.hash_canonical_json({
+        "mode": "export_cad_facts",
+        "step_sha256": step_sha256,
+        "densities_sha256": eff_dens_sha,
+        "parts": part_names,
+    })
+    return triad_c.attach_triad_envelope(
+        base,
+        check_type="cad_dfa",
+        input_sha256=in_sha,
+        cad_sha256=step_sha256,
+        revision=revision,
+        modes_checked=["cad_geometry"],
+        checked_items=checked,
+        skipped_checks=skipped,
+        open_limitations=base["open_limitations"],
+    )
 
 
 def audit_assembly(
     shapes: dict[str, Any],
     plan: dict[str, Any],
     backend: Any,
+    *,
+    step_sha256: str | None = None,
+    cad_sha256: str | None = None,
+    geometry_files_sha256: dict[str, str] | None = None,
+    input_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic 3D checks on loaded OCCT solid shapes + validated assembly plan."""
     validate_assembly_plan(plan)
@@ -2687,7 +2897,23 @@ def audit_assembly(
         section_statuses.append("INCONCLUSIVE")
 
     overall = _worst_status(section_statuses)
-    return {
+    open_lims: list[str] = []
+    if unscheduled_non_ground:
+        open_lims.append(f"Unscheduled non-ground parts omitted from assembly_steps: {unscheduled_non_ground}.")
+    if zero_dist_unverified:
+        open_lims.append("One or more non-ground assembly steps had zero insertion distance without preassembled_ref.")
+    if support_graph_summary.get("reason"):
+        open_lims.append(str(support_graph_summary["reason"]))
+    if len(checks_evaluated) == 1 and not allow_static_only:
+        open_lims.append("Static-only audit without allow_static_only=true; configure sweep/tool/support/clearance checks.")
+
+    plan_prov = triad_c.validate_provenance_map(plan.get("provenance"), "assembly_plan.provenance")
+    overall, assumed_params, open_lims = triad_c.apply_provenance_gate(
+        overall, plan_prov, prefix="assembly_plan", open_limitations=open_lims
+    )
+
+    in_sha = input_sha256 or triad_c.hash_canonical_json(plan)
+    out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
         "backend": backend.name,
@@ -2699,6 +2925,7 @@ def audit_assembly(
         "unscheduled_parts": unscheduled_non_ground,
         "parts_loaded": part_names,
         "vol_tol_mm3": vol_tol,
+        "open_limitations": open_lims,
         "disconnected_solids": {
             "status": disc_status,
             "enabled": check_disc,
@@ -2716,6 +2943,24 @@ def audit_assembly(
         "support_checks": support_results,
         "clearance_profiles": profile_results,
     }
+    if assumed_params:
+        out["assumed_parameters"] = assumed_params
+    if step_sha256 is not None:
+        out["step_sha256"] = step_sha256
+    if geometry_files_sha256 is not None:
+        out["geometry_files_sha256"] = geometry_files_sha256
+    eff_cad_sha = cad_sha256 if cad_sha256 is not None else step_sha256
+    return triad_c.attach_triad_envelope(
+        out,
+        check_type="cad_dfa",
+        input_sha256=in_sha,
+        cad_sha256=eff_cad_sha,
+        revision=plan.get("revision"),
+        modes_checked=["assembly"],
+        checked_items=checks_evaluated,
+        skipped_checks=checks_not_configured,
+        open_limitations=open_lims,
+    )
 
 
 def load_shapes_for_plan(step_path: Path | None, plan: dict[str, Any], plan_dir: Path, backend: Any) -> dict[str, Any]:
@@ -2803,6 +3048,12 @@ def _emit_error(
         }
         if backend_name is not None:
             payload["backend"] = backend_name
+        triad_c.attach_triad_envelope(
+            payload,
+            check_type="cad_dfa",
+            input_sha256=triad_c.hash_canonical_json({"error_code": error_code, "error": msg}),
+            open_limitations=[msg],
+        )
         print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         print(f"{status} [{error_code}]: {msg}", file=sys.stderr)
@@ -2823,13 +3074,18 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--export-mass-props",
         action="store_true",
-        help="Export exact B-Rep volume, CoG, bbox & optional mass_kg JSON for ergonomics/SSOT",
+        help="Export exact B-Rep volume, CoG, bbox, overall dims & optional mass_kg JSON for ergonomics/SSOT",
+    )
+    p.add_argument(
+        "--export-cad-facts",
+        action="store_true",
+        help="Export full CAD B-Rep facts (overall dims, volumes, CoG, optional masses, pairwise min clearances)",
     )
     p.add_argument(
         "--densities-json",
         type=Path,
         default=None,
-        help="Optional JSON mapping part name/glob (or 'default') -> density in kg/m^3 for --export-mass-props",
+        help="Optional JSON mapping part name/glob (or 'default') -> density in kg/m^3 for --export-mass-props/--export-cad-facts",
     )
     p.add_argument("--backend", default="auto", choices=("auto", "freecad", "ocp"))
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
@@ -2846,19 +3102,42 @@ def main(argv: list[str] | None = None) -> int:
         except FileNotFoundError as exc:
             return _emit_error(ns.json, "MISSING_FILE", str(exc))
 
-    if ns.list_parts or ns.export_mass_props:
+    extract_modes = [
+        flag for flag, active in (
+            ("--list-parts", ns.list_parts),
+            ("--export-mass-props", ns.export_mass_props),
+            ("--export-cad-facts", ns.export_cad_facts),
+        )
+        if active
+    ]
+    if len(extract_modes) > 1:
+        return _emit_error(ns.json, "INVALID_ARGS", f"Mutually exclusive flags: {', '.join(extract_modes)}")
+    if extract_modes and ns.plan is not None:
+        return _emit_error(ns.json, "INVALID_ARGS", f"Cannot combine {extract_modes[0]} with --plan")
+    if not extract_modes and ns.densities_json is not None:
+        return _emit_error(ns.json, "INVALID_ARGS", "--densities-json applies only to --export-mass-props / --export-cad-facts")
+
+    if extract_modes:
         if ns.step is None:
-            return _emit_error(ns.json, "INVALID_ARGS", "--list-parts / --export-mass-props requires --step <assembly.step>")
+            return _emit_error(
+                ns.json, "INVALID_ARGS",
+                "--list-parts / --export-mass-props / --export-cad-facts requires --step <assembly.step>",
+            )
         if not ns.step.is_file():
             return _emit_error(ns.json, "MISSING_FILE", f"STEP file does not exist: {ns.step}")
         densities: dict[str, Any] | None = None
+        densities_sha: str | None = None
         if ns.densities_json is not None:
             try:
-                densities = _loads_exact(ns.densities_json.read_text(encoding="utf-8"))
+                dens_bytes = ns.densities_json.read_bytes()
+                densities_sha = hashlib.sha256(dens_bytes).hexdigest()
+                densities = _loads_exact(dens_bytes.decode("utf-8"))
                 if not isinstance(densities, dict):
                     raise ValueError("--densities-json must contain a JSON object mapping part/glob -> kg/m^3")
             except FileNotFoundError as exc:
                 return _emit_error(ns.json, "MISSING_FILE", str(exc))
+            except OSError as exc:
+                return _emit_error(ns.json, "IO_ERROR", str(exc))
             except (_JSONFormatError, ValueError) as exc:
                 return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
         backend = load_occt_backend(ns.backend)
@@ -2869,30 +3148,42 @@ def main(argv: list[str] | None = None) -> int:
                 status="INCONCLUSIVE",
             )
         try:
-            with _suppress_c_stdout(bool(ns.json or ns.export_mass_props)):
+            step_sha = hashlib.sha256(ns.step.read_bytes()).hexdigest()
+            with _suppress_c_stdout(bool(ns.json or ns.export_mass_props or ns.export_cad_facts)):
                 shapes = backend.load_step(ns.step)
-                payload = export_mass_properties(shapes, backend, densities_kg_m3=densities)
-            payload["step_sha256"] = hashlib.sha256(ns.step.read_bytes()).hexdigest()
+                if ns.export_cad_facts:
+                    payload = export_cad_facts(
+                        shapes, backend, densities_kg_m3=densities,
+                        step_sha256=step_sha, densities_sha256=densities_sha,
+                    )
+                else:
+                    payload = export_mass_properties(
+                        shapes, backend, densities_kg_m3=densities,
+                        step_sha256=step_sha, densities_sha256=densities_sha,
+                    )
         except OCCTKernelError as exc:
             return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
         except OSError as exc:
             return _emit_error(ns.json, "IO_ERROR", str(exc))
         except ValueError as exc:
             return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
-        if ns.json or ns.export_mass_props:
+        if ns.json or ns.export_mass_props or ns.export_cad_facts:
             print(json.dumps(payload, indent=2, allow_nan=False))
         else:
             print(f"PARTS ({payload['part_count']}, backend={payload['backend']}):")
             for pname, info in payload["parts"].items():
                 flag = " [DISCONNECTED!]" if info["disconnected"] else ""
                 print(
-                    f"  - {pname}: solids={info['solid_count']}, vol={info['volume_mm3']:.2f} mm^3, "
-                    f"cog={info['cog_mm']}{flag}"
+                    f"  - {pname}: solids={info['solid_count']}, dims={info['overall_dims_mm']} mm, "
+                    f"vol={info['volume_mm3']:.2f} mm^3, cog={info['cog_mm']}{flag}"
                 )
         return 0
 
     if ns.plan is None:
-        return _emit_error(ns.json, "INVALID_ARGS", "Provide --plan <assembly_plan.json|->, --list-parts, --export-mass-props, or --print-schema")
+        return _emit_error(
+            ns.json, "INVALID_ARGS",
+            "Provide --plan <assembly_plan.json|->, --list-parts, --export-mass-props, --export-cad-facts, or --print-schema",
+        )
 
     try:
         if ns.plan == "-":
@@ -2931,11 +3222,34 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     try:
+        step_sha = hashlib.sha256(ns.step.read_bytes()).hexdigest() if ns.step is not None else None
+        part_file_shas: dict[str, str] = {}
+        for pname, rel in sorted((plan.get("part_files") or {}).items()):
+            pf = (plan_dir / rel).resolve()
+            if pf.is_file():
+                part_file_shas[str(pname)] = hashlib.sha256(pf.read_bytes()).hexdigest()
+        has_part_files = bool(plan.get("part_files"))
+        geom_manifest: dict[str, Any] = {
+            "primary_step_sha256": step_sha,
+            "part_files_sha256": part_file_shas,
+        }
+        eff_cad_sha = triad_c.hash_canonical_json(geom_manifest) if has_part_files else step_sha
+        eff_in_sha = (
+            triad_c.hash_canonical_json({"plan_sha256": triad_c.hash_text(plan_text), "geometry_manifest": geom_manifest})
+            if has_part_files
+            else triad_c.hash_text(plan_text)
+        )
         with _suppress_c_stdout(bool(ns.json)):
             shapes = load_shapes_for_plan(ns.step, plan, plan_dir, backend)
-            payload = audit_assembly(shapes, plan, backend)
-        if ns.step is not None:
-            payload["step_sha256"] = hashlib.sha256(ns.step.read_bytes()).hexdigest()
+            payload = audit_assembly(
+                shapes,
+                plan,
+                backend,
+                step_sha256=step_sha,
+                cad_sha256=eff_cad_sha,
+                geometry_files_sha256=geom_manifest if has_part_files else None,
+                input_sha256=eff_in_sha,
+            )
     except OCCTKernelError as exc:
         return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
     except FileNotFoundError as exc:

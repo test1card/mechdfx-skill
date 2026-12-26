@@ -7,6 +7,14 @@
   "additionalProperties": false,
   "required": ["items"],
   "properties": {
+    "revision": { "type": ["string", "null"], "minLength": 1 },
+    "cad_sha256": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        { "type": "null" }
+      ]
+    },
+    "provenance": { "$ref": "#/$defs/provenance_map" },
     "operating_envelope": { "$ref": "#/$defs/operating_block" },
     "operating_modes": {
       "type": "array",
@@ -97,6 +105,7 @@
           "rated_survival": { "$ref": "#/$defs/rated_block" },
           "margin_required": { "$ref": "#/$defs/margin_map" },
           "warn_headroom": { "$ref": "#/$defs/margin_map" },
+          "provenance": { "$ref": "#/$defs/provenance_map" },
           "derating_factor": {
             "type": "object",
             "additionalProperties": false,
@@ -210,6 +219,19 @@
           "type": "number",
           "minimum": 0
         }
+      }
+    },
+    "provenance_map": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "enum": [
+          "measured_cad",
+          "extracted_drawing",
+          "catalog_datasheet",
+          "computed_solver",
+          "confirmed_engineer",
+          "agent_assumption"
+        ]
       }
     }
   }

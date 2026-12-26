@@ -9,8 +9,10 @@
   "properties": {
     "document_header": {
       "type": ["object", "null"],
+      "description": "Document identification metadata. Runtime validator enforces fail-closed equality if more than one of designation, doc_id, or document_id is supplied.",
       "additionalProperties": false,
       "properties": {
+        "designation": { "type": "string", "minLength": 1 },
         "doc_id": { "type": "string", "minLength": 1 },
         "document_id": { "type": "string", "minLength": 1 },
         "revision": { "type": "string", "minLength": 1 },
@@ -86,10 +88,11 @@
         "required": ["part_number", "qty"],
         "properties": {
           "part_number": { "type": "string", "minLength": 1 },
-          "qty": { "type": "number", "minimum": 0 },
+          "qty": { "type": "integer", "minimum": 1 },
           "mass_each_kg": { "type": ["number", "null"], "minimum": 0 },
           "material": { "type": ["string", "null"] },
-          "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+          "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+          "provenance": { "$ref": "#/$defs/provenance_map" }
         }
       }
     },
@@ -99,6 +102,70 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["part_number", "qty"],
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "cad_status": { "enum": ["bulk_consumable", "consumable", "reference"] }
+              },
+              "required": ["cad_status"]
+            },
+            "then": {
+              "properties": {
+                "qty": {
+                  "oneOf": [
+                    { "type": "number", "minimum": 0 },
+                    { "const": "AR" }
+                  ]
+                }
+              }
+            },
+            "else": {
+              "if": {
+                "properties": { "non_cad_consumable": { "const": true } },
+                "required": ["non_cad_consumable"]
+              },
+              "then": {
+                "properties": {
+                  "qty": {
+                    "oneOf": [
+                      { "type": "number", "minimum": 0 },
+                      { "const": "AR" }
+                    ]
+                  }
+                }
+              },
+              "else": {
+                "if": {
+                  "properties": { "cad_status": { "const": "unmodeled_discrete" } },
+                  "required": ["cad_status"]
+                },
+                "then": {
+                  "properties": {
+                    "qty": { "type": "integer", "minimum": 0 }
+                  }
+                },
+                "else": {
+                  "properties": {
+                    "qty": { "type": "integer", "minimum": 1 }
+                  }
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": { "qty": { "const": "AR" } },
+              "required": ["qty"]
+            },
+            "then": {
+              "anyOf": [
+                { "required": ["uom"], "properties": { "uom": { "type": "string", "minLength": 1 } } },
+                { "required": ["notes"], "properties": { "notes": { "type": "string", "minLength": 1 } } }
+              ]
+            }
+          }
+        ],
         "properties": {
           "part_number": { "type": "string", "minLength": 1 },
           "balloon": { "type": ["string", "number", "null"] },
@@ -127,11 +194,13 @@
           "standard_ref": { "type": ["string", "null"] },
           "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
           "torque_nm": { "type": ["number", "null"], "minimum": 0 },
-          "cad_status": { "enum": ["modeled", "unmodeled_discrete", "bulk_consumable"] },
+          "cad_status": { "enum": ["modeled", "unmodeled_discrete", "bulk_consumable", "consumable", "reference"] },
           "non_cad_consumable": { "type": "boolean" },
           "requires_designator": { "type": "boolean" },
           "fff_interchangeable": { "type": "boolean" },
-          "fff_rationale": { "type": ["string", "null"] }
+          "fff_rationale": { "type": ["string", "null"] },
+          "notes": { "type": ["string", "null"] },
+          "provenance": { "$ref": "#/$defs/provenance_map" }
         }
       }
     },
@@ -227,6 +296,22 @@
           "routed_length_m": { "type": "number", "minimum": 0 },
           "min_slack_factor": { "type": "number", "minimum": 1 }
         }
+      }
+    },
+    "provenance": { "$ref": "#/$defs/provenance_map" }
+  },
+  "$defs": {
+    "provenance_map": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "enum": [
+          "measured_cad",
+          "extracted_drawing",
+          "catalog_datasheet",
+          "computed_solver",
+          "confirmed_engineer",
+          "agent_assumption"
+        ]
       }
     }
   }

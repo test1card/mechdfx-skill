@@ -5,8 +5,20 @@
   "description": "Strict input contract for scripts/ergonomics_check.py (--input).",
   "type": "object",
   "additionalProperties": false,
-  "minProperties": 1,
+  "anyOf": [
+    { "required": ["handling"] },
+    { "required": ["cog_stability"] },
+    { "required": ["disassembly"] }
+  ],
   "properties": {
+    "revision": { "type": ["string", "null"], "minLength": 1 },
+    "cad_sha256": {
+      "oneOf": [
+        { "type": "string", "pattern": "^[0-9a-fA-F]{64}$" },
+        { "type": "null" }
+      ]
+    },
+    "provenance": { "$ref": "#/$defs/provenance_map" },
     "handling": {
       "type": "array",
       "items": {
@@ -59,7 +71,8 @@
           "max_single_lift_kg": { "type": "number", "exclusiveMinimum": 0 },
           "overhead_warn_limit_kg": { "type": "number", "exclusiveMinimum": 0 },
           "overhead_fail_limit_kg": { "type": "number", "exclusiveMinimum": 0 },
-          "third_hand_mass_limit_kg": { "type": "number", "minimum": 0 }
+          "third_hand_mass_limit_kg": { "type": "number", "minimum": 0 },
+          "provenance": { "$ref": "#/$defs/provenance_map" }
         }
       }
     },
@@ -91,6 +104,7 @@
         "min_tilt_angle_deg": { "type": "number", "minimum": 0, "exclusiveMaximum": 90 },
         "support_plane_z_mm": { "type": "number" },
         "warn_margin_fraction": { "type": "number", "minimum": 0, "maximum": 1 },
+        "provenance": { "$ref": "#/$defs/provenance_map" },
         "states": {
           "type": "array",
           "minItems": 1,
@@ -160,7 +174,8 @@
           "allow_single_jack": { "type": "boolean" },
           "aid_capacity_n": { "type": ["number", "null"] },
           "sealing_land_protected": { "type": ["boolean", "null"] },
-          "required_jack_sf": { "type": "number", "minimum": 1 }
+          "required_jack_sf": { "type": "number", "minimum": 1 },
+          "provenance": { "$ref": "#/$defs/provenance_map" }
         }
       }
     }
@@ -174,6 +189,19 @@
         "minItems": 2,
         "maxItems": 2,
         "items": { "type": "number" }
+      }
+    },
+    "provenance_map": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "enum": [
+          "measured_cad",
+          "extracted_drawing",
+          "catalog_datasheet",
+          "computed_solver",
+          "confirmed_engineer",
+          "agent_assumption"
+        ]
       }
     }
   }

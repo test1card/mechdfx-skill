@@ -6,6 +6,8 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "revision": { "type": ["string", "null"], "minLength": 1 },
+    "provenance": { "$ref": "#/$defs/provenance_map" },
     "vol_tol_mm3": { "type": "number", "exclusiveMinimum": 0 },
     "min_substep_mm": { "type": "number", "exclusiveMinimum": 0 },
     "kernel_tol_mm": { "type": "number", "minimum": 0 },
@@ -269,6 +271,19 @@
       "minItems": 3,
       "maxItems": 3,
       "items": { "type": "number" }
+    },
+    "provenance_map": {
+      "type": ["object", "null"],
+      "additionalProperties": {
+        "enum": [
+          "measured_cad",
+          "extracted_drawing",
+          "catalog_datasheet",
+          "computed_solver",
+          "confirmed_engineer",
+          "agent_assumption"
+        ]
+      }
     }
   }
 }

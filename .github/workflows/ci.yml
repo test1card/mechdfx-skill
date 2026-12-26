@@ -34,6 +34,7 @@ jobs:
           python scripts/cots_envelope_check.py
           python scripts/ssot_bom_check.py
           python scripts/cad_dfa_audit.py
+          python scripts/triad_contract.py
           python scripts/run_skill_evals.py
 
   test-cad-geometry:
@@ -50,9 +51,11 @@ jobs:
         run: python -m pip install --upgrade pip pytest pyyaml jsonschema build123d
 
       - name: Run live 3D OCCT geometry self-test and STEP fixture/adversarial tests (fail if skipped)
+        env:
+          MECHDFX_REQUIRE_OCCT: "1"
         run: |
           python scripts/cad_dfa_audit.py --step examples/flanged-housing-dfa/rev_b_fixed.step --plan examples/flanged-housing-dfa/assembly_plan.json --backend ocp
-          python -m pytest tests/test_scripts.py tests/test_examples.py -k "cad or step" -rs -v
+          python -m pytest tests/test_scripts.py tests/test_examples.py tests/test_triad_1_0.py -k "cad or step or flange or clearance" -rs -v
           python -c "import sys; sys.path.insert(0, 'scripts'); import cad_dfa_audit as c; assert c.load_occt_backend('ocp') is not None"
 
   hygiene:

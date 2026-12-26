@@ -15,7 +15,7 @@ compatibility: >-
   Python 3.10+ stdlib; optional FreeCAD Part or build123d/OCP for 3D STEP
   audits; runs offline.
 metadata:
-  version: "0.4.1"
+  version: "0.5.0"
 ---
 
 # Mechanical Design & DfX — practical engineering playbook
@@ -41,12 +41,13 @@ Static "0-collision in final state" checks and prose checklists routinely ship u
 
 1. **Deterministic geometric & tabular gates (code-checked, fail-closed):**
    Run bundled scripts with `--json` (`--print-schema` prints the `schemas/*.schema.json` contract; `--input -` / `--plan -` accept stdin). Only exit `0` (`PASS`) clears a gate (`1` = `INCONCLUSIVE`, `2` = `FAIL`, `3` = `WARN`, `64` = `USAGE_ERROR`):
-   - `scripts/cad_dfa_audit.py` — automatic `disconnected_solids` gate, static interference (`1e-6 mm³`), ordered single/group linear sweeps `T_i(s)` with `fnmatch` globs + Lipschitz/selective-fuse certification, 3D tool probes (`cylinder`, `stepped_cylinder`, `line_segment_cylinder`, `wrench_arc`, `full_revolution`), grounded support graph, `gap(z)`, and `--list-parts` / `--export-mass-props` (B-Rep volume & CoG).
+   - `scripts/cad_dfa_audit.py` — automatic `disconnected_solids` gate, static interference (`1e-6 mm³`), ordered single/group linear sweeps `T_i(s)` with `fnmatch` globs + Lipschitz/selective-fuse certification, 3D tool probes (`cylinder`, `stepped_cylinder`, `line_segment_cylinder`, `wrench_arc`, `full_revolution`), grounded support graph, `gap(z)`, and `--list-parts` / `--export-mass-props` / `--export-cad-facts` (B-Rep dims, volume, CoG & pairwise clearances).
    - `scripts/tolerance_bearing_check.py` — exact-rational bearing land & lug tear-out (`e/D`, AISC §J3.11), DIN 2197-1 blind/through taps (STI/key-locking inserts, stack bottoming, radial/fillet wall, venting), O-ring grooves (5 gland types, stretch/swell/extrusion), bolt torque (`ISO 261` presets, `ISO 6789-1` error, `T_prev`, `F_loss`, VDI 2230 von Mises, under-head bearing), `fastener-spring-stack` (`ISO 4762`, `DIN 2093`/`2092` disc/helical/leaf + radial overlap), and `pin-locating`.
    - `scripts/ergonomics_check.py` — mass/lift + rated WLL/sling-angle verification, overhead/inverted mass ceiling (`> 5 kg` WARN, `> 10 kg` FAIL without lift), quantitative guide engagement / withdrawal stroke / attached-tether slack, `component_library` CoG `10°` tilt stability, and symmetric jack-screw disassembly.
-   - `scripts/dfm_inspection_check.py` — `ISO 14253-1:2017` (`1.65·u_c`) vs conservative `U` guard banding (two-sided + one-sided USL/LSL) & `TUR`, pocket corner clearance & `L³/D⁴` deflection, sheet-metal bend/PEM rules, and `stock-allowance` cleanup checks.
+   - `scripts/dfm_inspection_check.py` — `ISO 14253-1:2017` (`1.65·u_c`) vs conservative `U` guard banding (two-sided + one-sided USL/LSL) & `TUR`, pocket corner clearance & `L³/D⁴` deflection, sheet-metal bend/PEM rules, and `stock-allowance` cleanup checks (incl. 3D CAD envelope/facts verification).
    - `scripts/cots_envelope_check.py` — multi-mode `operating_modes` (`rated` active vs `rated_survival` passive), asymmetric margins/warn headroom, mandatory `part_number` & `source_type`, `self_attested -> WARN (exit 3)` default unless `--allow-self-attested`, SHA-256 `evidence_file` + `evidence_quote` verification, `derating_curve`, and tabular `IEC 60204-1` `safety_interlocks`.
-   - `scripts/ssot_bom_check.py` — anti-tautology 1:1 SSOT reconciliation (`--bom-csv`, `extract_checks`, `upstream_step_sha256_path`, `cad_mass_props_sync`, non-empty `assembly_drawings`, fail-closed non-initial revision `--baseline` guard), `parent_assembly` hierarchy, `mass_ledger`, designator ranges + `external_support` scope, `port_connections`/`routed_lengths`, and pluggable `--standards-registry`.
+   - `scripts/ssot_bom_check.py` — anti-tautology 1:1 SSOT reconciliation (`designation`/`doc_id`/`document_id`, `--bom-csv`, `extract_checks`, `upstream_step_sha256_path`, `cad_mass_props_sync`, non-empty `assembly_drawings`, fail-closed non-initial revision `--baseline` guard), `parent_assembly` hierarchy, `mass_ledger`, designator ranges + `external_support` scope, `port_connections`/`routed_lengths`, and pluggable `--standards-registry`.
+   - `scripts/triad_contract.py` — shared `triad_envelope.v1` + parameter `provenance` gate (`agent_assumption` blocks release `PASS`), VCRM ↔ Charter `triad_requirement.v1` export/validation, and `working_clearance_cad.v1` witness export from STEP/OCCT or verified CAD reports.
    - `scripts/run_skill_evals.py` — validates `evals/prompts.json` and `evals/trigger_prompts.json`, emits prompts, and runs stdlib offline paired scoring (`--score`, `--compare`, `--score-triggers`).
 2. **Human & shop-floor engineering gates (explicitly escalated — never auto-closed by an agent):**
    - **Load, safety & regulatory basis:** governing load cases, safety factors, Hertzian/non-conforming contact checks (`FEMis`), hazard-specific risk assessment, and applicable codes.

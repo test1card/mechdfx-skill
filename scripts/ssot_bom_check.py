@@ -47,6 +47,11 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import triad_contract as tc  # noqa: E402
+
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "ssot_bom"
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "ssot_package.schema.json"
@@ -61,7 +66,8 @@ VERIFICATION_BOUNDARY = (
 )
 EXIT_CODES = {"PASS": 0, "INCONCLUSIVE": 1, "FAIL": 2, "REJECT": 2, "WARN": 3, "MARGINAL": 3, "USAGE_ERROR": 64}
 SEVERITY_ORDER = {"PASS": 0, "WARN": 1, "MARGINAL": 1, "INCONCLUSIVE": 2, "FAIL": 3, "REJECT": 3}
-CAD_STATUSES = {"modeled", "unmodeled_discrete", "bulk_consumable"}
+CAD_STATUSES = {"modeled", "unmodeled_discrete", "bulk_consumable", "consumable", "reference"}
+CONSUMABLE_OR_REF_STATUSES = {"bulk_consumable", "consumable", "reference"}
 DEFINITION_TYPES = {"detail_drawing", "inline_bom_dimensions", "assembly_drawing", "cots_or_standard"}
 DESIGNATOR_SCOPES = {"product", "external_support"}
 INITIAL_REVISIONS = {"0", "1", "A", "0.0", "0.1", "REV0", "REV1", "REVA", "REV 0", "REV 1", "REV A", "INITIAL", "DRAFT", "WIP"}
@@ -131,6 +137,12 @@ def _to_fraction(val: object, name: str) -> Fraction:
 def _to_nonneg_int(val: object, name: str) -> int:
     if _is_bool_like(val) or not isinstance(val, int) or val < 0:
         raise ValueError(f"{name} must be a non-negative integer")
+    return val
+
+
+def _to_pos_int(val: object, name: str) -> int:
+    if _is_bool_like(val) or not isinstance(val, int) or val < 1:
+        raise ValueError(f"{name} must be a positive integer >= 1")
     return val
 
 
@@ -214,8 +226,11 @@ def _resolve_cad_status(row: dict[str, Any], label: str) -> str:
     if has_legacy:
         legacy = _require_bool(row["non_cad_consumable"], f"{label}.non_cad_consumable")
         if has_status:
-            if legacy and status == "modeled":
-                raise ValueError(f"{label}: conflicting cad_status='modeled' and non_cad_consumable=true")
+            if legacy and status not in ("bulk_consumable", "consumable"):
+                raise ValueError(
+                    f"{label}: conflicting cad_status={status!r} and non_cad_consumable=true "
+                    "(legacy non_cad_consumable=true applies only to 'bulk_consumable' or 'consumable')"
+                )
             if (not legacy) and status != "modeled":
                 raise ValueError(f"{label}: conflicting cad_status={status!r} and non_cad_consumable=false")
         elif legacy:
@@ -223,22 +238,41 @@ def _resolve_cad_status(row: dict[str, Any], label: str) -> str:
     return status
 
 
-def _parse_bom_qty(raw_qty: Any, cad_status: str, uom: Any, label: str) -> tuple[str | Fraction, bool]:
+def _parse_bom_qty(
+    raw_qty: Any,
+    cad_status: str,
+    uom: Any,
+    label: str,
+    *,
+    notes: Any = None,
+) -> tuple[str | Fraction, bool, str, int | None, str | None]:
     if isinstance(raw_qty, str):
         if raw_qty == "AR":
-            if cad_status != "bulk_consumable":
-                raise ValueError(f"{label}.qty='AR' is allowed only for cad_status='bulk_consumable'")
-            return "AR", True
+            if cad_status not in CONSUMABLE_OR_REF_STATUSES:
+                raise ValueError(
+                    f"{label}.qty='AR' is allowed only for cad_status in {sorted(CONSUMABLE_OR_REF_STATUSES)}"
+                )
+            has_uom = isinstance(uom, str) and bool(uom.strip())
+            has_notes = isinstance(notes, str) and bool(notes.strip())
+            if not (has_uom or has_notes):
+                raise ValueError(
+                    f"{label}: qty='AR' requires non-empty 'uom' or explicit mass/justification in 'notes'"
+                )
+            ar_just = "uom+notes" if (has_uom and has_notes) else ("uom" if has_uom else "notes")
+            return "AR", True, "as_required", None, ar_just
         raise ValueError(f"{label}.qty string must be exact 'AR', got {raw_qty!r}")
-    if cad_status == "bulk_consumable":
+    if cad_status in CONSUMABLE_OR_REF_STATUSES:
         q_frac = _to_fraction(raw_qty, f"{label}.qty")
         if q_frac < 0:
             raise ValueError(f"{label}.qty must be >= 0")
         if q_frac.denominator != 1:
             if not isinstance(uom, str) or not uom.strip():
-                raise ValueError(f"{label}: non-integer bulk_consumable qty requires non-empty 'uom'")
-        return q_frac, False
-    return Fraction(_to_nonneg_int(raw_qty, f"{label}.qty")), False
+                raise ValueError(f"{label}: non-integer {cad_status} qty requires non-empty 'uom'")
+            return q_frac, False, "continuous_milli", int(round(q_frac * 1000)), None
+        return q_frac, False, "discrete", None, None
+    if cad_status == "modeled":
+        return Fraction(_to_pos_int(raw_qty, f"{label}.qty")), False, "discrete", None, None
+    return Fraction(_to_nonneg_int(raw_qty, f"{label}.qty")), False, "discrete", None, None
 
 
 def _parse_drawing_qty(raw_qty: Any, label: str) -> tuple[str | Fraction, bool]:
@@ -269,7 +303,7 @@ def _index_unique(rows: list[dict[str, Any]], key: str, label: str, diffs: list[
 
 
 DOCUMENT_HEADER_KEYS = frozenset({
-    "doc_id", "document_id", "revision", "date_of_issue", "owner",
+    "designation", "doc_id", "document_id", "revision", "date_of_issue", "owner",
     "lifecycle_state", "designation_standard", "eco_id", "title", "sheet",
 })
 LENGTH_UOM_TO_M: dict[str, Fraction] = {
@@ -296,17 +330,20 @@ def _validate_document_header(hdr: Any) -> dict[str, str] | None:
         if not isinstance(v, str) or not v.strip():
             raise ValueError(f"document_header.{k} must be a non-empty string")
         out[k] = v.strip()
-    if "doc_id" in out and "document_id" in out and out["doc_id"] != out["document_id"]:
-        raise ValueError(
-            f"document_header: conflicting doc_id ({out['doc_id']!r}) and document_id ({out['document_id']!r})"
-        )
+    id_fields = [(k, out[k]) for k in ("designation", "doc_id", "document_id") if k in out]
+    for i in range(len(id_fields)):
+        for j in range(i + 1, len(id_fields)):
+            k1, v1 = id_fields[i]
+            k2, v2 = id_fields[j]
+            if v1 != v2:
+                raise ValueError(f"document_header: conflicting {k1} ({v1!r}) and {k2} ({v2!r})")
     return out
 
 
 def _header_doc_id(hdr: dict[str, str] | None) -> str | None:
     if not hdr:
         return None
-    return hdr.get("doc_id") or hdr.get("document_id")
+    return hdr.get("designation") or hdr.get("doc_id") or hdr.get("document_id")
 
 
 def _parse_csv_decimal(raw_str: str, csv_path: Path, row_num: int, col_name: str) -> Fraction:
@@ -477,6 +514,7 @@ def check_ssot_consistency(
     initial_release: bool = False,
     bom_csv_path: Path | None = None,
     standards_registry: dict[str, Any] | None = None,
+    input_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile CAD, BOM, drawings, schematics, torques, ledger, ports, native sources & ECO baseline."""
     if not isinstance(spec, dict):
@@ -490,10 +528,13 @@ def check_ssot_consistency(
         "cad_parts", "bom_items", "drawing_callouts", "schematic_designators",
         "bom_designators", "assembly_torques", "declared_total_mass_kg",
         "mass_ledger", "port_connections", "routed_lengths",
+        "provenance",
     }
     _validate_allowed_keys(spec, allowed_top, "ssot_package")
 
     doc_header = _validate_document_header(spec.get("document_header"))
+    top_prov = tc.validate_provenance_map(spec.get("provenance"), "ssot_package.provenance")
+    assumed_params: list[str] = tc.find_agent_assumptions(top_prov)
     mass_rel_tol = _to_fraction(spec.get("mass_rel_tol", Fraction(1, 100)), "mass_rel_tol")
     mass_abs_tol = _to_fraction(spec.get("mass_abs_tol_kg", Fraction(2, 10000)), "mass_abs_tol_kg")
     default_rollup_rel = min(mass_rel_tol, Fraction(5, 1000))
@@ -512,11 +553,14 @@ def check_ssot_consistency(
     if not cad_rows and not bom_rows:
         raise ValueError("'cad_parts' and 'bom_items' cannot both be empty")
 
-    allowed_cad_keys = {"part_number", "qty", "mass_each_kg", "material", "length_mm"}
+    allowed_cad_keys = {"part_number", "qty", "mass_each_kg", "material", "length_mm", "provenance"}
     for ci, row in enumerate(cad_rows):
         if not isinstance(row, dict):
             raise ValueError(f"cad_parts[{ci}] must be an object")
         _validate_allowed_keys(row, allowed_cad_keys, f"cad_parts[{ci}]")
+        if row.get("provenance") is not None:
+            cp = tc.validate_provenance_map(row["provenance"], f"cad_parts[{ci}].provenance")
+            assumed_params.extend(tc.find_agent_assumptions(cp, prefix=f"cad_parts[{row.get('part_number', ci)}]"))
 
     allowed_bom_keys = {
         "part_number", "balloon", "drawing_id", "parent_assembly",
@@ -524,12 +568,15 @@ def check_ssot_consistency(
         "qty", "uom", "mass_each_kg", "material", "material_family", "governing_size_mm",
         "standard_ref", "length_mm", "torque_nm",
         "cad_status", "non_cad_consumable", "requires_designator",
-        "fff_interchangeable", "fff_rationale",
+        "fff_interchangeable", "fff_rationale", "notes", "provenance",
     }
     for bi, row in enumerate(bom_rows):
         if not isinstance(row, dict):
             raise ValueError(f"bom_items[{bi}] must be an object")
         _validate_allowed_keys(row, allowed_bom_keys, f"bom_items[{bi}]")
+        if row.get("provenance") is not None:
+            bp = tc.validate_provenance_map(row["provenance"], f"bom_items[{bi}].provenance")
+            assumed_params.extend(tc.find_agent_assumptions(bp, prefix=f"bom_items[{row.get('part_number', bi)}]"))
 
     diffs: dict[str, list[str]] = {
         "duplicates": [],
@@ -564,7 +611,7 @@ def check_ssot_consistency(
     bom_meta: dict[str, dict[str, Any]] = {}
 
     for pn, c_row in sorted(cad_by_pn.items()):
-        c_qty = _to_nonneg_int(c_row["qty"], f"cad_parts[{pn}].qty")
+        c_qty = _to_pos_int(c_row["qty"], f"cad_parts[{pn}].qty")
         if c_row.get("mass_each_kg") is not None:
             cm = _to_fraction(c_row["mass_each_kg"], f"cad_parts[{pn}].mass_each_kg")
             if cm < 0:
@@ -577,14 +624,24 @@ def check_ssot_consistency(
 
     parent_links: dict[str, str] = {}
     children_of: dict[str, list[str]] = {}
-    top_doc_id = doc_header.get("doc_id") if doc_header else None
+    top_doc_id = _header_doc_id(doc_header)
+    bom_qty_classification: dict[str, dict[str, Any]] = {}
 
     for pn, b_row in sorted(bom_by_pn.items()):
         status = _resolve_cad_status(b_row, f"bom_items[{pn}]")
         uom = b_row.get("uom")
         if uom is not None and (not isinstance(uom, str) or not uom.strip()):
             raise ValueError(f"bom_items[{pn}].uom must be a non-empty string when provided")
-        b_qty_val, is_ar = _parse_bom_qty(b_row["qty"], status, uom, f"bom_items[{pn}]")
+        notes_val = b_row.get("notes")
+        if notes_val is not None and not isinstance(notes_val, str):
+            raise ValueError(f"bom_items[{pn}].notes must be a string or null")
+        b_qty_val, is_ar, qty_kind, qty_milli, ar_just = _parse_bom_qty(
+            b_row["qty"],
+            status,
+            uom,
+            f"bom_items[{pn}]",
+            notes=notes_val,
+        )
         req_des = _require_bool(b_row.get("requires_designator", False), f"bom_items[{pn}].requires_designator")
         if "fff_interchangeable" in b_row:
             _require_bool(b_row["fff_interchangeable"], f"bom_items[{pn}].fff_interchangeable")
@@ -616,8 +673,32 @@ def check_ssot_consistency(
 
         bom_meta[pn] = {
             "cad_status": status, "qty": b_qty_val, "is_ar": is_ar,
+            "qty_kind": qty_kind, "qty_milli": qty_milli,
             "uom": uom, "requires_designator": req_des, "definition_type": def_type,
         }
+        qty_export: str | int | float = (
+            "AR" if is_ar else (int(b_qty_val) if isinstance(b_qty_val, Fraction) and b_qty_val.denominator == 1 else float(b_qty_val))
+        )
+        cls_rec: dict[str, Any] = {
+            "cad_status": status,
+            "qty_kind": qty_kind,
+            "qty": qty_export,
+            "qty_exact": "AR" if is_ar else str(b_row["qty"]),
+            "qty_milli": qty_milli,
+            "uom": uom.strip() if isinstance(uom, str) else None,
+            "notes": notes_val.strip() if isinstance(notes_val, str) and notes_val.strip() else None,
+        }
+        if ar_just is not None:
+            cls_rec["ar_justification"] = ar_just
+        if b_row.get("mass_each_kg") is not None:
+            cls_rec["mass_each_kg"] = float(_to_fraction(b_row["mass_each_kg"], f"bom_items[{pn}].mass_each_kg"))
+        if qty_kind == "continuous_milli" and isinstance(b_qty_val, Fraction):
+            cls_rec["qty_milli_rounded"] = (b_qty_val * 1000).denominator != 1
+            if b_qty_val > 0 and qty_milli == 0:
+                inconclusive_reasons.append(
+                    f"Part '{pn}' positive fractional qty ({b_row['qty']}) rounds to 0 milli; use finer uom."
+                )
+        bom_qty_classification[pn] = cls_rec
 
         if is_ar:
             unquantified_ar_items.append(pn)
@@ -625,6 +706,10 @@ def check_ssot_consistency(
                 bm = _to_fraction(b_row["mass_each_kg"], f"bom_items[{pn}].mass_each_kg")
                 if bm < 0:
                     raise ValueError(f"bom_items[{pn}].mass_each_kg must be >= 0")
+                if bm > 0 and (spec.get("declared_total_mass_kg") is not None or spec.get("mass_ledger") is not None):
+                    inconclusive_reasons.append(
+                        f"Unquantified AR item '{pn}' specifies mass_each_kg={float(bm):g} kg excluded from numeric mass rollup."
+                    )
         elif b_row.get("mass_each_kg") is not None:
             bm = _to_fraction(b_row["mass_each_kg"], f"bom_items[{pn}].mass_each_kg")
             if bm < 0:
@@ -635,7 +720,7 @@ def check_ssot_consistency(
                 bom_modeled_mass += m_contrib
             elif status == "unmodeled_discrete":
                 bom_unmodeled_mass += m_contrib
-            else:
+            elif status in ("bulk_consumable", "consumable"):
                 bom_consumable_mass += m_contrib
         else:
             if status in ("modeled", "unmodeled_discrete"):
@@ -655,7 +740,7 @@ def check_ssot_consistency(
             continue
 
         c_row = cad_by_pn[pn]
-        c_qty = _to_nonneg_int(c_row["qty"], f"cad_parts[{pn}].qty")
+        c_qty = _to_pos_int(c_row["qty"], f"cad_parts[{pn}].qty")
         if Fraction(c_qty) != b_qty_val:
             diffs["cad_vs_bom"].append(f"Qty mismatch for '{pn}': CAD={c_qty} vs BOM={b_row['qty']}.")
 
@@ -1172,6 +1257,25 @@ def check_ssot_consistency(
         _validate_allowed_keys(baseline, allowed_top, "baseline")
         if baseline.get("cad_parts") is not None and not isinstance(baseline["cad_parts"], list):
             raise ValueError("baseline.cad_parts must be a list")
+        # P0-07: validate baseline provenance (agent_assumption in baseline MUST block clean PASS!)
+        if baseline.get("provenance") is not None:
+            b_top_p = tc.validate_provenance_map(baseline["provenance"], "baseline.provenance")
+            assumed_params.extend(tc.find_agent_assumptions(b_top_p, prefix="baseline"))
+        for bci, bcrow in enumerate(baseline.get("cad_parts") or []):
+            if not isinstance(bcrow, dict):
+                raise ValueError(f"baseline.cad_parts[{bci}] must be an object")
+            _to_pos_int(bcrow.get("qty"), f"baseline.cad_parts[{bci}].qty")
+            if bcrow.get("provenance") is not None:
+                bcp = tc.validate_provenance_map(bcrow["provenance"], f"baseline.cad_parts[{bci}].provenance")
+                assumed_params.extend(tc.find_agent_assumptions(bcp, prefix=f"baseline.cad_parts[{bcrow.get('part_number', bci)}]"))
+        for bbi, bbrow in enumerate(baseline["bom_items"]):
+            if not isinstance(bbrow, dict):
+                raise ValueError(f"baseline.bom_items[{bbi}] must be an object")
+            b_st = _resolve_cad_status(bbrow, f"baseline.bom_items[{bbi}]")
+            _parse_bom_qty(bbrow.get("qty"), b_st, bbrow.get("uom"), f"baseline.bom_items[{bbi}]", notes=bbrow.get("notes"))
+            if bbrow.get("provenance") is not None:
+                bbp = tc.validate_provenance_map(bbrow["provenance"], f"baseline.bom_items[{bbi}].provenance")
+                assumed_params.extend(tc.find_agent_assumptions(bbp, prefix=f"baseline.bom_items[{bbrow.get('part_number', bbi)}]"))
         checked_sections.append("fff_baseline_delta")
         base_header = _validate_document_header(baseline.get("document_header"))
         cur_doc = _header_doc_id(doc_header)
@@ -1460,6 +1564,16 @@ def check_ssot_consistency(
                                 f"CAD mass drift ({role}): STEP export total_mass_kg={float(mp_mass):.6g} kg "
                                 f"vs cad_parts={float(cad_total_mass):.6g} kg."
                             )
+                    # P0-07: propagate any agent_assumption density/mass provenance from synced CAD mass-props export!
+                    if isinstance(obj.get("assumed_parameters"), list):
+                        for ap in obj["assumed_parameters"]:
+                            if isinstance(ap, str) and ap.strip():
+                                assumed_params.append(f"{role}.{ap.strip()}")
+                    if isinstance(obj.get("parts"), dict):
+                        for mp_pn, mp_info in sorted(obj["parts"].items()):
+                            if isinstance(mp_info, dict) and isinstance(mp_info.get("provenance"), dict):
+                                mp_prov = tc.validate_provenance_map(mp_info["provenance"], f"{role}.parts[{mp_pn}].provenance")
+                                assumed_params.extend(tc.find_agent_assumptions(mp_prov, prefix=f"{role}.parts[{mp_pn}]"))
 
             for ci, chk in enumerate(info.get("extract_checks") or []):
                 if "native_sources" not in checked_sections:
@@ -1515,6 +1629,11 @@ def check_ssot_consistency(
             bom_csv_path, bom_by_pn, bom_meta, mass_abs_tol, mass_rel_tol, diffs["native_sources"]
         )
 
+    assumed_params = tc.dedupe_strings(assumed_params)
+    assumption_lims = tc.assumption_limitations(assumed_params)
+    if assumption_lims:
+        inconclusive_reasons.extend(assumption_lims)
+
     total_diffs = sum(len(v) for v in diffs.values())
     if total_diffs > 0:
         status = "FAIL"
@@ -1522,6 +1641,11 @@ def check_ssot_consistency(
         status = "INCONCLUSIVE"
     else:
         status = "PASS"
+
+    open_limitations = tc.dedupe_strings(list(inconclusive_reasons))
+    in_sha = input_sha256 or tc.hash_canonical_json(spec)
+    cad_sha = verified_shas.get("cad_step")
+    revision_val = doc_header.get("revision") if doc_header else None
 
     out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -1535,21 +1659,35 @@ def check_ssot_consistency(
         "checked_sections": checked_sections,
         "unchecked_sections": unchecked_sections,
         "inconclusive_reasons": inconclusive_reasons,
+        "open_limitations": open_limitations,
         "verified_source_artifacts": verified_artifacts,
         "cad_total_mass_kg": float(cad_total_mass) if cad_has_all_masses else None,
         "bom_total_mass_kg": float(bom_total_mass) if bom_has_all_required_masses else None,
         "bom_modeled_mass_kg": float(bom_modeled_mass) if bom_has_all_required_masses else None,
         "bom_unmodeled_discrete_mass_kg": float(bom_unmodeled_mass) if bom_has_all_required_masses else None,
         "bom_consumable_mass_kg": float(bom_consumable_mass),
+        "bom_qty_classification": bom_qty_classification,
         "unquantified_ar_items": sorted(unquantified_ar_items),
         "fff_interchangeability_signoffs": fff_signoffs,
         "discrepancies": diffs,
     }
+    if assumed_params:
+        out["assumed_parameters"] = assumed_params
     if mass_ledger_out is not None:
         out["mass_ledger"] = mass_ledger_out
     if native_checks_out:
         out["native_source_checks"] = native_checks_out
-    return out
+    return tc.attach_triad_envelope(
+        out,
+        check_type="ssot_bom",
+        input_sha256=in_sha,
+        cad_sha256=cad_sha,
+        revision=revision_val,
+        modes_checked=[],
+        checked_items=checked_sections,
+        skipped_checks=unchecked_sections,
+        open_limitations=open_limitations,
+    )
 
 
 def _self_test() -> int:
@@ -1610,13 +1748,20 @@ def _self_test() -> int:
 
 def _emit_error(as_json: bool, error_code: str, msg: str, status: str = "USAGE_ERROR") -> int:
     if as_json:
-        print(json.dumps({
+        payload: dict[str, Any] = {
             "schema_version": SCHEMA_VERSION,
             "check": CHECK_NAME,
             "status": status,
             "error_code": error_code,
             "error": msg,
-        }, indent=2, allow_nan=False))
+        }
+        tc.attach_triad_envelope(
+            payload,
+            check_type="ssot_bom",
+            input_sha256=tc.hash_canonical_json({"error_code": error_code, "error": msg}),
+            open_limitations=[msg],
+        )
+        print(json.dumps(payload, indent=2, allow_nan=False))
     else:
         print(f"ERROR [{error_code}]: {msg}", file=sys.stderr)
     return EXIT_CODES[status]
@@ -1684,6 +1829,7 @@ def main(argv: list[str] | None = None) -> int:
             initial_release=bool(ns.initial_release),
             bom_csv_path=ns.bom_csv,
             standards_registry=reg_raw,
+            input_sha256=tc.hash_text(text),
         )
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))
@@ -1691,7 +1837,7 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(ns.json, "IO_ERROR", str(exc))
     except _JSONFormatError as exc:
         return _emit_error(ns.json, "INVALID_JSON", str(exc))
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
         return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
 
     if ns.json:

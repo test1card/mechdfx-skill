@@ -1,7 +1,7 @@
 {
-  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 6 Draft 2020-12 input schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
+  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 8 Draft 2020-12 input/exchange schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
   "name": "mechdfx",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "skill": "SKILL.md",
   "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
   "governance": {
@@ -17,7 +17,9 @@
     "schemas/dfm_inspection.schema.json",
     "schemas/ergonomics.schema.json",
     "schemas/ssot_package.schema.json",
-    "schemas/tolerance_batch.schema.json"
+    "schemas/tolerance_batch.schema.json",
+    "schemas/triad_requirement.schema.json",
+    "schemas/working_clearance_cad.schema.json"
   ],
   "scripts": [
     {
@@ -47,6 +49,10 @@
     {
       "file": "scripts/tolerance_bearing_check.py",
       "summary": "Exact-rational bearing land & lug tear-out (e/D, AISC 360-22 J3.11), DIN 2197-1 blind/through taps (STI/key-locking inserts, stack bottoming, radial/fillet wall, venting), O-ring grooves (5 gland types, stretch/swell/extrusion), bolt torque (ISO 261 presets, ISO 6789-1 error, T_prev, F_loss, VDI 2230 von Mises, under-head bearing), fastener-spring-stack (ISO 4762, DIN 2093/2092, helical, leaf, radial overlap), pin-locating, and --print-schema."
+    },
+    {
+      "file": "scripts/triad_contract.py",
+      "summary": "Shared Triad 1.0 contract helpers (triad_envelope.v1, canonical provenance gate blocking agent_assumption), VCRM <-> Charter triad_requirement.v1 validator/exporter, working_clearance_cad.v1 witness builder (from STEP/OCCT, cad_dfa_audit reports, or cad_facts), and --print-schema."
     }
   ],
   "evals": {
