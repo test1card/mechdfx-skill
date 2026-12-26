@@ -2781,24 +2781,40 @@ def audit_assembly(
         global_min_gap = float("inf")
         global_min_info: dict[str, Any] | None = None
         has_collision = False
+        pair_min_gaps: dict[str, float] = {}
+        pair_collisions: dict[str, bool] = {}
+
+        def _record_pair(a_name: str, b_name: str, d_mm: float, is_coll: bool) -> None:
+            pk = f"{a_name}||{b_name}" if a_name < b_name else f"{b_name}||{a_name}"
+            if is_coll:
+                pair_collisions[pk] = True
+                pair_min_gaps[pk] = 0.0
+            else:
+                pair_collisions.setdefault(pk, False)
+                prev = pair_min_gaps.get(pk)
+                if prev is None or d_mm < prev:
+                    pair_min_gaps[pk] = d_mm
 
         for na, sa in win_a:
             for nb, sb in win_b:
                 ov = backend.common_volume(sa, sb)
                 if ov > vol_tol:
-                    has_collision = True
-                    global_min_gap = 0.0
-                    global_min_info = {
-                        "z_range_mm": [z_min, z_max],
-                        "gap_mm": 0.0,
-                        "collision": True,
-                        "closest_pair": [na, nb],
-                        "closest_points_mm": None,
-                        "source": "full_window_3d",
-                    }
-                    break
+                    _record_pair(na, nb, 0.0, True)
+                    if not has_collision:
+                        has_collision = True
+                        global_min_gap = 0.0
+                        global_min_info = {
+                            "z_range_mm": [z_min, z_max],
+                            "gap_mm": 0.0,
+                            "collision": True,
+                            "closest_pair": [na, nb],
+                            "closest_points_mm": None,
+                            "source": "full_window_3d",
+                        }
+                    continue
                 d_val, p1, p2 = backend.min_distance(sa, sb)
-                if d_val < global_min_gap:
+                _record_pair(na, nb, d_val, False)
+                if not has_collision and d_val < global_min_gap:
                     global_min_gap = d_val
                     global_min_info = {
                         "z_range_mm": [z_min, z_max],
@@ -2808,8 +2824,6 @@ def audit_assembly(
                         "closest_points_mm": [list(p1), list(p2)],
                         "source": "full_window_3d",
                     }
-            if has_collision:
-                break
 
         stations_out = []
         n_st = max(1, int(math.ceil((z_max - z_min) / step_z)))
@@ -2831,18 +2845,20 @@ def audit_assembly(
                     for nb, sb in slabs_b:
                         ov = backend.common_volume(sa, sb)
                         if ov > vol_tol:
-                            st_min = 0.0
-                            st_pair = [na, nb]
-                            st_coll = True
+                            _record_pair(na, nb, 0.0, True)
+                            if not st_coll:
+                                st_min = 0.0
+                                st_pair = [na, nb]
+                                st_pts = None
+                                st_coll = True
                             has_collision = True
-                            break
+                            continue
                         d_val, p1, p2 = backend.min_distance(sa, sb)
-                        if d_val < st_min:
+                        _record_pair(na, nb, d_val, False)
+                        if not st_coll and d_val < st_min:
                             st_min = d_val
                             st_pair = [na, nb]
                             st_pts = [list(p1), list(p2)]
-                    if st_coll:
-                        break
                 rec = {
                     "z_range_mm": [z_cur, z_next],
                     "gap_mm": st_min,
@@ -2888,8 +2904,11 @@ def audit_assembly(
             "min_required_gap_mm": req_gap,
             "kernel_tol_mm": kernel_tol,
             "worst_station": global_min_info,
+            "station_count": len(stations_out),
             "stations_evaluated": len(stations_out),
             "stations": stations_out,
+            "pair_min_gaps_mm": {k: pair_min_gaps[k] for k in sorted(pair_min_gaps)},
+            "pair_collisions": {k: pair_collisions[k] for k in sorted(pair_collisions)},
             "reason": p_reason,
         })
 

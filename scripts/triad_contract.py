@@ -1112,6 +1112,61 @@ def _validate_closest_pair_membership(
     return p0, p1
 
 
+def _strict_opt_bool(val: Any, context: str, *, default: bool = False) -> bool:
+    if val is None:
+        return default
+    if not isinstance(val, bool):
+        raise ValueError(f"{context} must be a JSON boolean, got {val!r}")
+    return val
+
+
+def _parse_pair_map_key(raw_key: Any, context: str) -> tuple[str, str]:
+    if not isinstance(raw_key, str) or "||" not in raw_key:
+        raise ValueError(f"{context}: pair key must be 'partA||partB', got {raw_key!r}")
+    parts = raw_key.split("||")
+    if len(parts) != 2:
+        raise ValueError(f"{context}: pair key must contain exactly two parts separated by '||', got {raw_key!r}")
+    p0, p1 = parts[0], parts[1]
+    if (
+        not p0.strip() or p0 != p0.strip() or "*" in p0 or "?" in p0
+        or not p1.strip() or p1 != p1.strip() or "*" in p1 or "?" in p1
+        or p0 == p1
+    ):
+        raise ValueError(f"{context}: invalid pair key {raw_key!r}")
+    return p0, p1
+
+
+def _collect_node_provenance_assumptions(
+    node: dict[str, Any],
+    context: str,
+    *,
+    gap_keys: tuple[str, ...] = ("gap_mm", "min_gap_mm", "g_cad_min_um"),
+) -> tuple[list[str], str | None]:
+    """Extract all agent_assumption entries (provenance + assumed_parameters) and any explicit gap provenance."""
+    assumptions: list[str] = []
+    explicit_prov: str | None = None
+    raw_prov = node.get("provenance")
+    if raw_prov is not None:
+        if isinstance(raw_prov, str):
+            pv = validate_provenance_value(raw_prov, f"{context}.provenance")
+            explicit_prov = pv
+            if pv == "agent_assumption":
+                assumptions.append(f"{context}.provenance")
+        else:
+            pm = validate_provenance_map(raw_prov, f"{context}.provenance")
+            assumptions.extend(find_agent_assumptions(pm, prefix=context))
+            for gk in gap_keys:
+                if gk in pm:
+                    explicit_prov = pm[gk]
+                    break
+    raw_assumed = node.get("assumed_parameters")
+    if raw_assumed is not None:
+        if not isinstance(raw_assumed, list) or not all(isinstance(x, str) and x.strip() for x in raw_assumed):
+            raise ValueError(f"{context}.assumed_parameters must be a list of non-empty strings")
+        assumptions.extend([f"{context}.{x.strip()}" for x in raw_assumed])
+    return assumptions, explicit_prov
+
+
 def _extract_gap_from_cad_report(
     report_path: Path,
     profile_id: str,
@@ -1165,6 +1220,8 @@ def _extract_gap_from_cad_report(
     if raw_gap is None:
         raise ValueError(f"Clearance profile {profile_id!r} has null min_gap_mm")
     gap_dec = _to_exact_decimal(raw_gap, "min_gap_mm")
+    if gap_dec < 0:
+        raise ValueError(f"Clearance profile {profile_id!r} has negative min_gap_mm={gap_dec}")
     rep_ktol_dec = _to_exact_decimal(prof.get("kernel_tol_mm", 0), "cad_report.kernel_tol_mm")
     cal_ktol_dec = _to_exact_decimal(caller_ktol_mm, "kernel_tol_mm")
     eff_ktol_dec = max(rep_ktol_dec, cal_ktol_dec)
@@ -1177,80 +1234,174 @@ def _extract_gap_from_cad_report(
         if SEVERITY_ORDER[prof_status] > SEVERITY_ORDER[up_status]:
             up_status = prof_status
 
-    worst = prof.get("worst_station") if isinstance(prof.get("worst_station"), dict) else {}
-
-    # M1: verify worst_station.closest_pair AND every stations[].closest_pair match (group_a x group_b) U (group_b x group_a)!
     ga_set, gb_set = set(resolved_ga), set(resolved_gb)
-    stations = prof.get("stations")
-    if stations is not None:
-        if not isinstance(stations, list):
-            raise ValueError(f"clearance_profiles[{profile_id}].stations must be a list")
-        for si, st_rec in enumerate(stations):
-            if not isinstance(st_rec, dict):
-                raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}] must be an object")
-            _validate_closest_pair_membership(
-                st_rec.get("closest_pair"), ga_set, gb_set,
-                f"clearance_profiles[{profile_id}].stations[{si}]",
-            )
-    stations_eval = prof.get("stations_evaluated")
-    if worst.get("closest_pair") is not None:
-        _validate_closest_pair_membership(
-            worst["closest_pair"], ga_set, gb_set,
-            f"clearance_profiles[{profile_id}].worst_station",
-        )
-    elif (isinstance(stations, list) and len(stations) > 0) or (
-        isinstance(stations_eval, int) and not isinstance(stations_eval, bool) and stations_eval > 0
-    ):
+
+    # Q3: require complete pair_min_gaps_mm coverage across EVERY pair in group_a x group_b!
+    raw_pair_gaps = prof.get("pair_min_gaps_mm")
+    if not isinstance(raw_pair_gaps, dict) or not raw_pair_gaps:
         raise ValueError(
-            f"clearance_profiles[{profile_id}].worst_station missing required 'closest_pair' "
-            "witness for evaluated clearance profile."
+            f"Clearance profile {profile_id!r} missing required 'pair_min_gaps_mm' complete pair-coverage witness "
+            "(Triad 1.1 §7 Q3); regenerate CAD report or measure directly from --step."
+        )
+    pair_gap_map: dict[frozenset[str], Decimal] = {}
+    for pk, pv in raw_pair_gaps.items():
+        p0, p1 = _parse_pair_map_key(pk, f"clearance_profiles[{profile_id}].pair_min_gaps_mm")
+        if not ((p0 in ga_set and p1 in gb_set) or (p0 in gb_set and p1 in ga_set)):
+            raise ValueError(
+                f"clearance_profiles[{profile_id}].pair_min_gaps_mm contains out-of-group pair {pk!r} "
+                f"outside group_a={resolved_ga} x group_b={resolved_gb} (anti-profile-swap fail-closed)."
+            )
+        fkey = frozenset((p0, p1))
+        if fkey in pair_gap_map:
+            raise ValueError(f"clearance_profiles[{profile_id}].pair_min_gaps_mm has duplicate symmetric pair {pk!r}")
+        p_dec = _to_exact_decimal(pv, f"clearance_profiles[{profile_id}].pair_min_gaps_mm[{pk}]")
+        if p_dec < 0:
+            raise ValueError(f"clearance_profiles[{profile_id}].pair_min_gaps_mm[{pk}] must be >= 0")
+        pair_gap_map[fkey] = p_dec
+
+    missing_pairs = [
+        (a, b) for a in resolved_ga for b in resolved_gb if frozenset((a, b)) not in pair_gap_map
+    ]
+    if missing_pairs:
+        raise ValueError(
+            f"Clearance profile {profile_id!r} pair_min_gaps_mm does not cover all group_a x group_b pairs: "
+            f"missing {missing_pairs} (anti-group-expansion fail-closed, Triad 1.1 §7 Q3)."
         )
 
-    # M2: inspect report-level, profile-level, and worst_station provenance BEFORE assigning measured_cad!
-    assumptions_found: list[str] = []
-    if rep.get("provenance") is not None:
-        top_p = validate_provenance_map(rep["provenance"], "cad_report.provenance")
-        assumptions_found.extend(find_agent_assumptions(top_p, prefix="cad_report"))
-    if isinstance(rep.get("assumed_parameters"), list):
-        assumptions_found.extend([str(x).strip() for x in rep["assumed_parameters"] if str(x).strip()])
+    pair_coll_map: dict[frozenset[str], bool] = {}
+    raw_pair_colls = prof.get("pair_collisions")
+    if raw_pair_colls is not None:
+        if not isinstance(raw_pair_colls, dict):
+            raise ValueError(f"clearance_profiles[{profile_id}].pair_collisions must be an object")
+        for pk, pv in raw_pair_colls.items():
+            p0, p1 = _parse_pair_map_key(pk, f"clearance_profiles[{profile_id}].pair_collisions")
+            fkey = frozenset((p0, p1))
+            if fkey not in pair_gap_map:
+                raise ValueError(f"clearance_profiles[{profile_id}].pair_collisions contains unknown pair {pk!r}")
+            pc = _strict_opt_bool(pv, f"clearance_profiles[{profile_id}].pair_collisions[{pk}]")
+            if pc and pair_gap_map[fkey] > 0:
+                raise ValueError(
+                    f"clearance_profiles[{profile_id}]: pair_collisions[{pk}]=true contradicts positive pair_min_gaps_mm={pair_gap_map[fkey]}"
+                )
+            pair_coll_map[fkey] = pc
 
-    explicit_gap_prov: str | None = None
-    raw_prof_prov = prof.get("provenance")
-    if raw_prof_prov is not None:
-        if isinstance(raw_prof_prov, str):
-            explicit_gap_prov = validate_provenance_value(raw_prof_prov, f"clearance_profiles[{profile_id}].provenance")
-            if explicit_gap_prov == "agent_assumption":
-                assumptions_found.append(f"clearance_profiles[{profile_id}].provenance")
-        else:
-            prof_p = validate_provenance_map(raw_prof_prov, f"clearance_profiles[{profile_id}].provenance")
-            assumptions_found.extend(find_agent_assumptions(prof_p, prefix=f"clearance_profiles[{profile_id}]"))
-            if "min_gap_mm" in prof_p:
-                explicit_gap_prov = prof_p["min_gap_mm"]
-            elif "g_cad_min_um" in prof_p:
-                explicit_gap_prov = prof_p["g_cad_min_um"]
-    if worst.get("provenance") is not None:
-        if isinstance(worst["provenance"], str):
-            wp_val = validate_provenance_value(worst["provenance"], f"clearance_profiles[{profile_id}].worst_station.provenance")
-            if wp_val == "agent_assumption":
-                assumptions_found.append(f"clearance_profiles[{profile_id}].worst_station.provenance")
-        else:
-            wp_map = validate_provenance_map(worst["provenance"], f"clearance_profiles[{profile_id}].worst_station.provenance")
-            assumptions_found.extend(find_agent_assumptions(wp_map, prefix=f"clearance_profiles[{profile_id}].worst_station"))
+    # Q4: require non-empty stations[], consistent station_count/stations_evaluated, valid worst_station,
+    #     full collision consistency, and anti-inflation min_gap_mm <= min(stations, worst_station, pair_min_gaps_mm)!
+    stations = prof.get("stations")
+    if not isinstance(stations, list) or not stations:
+        raise ValueError(
+            f"Clearance profile {profile_id!r} requires a non-empty 'stations' witness list (Triad 1.1 §7 Q4)."
+        )
+    if prof.get("station_count") is not None:
+        sc = prof["station_count"]
+        if isinstance(sc, bool) or not isinstance(sc, int) or sc != len(stations):
+            raise ValueError(
+                f"Clearance profile {profile_id!r} station_count={sc!r} != len(stations)={len(stations)}."
+            )
+    if prof.get("stations_evaluated") is not None:
+        se = prof["stations_evaluated"]
+        if isinstance(se, bool) or not isinstance(se, int) or se != len(stations):
+            raise ValueError(
+                f"Clearance profile {profile_id!r} stations_evaluated={se!r} != len(stations)={len(stations)}."
+            )
+
+    worst = prof.get("worst_station")
+    if not isinstance(worst, dict) or not worst:
+        raise ValueError(f"Clearance profile {profile_id!r} missing required 'worst_station' witness object.")
+    _validate_closest_pair_membership(
+        worst.get("closest_pair"), ga_set, gb_set,
+        f"clearance_profiles[{profile_id}].worst_station",
+    )
+    if worst.get("gap_mm") is None:
+        raise ValueError(f"Clearance profile {profile_id!r}.worst_station missing numeric 'gap_mm'.")
+    worst_gap_dec = _to_exact_decimal(worst["gap_mm"], f"clearance_profiles[{profile_id}].worst_station.gap_mm")
+    if worst_gap_dec < 0:
+        raise ValueError(f"Clearance profile {profile_id!r}.worst_station.gap_mm must be >= 0")
+    worst_coll = _strict_opt_bool(worst.get("collision"), f"clearance_profiles[{profile_id}].worst_station.collision", default=False)
+    if worst_coll and worst_gap_dec > 0:
+        raise ValueError(
+            f"Clearance profile {profile_id!r}.worst_station has collision=true with positive gap_mm={worst_gap_dec}."
+        )
+
+    observed_gaps: list[Decimal] = [worst_gap_dec, *pair_gap_map.values()]
+    any_collision = worst_coll or any(pair_coll_map.values())
+
+    # Q5: scan provenance & assumed_parameters across report, profile, worst_station, AND EVERY station in stations[]!
+    assumptions_found: list[str] = []
+    top_assump, _ = _collect_node_provenance_assumptions(rep, "cad_report")
+    assumptions_found.extend(top_assump)
+    prof_assump, explicit_gap_prov = _collect_node_provenance_assumptions(prof, f"clearance_profiles[{profile_id}]")
+    assumptions_found.extend(prof_assump)
+    worst_assump, worst_prov = _collect_node_provenance_assumptions(worst, f"clearance_profiles[{profile_id}].worst_station")
+    assumptions_found.extend(worst_assump)
+    if explicit_gap_prov is None and worst_prov is not None:
+        explicit_gap_prov = worst_prov
+
+    non_measured_station_provs: list[str] = []
+    worst_z = worst.get("z_range_mm")
+    for si, st_rec in enumerate(stations):
+        if not isinstance(st_rec, dict):
+            raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}] must be an object")
+        _validate_closest_pair_membership(
+            st_rec.get("closest_pair"), ga_set, gb_set,
+            f"clearance_profiles[{profile_id}].stations[{si}]",
+        )
+        if st_rec.get("gap_mm") is None:
+            raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}] missing numeric 'gap_mm'")
+        st_gap_dec = _to_exact_decimal(st_rec["gap_mm"], f"clearance_profiles[{profile_id}].stations[{si}].gap_mm")
+        if st_gap_dec < 0:
+            raise ValueError(f"clearance_profiles[{profile_id}].stations[{si}].gap_mm must be >= 0")
+        st_coll = _strict_opt_bool(st_rec.get("collision"), f"clearance_profiles[{profile_id}].stations[{si}].collision", default=False)
+        if st_coll and st_gap_dec > 0:
+            raise ValueError(
+                f"clearance_profiles[{profile_id}].stations[{si}] has collision=true with positive gap_mm={st_gap_dec}."
+            )
+        if st_coll:
+            any_collision = True
+        observed_gaps.append(st_gap_dec)
+
+        st_assump, st_prov = _collect_node_provenance_assumptions(
+            st_rec, f"clearance_profiles[{profile_id}].stations[{si}]"
+        )
+        assumptions_found.extend(st_assump)
+        if st_prov is not None and st_prov != "measured_cad":
+            non_measured_station_provs.append(st_prov)
+            # If this station corresponds to worst_station, forbid upgrading trust from station -> measured_cad!
+            if worst_z is not None and st_rec.get("z_range_mm") == worst_z and worst_prov == "measured_cad":
+                raise ValueError(
+                    f"clearance_profiles[{profile_id}]: worst_station claims provenance='measured_cad' "
+                    f"contradicting matching stations[{si}] provenance={st_prov!r}."
+                )
+
+    true_min_dec = min(observed_gaps)
+    if (true_min_dec == 0 and gap_dec > 0) or (gap_dec > true_min_dec + Decimal("1e-9")):
+        raise ValueError(
+            f"Clearance profile {profile_id!r} claims min_gap_mm={gap_dec} > verified witness minimum "
+            f"{true_min_dec} (anti-inflation fail-closed, Triad 1.1 §7 Q4)."
+        )
+    if any_collision and (gap_dec > 0 or prof_status == "PASS"):
+        raise ValueError(
+            f"Clearance profile {profile_id!r} has station/pair collision=true contradicting "
+            f"min_gap_mm={gap_dec} / status={prof_status!r} (Triad 1.1 §7 Q4)."
+        )
 
     if assumptions_found:
         up_lims.extend(assumption_limitations(dedupe_strings(assumptions_found)))
         if SEVERITY_ORDER[up_status] < SEVERITY_ORDER["INCONCLUSIVE"]:
             up_status = "INCONCLUSIVE"
         rep_gap_prov = "agent_assumption"
+    elif non_measured_station_provs and (explicit_gap_prov is None or explicit_gap_prov == "measured_cad"):
+        rep_gap_prov = non_measured_station_provs[0]
     elif explicit_gap_prov is not None:
         rep_gap_prov = explicit_gap_prov
     else:
         rep_gap_prov = "measured_cad"
 
-    collided = bool(worst.get("collision", False))
-    g_um = 0 if collided else _conservative_mm_to_floor_um(gap_dec, eff_ktol_dec)
+    eff_gap_dec = min(gap_dec, true_min_dec)
+    collided = any_collision
+    g_um = 0 if collided else _conservative_mm_to_floor_um(eff_gap_dec, eff_ktol_dec)
     return (
-        g_um, float(gap_dec), float(eff_ktol_dec), cad_sha, collided,
+        g_um, float(eff_gap_dec), float(eff_ktol_dec), cad_sha, collided,
         up_status, dedupe_strings(up_lims), rep_gap_prov, up_rev, resolved_ga, resolved_gb,
     )
 
