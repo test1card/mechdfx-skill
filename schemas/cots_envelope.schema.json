@@ -16,6 +16,43 @@
     },
     "provenance": { "$ref": "#/$defs/provenance_map" },
     "operating_envelope": { "$ref": "#/$defs/operating_block" },
+    "zone_matrix": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Compact zone -> environment table expanded into per-item operating_modes for multi-zone COTS screening.",
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/$defs/operating_block" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["modes"],
+            "properties": {
+              "modes": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1 },
+                    "active": { "type": "boolean" },
+                    "environments": {
+                      "type": ["array", "null"],
+                      "items": { "type": "string", "minLength": 1 }
+                    }
+                  },
+                  "patternProperties": {
+                    "^[A-Za-z][A-Za-z0-9_]*_(min|max)_[A-Za-z0-9]+$": { "type": "number" }
+                  }
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
     "operating_modes": {
       "type": "array",
       "minItems": 1,
@@ -76,6 +113,12 @@
           },
           "evidence_quote": { "type": ["string", "null"], "minLength": 1 },
           "override_environments": { "type": "boolean" },
+          "zone": { "type": ["string", "null"], "minLength": 1 },
+          "zones": {
+            "type": ["array", "null"],
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
           "operating": { "$ref": "#/$defs/operating_block" },
           "inactive_in_modes": {
             "type": ["array", "null"],

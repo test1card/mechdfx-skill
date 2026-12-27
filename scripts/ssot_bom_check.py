@@ -40,6 +40,7 @@ import hashlib
 import json
 import math
 import numbers
+import os
 import re
 import sys
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -58,6 +59,15 @@ SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schemas" / "ssot_package
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 YEAR_RE = re.compile(r"(?:[:\-]\s*(?:19|20)\d{2}\b|-\d{2}\b)")
 RANGE_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9_.-]*?)(\d+)\s*(?:-|\u2013|\.\.)\s*([A-Za-z][A-Za-z0-9_.-]*?)?(\d+)\Z")
+UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212]")
+TITLE_SPLIT_RE = re.compile(r"\s+(?:\u2014|\u2013|--)\s+")
+PAREN_SUFFIX_RE = re.compile(r"\s*\([^)]*\)\s*$")
+INLINE_CLAUSE_RE = re.compile(
+    r"^(?P<std>.+?)(?:\s*,\s*|\s+)(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434\.)\s*(?P<cl>[A-Za-z0-9]+(?:[.\-][A-Za-z0-9]+)*)\s*$",
+    re.IGNORECASE,
+)
+CLAUSE_PREFIX_RE = re.compile(r"^(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434\.)\s*", re.IGNORECASE)
+_STANDARDS_CORPUS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 VERIFICATION_BOUNDARY = (
     "Calculator verifies 1:1 tabular consistency across supplied JSON/CSV exports, declarative extract_checks, "
@@ -516,6 +526,299 @@ def _check_standards_registry(
     return checked
 
 
+def _normalize_standard_designation(raw: str) -> str:
+    """Normalize a standard code (Unicode dashes, title split, whitespace, uppercase) while preserving year/edition."""
+    s = raw.strip()
+    s = TITLE_SPLIT_RE.split(s, maxsplit=1)[0].strip()
+    s = UNICODE_DASH_RE.sub("-", s)
+    s = re.sub(r"\s*-\s*", "-", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.upper()
+
+
+def _compact_standard_key(norm_code: str) -> str:
+    return re.sub(r"[\s:._-]+", "-", norm_code).strip("-")
+
+
+def _normalize_clause_id(raw: str) -> str:
+    s = CLAUSE_PREFIX_RE.sub("", raw.strip())
+    s = UNICODE_DASH_RE.sub("-", s)
+    s = re.sub(r"\s+", "", s).rstrip(".")
+    return s.upper()
+
+
+def _split_inline_standard_clause(raw_ref: str) -> tuple[str, str | None]:
+    m = INLINE_CLAUSE_RE.match(raw_ref.strip())
+    if m:
+        return m.group("std").strip(), m.group("cl").strip()
+    return raw_ref.strip(), None
+
+
+def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
+    """Load and cache a fast lookup index over an external standards_corpus.v1 directory of *.json files."""
+    resolved = standards_dir.resolve()
+    if not resolved.is_dir():
+        raise FileNotFoundError(f"Standards corpus directory does not exist: {standards_dir}")
+    json_files = sorted(resolved.glob("*.json"))
+    dir_mtime = resolved.stat().st_mtime_ns
+    cache_key = (str(resolved), dir_mtime, len(json_files))
+    cached = _STANDARDS_CORPUS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    primary_idx: dict[str, list[dict[str, Any]]] = {}
+    compact_idx: dict[str, list[dict[str, Any]]] = {}
+    alias_idx: dict[str, list[dict[str, Any]]] = {}
+    indexed_count = 0
+
+    for fp in json_files:
+        try:
+            doc = json.loads(fp.read_bytes())
+        except Exception:
+            continue
+        if not isinstance(doc, dict):
+            continue
+        raw_std = doc.get("standard")
+        raw_id = doc.get("id")
+        if not isinstance(raw_std, str) or not raw_std.strip():
+            continue
+        indexed_count += 1
+        meta = {
+            "path": fp,
+            "filename": fp.name,
+            "id": str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem,
+            "standard": raw_std.strip(),
+            "quality": doc.get("quality"),
+            "complete": doc.get("complete") is True,
+            "clause_count": len(doc.get("clauses")) if isinstance(doc.get("clauses"), list) else 0,
+        }
+        p_key = _normalize_standard_designation(raw_std)
+        if p_key:
+            primary_idx.setdefault(p_key, []).append(meta)
+            c_key = _compact_standard_key(p_key)
+            if c_key:
+                compact_idx.setdefault(c_key, []).append(meta)
+            stripped = PAREN_SUFFIX_RE.sub("", p_key).strip()
+            if stripped and stripped != p_key:
+                alias_idx.setdefault(stripped, []).append(meta)
+                sc_key = _compact_standard_key(stripped)
+                if sc_key:
+                    alias_idx.setdefault(sc_key, []).append(meta)
+        if isinstance(raw_id, str) and raw_id.strip():
+            id_key = _normalize_standard_designation(raw_id)
+            if id_key:
+                alias_idx.setdefault(id_key, []).append(meta)
+                ic_key = _compact_standard_key(id_key)
+                if ic_key:
+                    alias_idx.setdefault(ic_key, []).append(meta)
+
+    index_obj = {
+        "indexed_count": indexed_count,
+        "total_json_files": len(json_files),
+        "primary": primary_idx,
+        "compact": compact_idx,
+        "alias": alias_idx,
+    }
+    _STANDARDS_CORPUS_CACHE[cache_key] = index_obj
+    return index_obj
+
+
+def _lookup_standard_in_corpus(
+    index_obj: dict[str, Any],
+    code: str,
+) -> tuple[list[dict[str, Any]], str]:
+    p_key = _normalize_standard_designation(code)
+    c_key = _compact_standard_key(p_key)
+    for bucket_name, key in (
+        ("primary", p_key),
+        ("compact", c_key),
+        ("alias", p_key),
+        ("alias", c_key),
+    ):
+        hits = index_obj[bucket_name].get(key)
+        if hits:
+            # Deduplicate by path while preserving deterministic order
+            seen_p: set[Path] = set()
+            uniq = []
+            for h in hits:
+                if h["path"] not in seen_p:
+                    seen_p.add(h["path"])
+                    uniq.append(h)
+            return uniq, bucket_name
+    return [], "none"
+
+
+def _check_standards_corpus(
+    standards_dir: Path,
+    doc_header: dict[str, str] | None,
+    bom_rows: list[dict[str, Any]],
+    standard_references: list[Any] | None,
+    diffs: list[str],
+    inconclusive_reasons: list[str],
+) -> dict[str, Any]:
+    """Verify cited standards and optional clauses against an external pluggable standards_corpus.v1 directory.
+
+    Honesty invariant: confirms reference/clause existence ('reference_verified') and records exact file SHA-256;
+    never asserts automatic substantive technical compliance with the cited standard.
+    """
+    index_obj = load_standards_corpus_index(standards_dir)
+    citations: list[tuple[str, str | None, str]] = []
+
+    if doc_header and doc_header.get("designation_standard"):
+        std_c, cl_c = _split_inline_standard_clause(doc_header["designation_standard"])
+        citations.append((std_c, cl_c, "document_header.designation_standard"))
+
+    for row in bom_rows:
+        sref = row.get("standard_ref")
+        sclause = row.get("standard_clause")
+        pn = str(row.get("part_number", "")).strip()
+        if sclause is not None and (not isinstance(sclause, str) or not sclause.strip()):
+            raise ValueError(f"bom_items[{pn}].standard_clause must be a non-empty string or null")
+        if sclause is not None and sref is None:
+            raise ValueError(f"bom_items[{pn}].standard_clause requires 'standard_ref'")
+        if sref is not None:
+            if not isinstance(sref, str) or not sref.strip():
+                raise ValueError(f"bom_items[{pn}].standard_ref must be a non-empty string")
+            std_c, inline_cl = _split_inline_standard_clause(sref)
+            eff_cl = sclause.strip() if isinstance(sclause, str) else inline_cl
+            citations.append((std_c, eff_cl, f"bom_items[{pn}]"))
+
+    if standard_references is not None:
+        if not isinstance(standard_references, list):
+            raise ValueError("'standard_references' must be a list of strings or {standard, clause, context} objects")
+        for idx, item in enumerate(standard_references):
+            if isinstance(item, str):
+                if not item.strip():
+                    raise ValueError(f"standard_references[{idx}] must be a non-empty string")
+                std_c, cl_c = _split_inline_standard_clause(item)
+                citations.append((std_c, cl_c, f"standard_references[{idx}]"))
+            elif isinstance(item, dict):
+                _validate_allowed_keys(item, {"standard", "clause", "context"}, f"standard_references[{idx}]")
+                raw_s = item.get("standard")
+                if not isinstance(raw_s, str) or not raw_s.strip():
+                    raise ValueError(f"standard_references[{idx}].standard must be a non-empty string")
+                raw_cl = item.get("clause")
+                if raw_cl is not None and (not isinstance(raw_cl, str) or not raw_cl.strip()):
+                    raise ValueError(f"standard_references[{idx}].clause must be a non-empty string or null")
+                raw_ctx = item.get("context")
+                if raw_ctx is not None and (not isinstance(raw_ctx, str) or not raw_ctx.strip()):
+                    raise ValueError(f"standard_references[{idx}].context must be a non-empty string or null")
+                std_c, inline_cl = _split_inline_standard_clause(raw_s)
+                eff_cl = raw_cl.strip() if isinstance(raw_cl, str) else inline_cl
+                ctx = raw_ctx.strip() if isinstance(raw_ctx, str) else f"standard_references[{idx}]"
+                citations.append((std_c, eff_cl, ctx))
+            else:
+                raise ValueError(f"standard_references[{idx}] must be a string or object")
+
+    results: list[dict[str, Any]] = []
+    any_fail = False
+    any_inconclusive = False
+
+    for std_code, clause_id, ctx in citations:
+        hits, match_tier = _lookup_standard_in_corpus(index_obj, std_code)
+        if not hits:
+            any_fail = True
+            diffs.append(f"Standard reference '{std_code}' ({ctx}) not found in external standards corpus.")
+            results.append({
+                "cited_standard": std_code,
+                "cited_clause": clause_id,
+                "context": ctx,
+                "status": "not_found",
+                "sha256": None,
+            })
+            continue
+
+        verified_hits = [h for h in hits if h["quality"] == "verified" and h["complete"] is True]
+        if len(verified_hits) > 1:
+            any_inconclusive = True
+            cand_ids = [h["id"] for h in verified_hits]
+            inconclusive_reasons.append(
+                f"Ambiguous standards corpus match for '{std_code}' ({ctx}): multiple verified entries {cand_ids}."
+            )
+            results.append({
+                "cited_standard": std_code,
+                "cited_clause": clause_id,
+                "context": ctx,
+                "status": "ambiguous_match",
+                "candidates": cand_ids,
+                "sha256": None,
+            })
+            continue
+
+        chosen = verified_hits[0] if len(verified_hits) == 1 else hits[0]
+        raw_bytes = chosen["path"].read_bytes()
+        file_sha = hashlib.sha256(raw_bytes).hexdigest()
+        full_doc = json.loads(raw_bytes)
+        quality_val = full_doc.get("quality")
+        complete_val = full_doc.get("complete") is True
+        entry_verified = (quality_val == "verified" and complete_val)
+
+        clause_found: bool | None = None
+        if clause_id is not None:
+            want_cl = _normalize_clause_id(clause_id)
+            clauses_raw = full_doc.get("clauses")
+            clause_ids_norm: set[str] = set()
+            if isinstance(clauses_raw, list):
+                for cl_row in clauses_raw:
+                    if isinstance(cl_row, dict) and isinstance(cl_row.get("clause"), str) and cl_row["clause"].strip():
+                        clause_ids_norm.add(_normalize_clause_id(cl_row["clause"]))
+            clause_found = want_cl in clause_ids_norm
+
+        if clause_found is False:
+            any_fail = True
+            diffs.append(
+                f"Clause '{clause_id}' not found in standard '{chosen['standard']}' (id={chosen['id']!r}, {ctx})."
+            )
+            ref_status = "clause_not_found"
+        elif not entry_verified:
+            any_inconclusive = True
+            inconclusive_reasons.append(
+                f"Standard '{std_code}' ({ctx}) matched unverified/incomplete corpus entry "
+                f"'{chosen['id']}' (quality={quality_val!r}, complete={complete_val})."
+            )
+            ref_status = "unverified_corpus_entry"
+        else:
+            ref_status = "reference_verified"
+
+        rec: dict[str, Any] = {
+            "cited_standard": std_code,
+            "cited_clause": clause_id,
+            "context": ctx,
+            "status": ref_status,
+            "match_tier": match_tier,
+            "corpus_id": chosen["id"],
+            "corpus_standard": chosen["standard"],
+            "corpus_file": chosen["filename"],
+            "quality": quality_val,
+            "complete": complete_val,
+            "sha256": file_sha,
+        }
+        if clause_found is not None:
+            rec["clause_found"] = clause_found
+        if ref_status == "reference_verified":
+            rec["compliance_note"] = (
+                "Reference existence verified in external standards corpus only; "
+                "substantive technical compliance requires human engineering verification."
+            )
+        results.append(rec)
+
+    if not results:
+        summary = "no_references_cited"
+    elif any_fail:
+        summary = "failed"
+    elif any_inconclusive:
+        summary = "incomplete"
+    else:
+        summary = "reference_verified"
+
+    return {
+        "corpus_indexed_count": index_obj["indexed_count"],
+        "verification_scope": "reference_existence_only",
+        "summary_status": summary,
+        "references": results,
+    }
+
+
 def check_ssot_consistency(
     spec: dict[str, Any],
     baseline: dict[str, Any] | None = None,
@@ -525,6 +828,7 @@ def check_ssot_consistency(
     initial_release: bool = False,
     bom_csv_path: Path | None = None,
     standards_registry: dict[str, Any] | None = None,
+    standards_dir: Path | None = None,
     input_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile CAD, BOM, drawings, schematics, torques, ledger, ports, native sources & ECO baseline."""
@@ -539,6 +843,7 @@ def check_ssot_consistency(
         "cad_parts", "bom_items", "drawing_callouts", "schematic_designators",
         "bom_designators", "assembly_torques", "declared_total_mass_kg",
         "mass_ledger", "port_connections", "routed_lengths",
+        "standard_references",
         "provenance",
     }
     _validate_allowed_keys(spec, allowed_top, "ssot_package")
@@ -577,7 +882,7 @@ def check_ssot_consistency(
         "part_number", "balloon", "drawing_id", "parent_assembly",
         "definition_type", "envelope_dims_mm", "stock_spec", "subassembly_bom_ref",
         "qty", "uom", "mass_each_kg", "material", "material_family", "governing_size_mm",
-        "standard_ref", "length_mm", "torque_nm",
+        "standard_ref", "standard_clause", "length_mm", "torque_nm",
         "cad_status", "non_cad_consumable", "requires_designator",
         "fff_interchangeable", "fff_rationale", "notes", "provenance",
     }
@@ -599,6 +904,7 @@ def check_ssot_consistency(
         "assembly_torques": [],
         "ports_and_routing": [],
         "standards_registry": [],
+        "standards_corpus": [],
         "fff_baseline_delta": [],
         "source_artifacts": [],
         "native_sources": [],
@@ -1259,10 +1565,22 @@ def check_ssot_consistency(
                             f"(routed {float(rlen):.4g} m * slack {float(sfac):g})."
                         )
 
-    # 7. Optional external standards registry check
+    # 7. Optional external standards registry & pluggable standards corpus checks
     if standards_registry is not None:
         checked_sections.append("standards_registry")
         _check_standards_registry(standards_registry, bom_rows, diffs["standards_registry"])
+
+    standards_corpus_out: dict[str, Any] | None = None
+    if standards_dir is not None:
+        checked_sections.append("standards_corpus")
+        standards_corpus_out = _check_standards_corpus(
+            standards_dir,
+            doc_header,
+            bom_rows,
+            spec.get("standard_references"),
+            diffs["standards_corpus"],
+            inconclusive_reasons,
+        )
 
     # 8. Optional baseline FFF interchangeability delta check + fail-closed non-initial revision guard
     base_header: dict[str, str] | None = None
@@ -1698,6 +2016,8 @@ def check_ssot_consistency(
         out["mass_ledger"] = mass_ledger_out
     if native_checks_out:
         out["native_source_checks"] = native_checks_out
+    if standards_corpus_out is not None:
+        out["standards_corpus_checks"] = standards_corpus_out
     return tc.attach_triad_envelope(
         out,
         check_type="ssot_bom",
@@ -1817,6 +2137,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="External pluggable standards-registry JSON for checking bom_items[].standard_ref status/size/material",
     )
+    p.add_argument(
+        "--standards-dir",
+        type=Path,
+        default=None,
+        help="External pluggable standards_corpus.v1 directory of *.json files (or set TRIAD_STANDARDS_DIR)",
+    )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
@@ -1840,6 +2166,11 @@ def main(argv: list[str] | None = None) -> int:
         raw = _loads_exact(text)
         base_raw = _loads_exact(Path(ns.baseline).read_text(encoding="utf-8")) if ns.baseline else None
         reg_raw = _loads_exact(ns.standards_registry.read_text(encoding="utf-8")) if ns.standards_registry else None
+        eff_standards_dir: Path | None = ns.standards_dir
+        if eff_standards_dir is None:
+            env_std_dir = os.environ.get("TRIAD_STANDARDS_DIR", "").strip()
+            if env_std_dir:
+                eff_standards_dir = Path(env_std_dir)
         if ns.bom_csv is not None and not ns.bom_csv.is_file():
             raise FileNotFoundError(f"BOM CSV file does not exist: {ns.bom_csv}")
         payload = check_ssot_consistency(
@@ -1850,6 +2181,7 @@ def main(argv: list[str] | None = None) -> int:
             initial_release=bool(ns.initial_release),
             bom_csv_path=ns.bom_csv,
             standards_registry=reg_raw,
+            standards_dir=eff_standards_dir,
             input_sha256=tc.hash_text(text),
         )
     except FileNotFoundError as exc:

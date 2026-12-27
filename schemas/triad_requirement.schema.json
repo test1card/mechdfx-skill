@@ -39,14 +39,23 @@
     },
     "canonical_unit": {
       "enum": [
-        "m", "mm", "um",
-        "N", "mN",
+        "um", "mm", "m",
+        "mm2", "m2",
+        "mm3", "cm3", "m3",
+        "mg", "g", "kg",
+        "mN", "N", "kN",
         "Pa", "kPa", "MPa",
-        "W", "mW",
+        "uW", "mW", "W", "kW",
+        "mJ", "J", "kJ",
         "K", "degC",
-        "Hz", "mHz",
-        "kg", "g",
-        "dimensionless"
+        "deltaK", "deltaC",
+        "K/W", "m2*K/W",
+        "ms", "s", "min", "h",
+        "mHz", "Hz", "kHz",
+        "mV", "V",
+        "mA", "A",
+        "mOhm", "Ohm", "kOhm",
+        "dimensionless", "percent", "permille"
       ]
     },
     "requirement": {

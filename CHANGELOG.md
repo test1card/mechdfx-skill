@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.7.0] - 2026-12-28
+
+Triad 1.2 release adding parent-guarded OCCT timeout/phase profiling, shared `quantity_catalog.json`
+dimensional validation, a generic pluggable external standards corpus loader, and a compact
+multi-zone COTS `zone_matrix` generator — with zero Lean dependency and zero domain/private-repo lock-in.
+
+- **OCCT timeout guard & phase profiling (`scripts/cad_dfa_audit.py`):**
+  - Instrumented all audit phases (`import`, `validity`, `detached`, `static_pairs`, `trajectory_sweep`,
+    `tool_access`, `support_checks`, `clearance_profiles`) with `--profile-phases` flushed stderr logs
+    and `phase_timings_s` in JSON output.
+  - Added parent-process `--timeout-s` and `--pair-timeout-s` guards using job/chunk subprocess
+    isolation: on timeout, always emits valid `INCONCLUSIVE` (`exit 1`) JSON with all defects already
+    found, `timed_out_phase`, `unchecked_pairs`, and `triad_envelope.v1`.
+- **Shared quantity & unit catalog (`schemas/quantity_catalog.json`, `schemas/triad_requirement.schema.json`, `scripts/triad_contract.py`):**
+  - Bundled the frozen Triad 1.2 `triad.quantity_catalog.v1.2` catalog (`mm2`, `m2`, `J`, `mJ`, `uW`,
+    `s`, `ms`, `K/W`, `m2*K/W`, `V`, `A`, `Ohm`, `deltaK`, `deltaC`, etc.).
+  - Enforced fail-closed dimensional validation in `validate_triad_requirement`: metric suffixes/prefixes
+    mismatched against `criterion.unit` (e.g. `contact_area_mm2` with `"mm"` or `delta_T_deltaK` with `"K"`)
+    fail closed with `ValueError` / `SCHEMA_ERROR`.
+- **Generic pluggable external standards corpus loader (`scripts/ssot_bom_check.py`, `schemas/ssot_package.schema.json`):**
+  - Added `--standards-dir <dir>` (and `TRIAD_STANDARDS_DIR` env fallback) supporting open
+    `standards_corpus.v1` JSON files (`{id, standard, quality, complete, clauses: [{clause, text}]}`).
+  - Verifies existence, `quality == "verified"` & `complete == true`, optional clause IDs
+    (`bom_items[].standard_clause`, `standard_references[]`, or inline clause markers), and pins exact
+    SHA-256 digests, emitting honest `reference_verified` status (reference existence only, never
+    claiming automatic substantive compliance).
+- **Multi-zone COTS generator (`scripts/cots_envelope_check.py`, `schemas/cots_envelope.schema.json`):**
+  - Added top-level `zone_matrix` + per-item `zone` / `zones` (plus `--expand-zones-only` and
+    `expand_zone_matrix()`), expanding compact zone tables into `item.operating_modes` with fail-closed
+    zone-coverage checks while keeping 100% backward compatibility with `operating_modes`.
+
 ## [0.6.0] - 2026-12-26
 
 Triad 1.1 cross-tool hardening release closing part-pair swap and failed hardware-test gaps across

@@ -1,7 +1,7 @@
 {
   "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 8 Draft 2020-12 input/exchange schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
   "name": "mechdfx",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "skill": "SKILL.md",
   "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
   "governance": {
@@ -24,11 +24,11 @@
   "scripts": [
     {
       "file": "scripts/cad_dfa_audit.py",
-      "summary": "Deterministic 3D OCCT (OCP-first auto backend or FreeCAD Part with DuplicateLabels protection) STEP audit: automatic disconnected_solids gate, static collisions, fnmatch globs, single/group trajectory sweeps T_i(s) with Lipschitz + selective-fuse certification, 5 3D tool probes (cylinder, stepped_cylinder, line_segment_cylinder, wrench_arc, full_revolution), grounded support graph, gap(z), --list-parts, --export-mass-props, and --print-schema."
+      "summary": "Deterministic 3D OCCT (OCP-first auto backend or FreeCAD Part with DuplicateLabels protection) STEP audit: automatic disconnected_solids gate, static collisions, fnmatch globs, single/group trajectory sweeps T_i(s) with Lipschitz + selective-fuse certification, 5 3D tool probes, grounded support graph, gap(z), parent-guarded --timeout-s/--pair-timeout-s + --profile-phases, --list-parts, --export-mass-props, --export-cad-facts, and --print-schema."
     },
     {
       "file": "scripts/cots_envelope_check.py",
-      "summary": "Fail-closed multi-mode COTS & IEC 60204-1 safety_interlocks validator: operating_modes (active rated vs passive rated_survival), asymmetric margins/warn_headroom, mandatory part_number & source_type, self_attested WARN (exit 3) default unless --allow-self-attested, SHA-256 evidence_file + evidence_quote verification, piecewise derating_curve, and --print-schema."
+      "summary": "Fail-closed multi-mode COTS & IEC 60204-1 safety_interlocks validator: operating_modes + compact zone_matrix generator (--expand-zones-only), active rated vs passive rated_survival, asymmetric margins/warn_headroom, mandatory part_number & source_type, self_attested WARN (exit 3) default unless --allow-self-attested, SHA-256 evidence_file + evidence_quote verification, piecewise derating_curve, and --print-schema."
     },
     {
       "file": "scripts/dfm_inspection_check.py",
@@ -44,7 +44,7 @@
     },
     {
       "file": "scripts/ssot_bom_check.py",
-      "summary": "Anti-tautology 1:1 SSOT reconciliation across CAD, BOM, external --bom-csv, drawing callouts, schematic designator ranges + external_support scope, declarative extract_checks, upstream_step_sha256_path staleness, cad_mass_props_sync, parent_assembly hierarchy, mass_ledger, port_connections/routed_lengths, pluggable --standards-registry, fail-closed non-initial revision --baseline guard, and --print-schema."
+      "summary": "Anti-tautology 1:1 SSOT reconciliation across CAD, BOM, external --bom-csv, drawing callouts, schematic designator ranges + external_support scope, declarative extract_checks, upstream_step_sha256_path staleness, cad_mass_props_sync, parent_assembly hierarchy, mass_ledger, port_connections/routed_lengths, pluggable --standards-registry and --standards-dir (TRIAD_STANDARDS_DIR), fail-closed non-initial revision --baseline guard, and --print-schema."
     },
     {
       "file": "scripts/tolerance_bearing_check.py",
@@ -52,7 +52,7 @@
     },
     {
       "file": "scripts/triad_contract.py",
-      "summary": "Shared Triad 1.1 contract helpers (triad_envelope.v1, canonical provenance gate blocking agent_assumption), VCRM <-> Charter triad_requirement.v1 validator/exporter (blocking failed hardware tests), working_clearance_cad.v1 witness builder with concrete disjoint group_a/group_b part-pair binding (from STEP/OCCT, cad_dfa_audit reports, or cad_facts), and --print-schema."
+      "summary": "Shared Triad 1.2 contract helpers (triad_envelope.v1, quantity_catalog.json dimensional checks, canonical provenance gate blocking agent_assumption), VCRM <-> Charter triad_requirement.v1 validator/exporter (blocking failed hardware tests), working_clearance_cad.v1 witness builder with concrete disjoint group_a/group_b part-pair binding (from STEP/OCCT, cad_dfa_audit reports, or cad_facts), and --print-schema."
     }
   ],
   "evals": {

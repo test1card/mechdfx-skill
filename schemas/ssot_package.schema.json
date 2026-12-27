@@ -192,6 +192,7 @@
           "material_family": { "type": ["string", "null"] },
           "governing_size_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
           "standard_ref": { "type": ["string", "null"] },
+          "standard_clause": { "type": ["string", "null"], "minLength": 1 },
           "length_mm": { "type": ["number", "null"], "exclusiveMinimum": 0 },
           "torque_nm": { "type": ["number", "null"], "minimum": 0 },
           "cad_status": { "enum": ["modeled", "unmodeled_discrete", "bulk_consumable", "consumable", "reference"] },
@@ -296,6 +297,25 @@
           "routed_length_m": { "type": "number", "minimum": 0 },
           "min_slack_factor": { "type": "number", "minimum": 1 }
         }
+      }
+    },
+    "standard_references": {
+      "type": ["array", "null"],
+      "description": "Optional document/package-level standard and clause citations verified against --standards-dir / TRIAD_STANDARDS_DIR.",
+      "items": {
+        "oneOf": [
+          { "type": "string", "minLength": 1 },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["standard"],
+            "properties": {
+              "standard": { "type": "string", "minLength": 1 },
+              "clause": { "type": ["string", "null"], "minLength": 1 },
+              "context": { "type": ["string", "null"], "minLength": 1 }
+            }
+          }
+        ]
       }
     },
     "provenance": { "$ref": "#/$defs/provenance_map" }

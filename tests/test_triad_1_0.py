@@ -1,4 +1,4 @@
-"""Triad 1.0 / 1.1 integration, contract, and adversarial regression tests for MechDfX (v0.6.0).
+"""Triad 1.0 / 1.1 / 1.2 integration, contract, and adversarial regression tests for MechDfX (v0.7.0).
 
 Covers:
   1. Shared triad_envelope.v1 emitted by all 6 deterministic scripts (and error envelopes)
@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -84,7 +85,7 @@ def _assert_valid_envelope(payload: dict, expected_check_type: str) -> dict:
     assert set(env.keys()) == ENVELOPE_REQUIRED_KEYS
     assert env["schema"] == "triad_envelope.v1"
     assert env["tool"] == "mechdfx"
-    assert env["tool_version"] == tc.TOOL_VERSION == "0.6.0"
+    assert env["tool_version"] == tc.TOOL_VERSION == "0.7.0"
     assert env["check_type"] == expected_check_type
     assert env["check_type"] in tc.CANONICAL_CHECK_TYPE_SET
     assert env["status"] == payload["status"]
@@ -951,7 +952,7 @@ def test_round2_blockers_duplicate_profiles_invalid_status_high_prec_floor_cad_o
         "step_sha256": sha_x,
         "clearance_profiles": [{"id": "g1", "status": "PASS", "min_gap_mm": 3.0, "kernel_tol_mm": 0}],
         "triad_envelope": {
-            "schema": "triad_envelope.v1", "tool": "mechdfx", "tool_version": "0.6.0",
+            "schema": "triad_envelope.v1", "tool": "mechdfx", "tool_version": "0.7.0",
             "check_type": "cad_dfa", "revision": None, "cad_sha256": sha_x, "input_sha256": sha_x,
             "modes_checked": [], "checked_items": ["clearance_profiles"], "skipped_checks": [],
             "open_limitations": [], "status": "APPROVED",
@@ -1301,7 +1302,11 @@ def test_astra_final_signoff_p0_m1_m2_x4_x5_regressions(tmp_path):
         "PENDING_HARDWARE", "IN_PROGRESS", "PASS", "FAIL", "FAILED", "INCONCLUSIVE", "NOT_REQUIRED"
     }
     assert tc.CRITERION_OPS == {"<=", ">=", "<", ">", "==", "within"}
-    assert "dimensionless" in tc.CANONICAL_UNITS and "raw" not in tc.CANONICAL_UNITS and len(tc.CANONICAL_UNITS) == 17
+    triad10_units = {
+        "m", "mm", "um", "N", "mN", "Pa", "kPa", "MPa",
+        "W", "mW", "K", "degC", "Hz", "mHz", "kg", "g", "dimensionless",
+    }
+    assert triad10_units <= tc.CANONICAL_UNITS and "raw" not in tc.CANONICAL_UNITS and len(tc.CANONICAL_UNITS) == 47
 
     req_within_ok = {
         "schema": "triad_requirement.v1",
@@ -2351,3 +2356,333 @@ def test_astra_triad11_round5_r5_03_r5_04_e4_e7_regressions(tmp_path: Path):
     pr_eq["pair_closest_points_mm"]["base_flange||cartridge_carrier"] = [[0, 0, 42], [0.000002, 0, 42]]
     rc_eq, p_eq = _run_wc(j_eq, dg_mfg=0, dg_asm=0, g_req_um=1)
     assert rc_eq == 2 and p_eq["status"] == "FAIL" and p_eq["g_cad_min_um"] == 0
+
+
+def test_triad_1_2_quantity_catalog_and_dimensional_checks():
+    """Triad 1.2 §2: quantity_catalog.json parity with schema + fail-closed dimensional mismatch checks."""
+    cat = tc.load_quantity_catalog()
+    assert cat["schema"] == "triad.quantity_catalog.v1.2"
+    cat_units = {u for d in cat["dimensions"].values() for u in d["units"]}
+    req_schema = json.loads((SCHEMAS / "triad_requirement.schema.json").read_text(encoding="utf-8"))
+    schema_units = set(req_schema["$defs"]["canonical_unit"]["enum"])
+    assert schema_units == cat_units == set(tc.CANONICAL_UNITS)
+    assert "raw" not in schema_units
+
+    Draft202012Validator.check_schema(req_schema)
+    validator = Draft202012Validator(req_schema)
+
+    def _make_req(metric: str, unit: str, limit: float = 10.0) -> dict:
+        return {
+            "schema": "triad_requirement.v1",
+            "id": f"REQ-{metric}",
+            "statement": f"Check {metric} in {unit}",
+            "source_ref": "SPEC-1.2",
+            "mode": "operating",
+            "target_object": "housing",
+            "verification_method": "analysis",
+            "owner_tool": "mechdfx",
+            "criterion": {"metric": metric, "op": "<=", "limit": limit, "unit": unit},
+            "depends_on": [],
+            "analysis_status": "PASS",
+            "experimental_status": "NOT_REQUIRED",
+        }
+
+    # All new Triad 1.2 canonical units pass both schema and dimensional validation
+    valid_pairs = [
+        ("contact_area_mm2", "mm2"),
+        ("footprint_area_m2", "m2"),
+        ("stored_energy_J", "J"),
+        ("pulse_energy_mJ", "mJ"),
+        ("parasitic_load_uW", "uW"),
+        ("dwell_time_s", "s"),
+        ("response_time_ms", "ms"),
+        ("joint_res_K_per_W", "K/W"),
+        ("contact_res_m2K_per_W", "m2*K/W"),
+        ("bus_voltage_V", "V"),
+        ("coil_current_A", "A"),
+        ("heater_res_Ohm", "Ohm"),
+        ("temp_rise_deltaK", "deltaK"),
+        ("temp_rise_deltaC", "deltaC"),
+        ("contact_area_mm2", "m2"),  # same dimension (area) -> allowed
+    ]
+    for metric, unit in valid_pairs:
+        req = _make_req(metric, unit)
+        assert not list(validator.iter_errors(req)), (metric, unit)
+        res = tc.validate_triad_requirement_doc(req)
+        assert res["status"] == "PASS"
+
+    # Fail-closed dimensional mismatches MUST be rejected!
+    invalid_pairs = [
+        ("contact_area_mm2", "mm"),
+        ("contact_area", "mm"),
+        ("heat_load_mW", "J"),
+        ("energy_budget_J", "W"),
+        ("delta_T_deltaK", "K"),
+        ("max_temp_K", "deltaK"),
+        ("joint_res_K_per_W", "m2*K/W"),
+        ("contact_res_m2K_per_W", "K/W"),
+        ("bus_voltage_V", "A"),
+        ("response_time_ms", "Hz"),
+    ]
+    for metric, unit in invalid_pairs:
+        req = _make_req(metric, unit)
+        with pytest.raises(ValueError, match="dimensional mismatch"):
+            tc.validate_triad_requirement_doc(req)
+
+
+def test_triad_1_2_occt_timeout_guard_and_phase_profiling(tmp_path: Path):
+    """Triad 1.2 §5: phase profiling + parent-guarded --timeout-s / --pair-timeout-s on real OCCT STEP."""
+    # Invalid timeout args fail closed with exit 64
+    for bad_args in (["--timeout-s", "0"], ["--pair-timeout-s", "-1"], ["--timeout-s", "5", "--pair-timeout-s", "10"]):
+        rc_b, p_b = _run_json("cad_dfa_audit.py", [*bad_args])
+        assert rc_b == 64 and p_b["error_code"] == "INVALID_ARGS"
+
+    backend = _require_occt_or_skip()
+    if backend is None:
+        return
+    step_b = EX_DIR / "rev_b_fixed.step"
+    plan_b = EX_DIR / "assembly_plan.json"
+
+    # 1. Generous --timeout-s + --profile-phases on rev_b_fixed.step -> zero regression PASS + flushed phase logs
+    proc_ok = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "cad_dfa_audit.py"),
+            "--step", str(step_b), "--plan", str(plan_b),
+            "--timeout-s", "120", "--profile-phases", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc_ok.returncode == 0, (proc_ok.returncode, proc_ok.stderr, proc_ok.stdout[:400])
+    rep_ok = json.loads(proc_ok.stdout)
+    assert rep_ok["status"] == "PASS"
+    _assert_valid_envelope(rep_ok, "cad_dfa")
+    for ph in ("import", "validity", "detached", "static_pairs", "tool_access", "support_checks", "clearance_profiles"):
+        assert f"phase={ph} start" in proc_ok.stderr, proc_ok.stderr
+        assert ph in rep_ok["phase_timings_s"], rep_ok["phase_timings_s"]
+
+    # 2. Tiny --timeout-s forces clean parent termination with valid INCONCLUSIVE JSON (exit 1)
+    t0 = time.monotonic()
+    proc_to = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "cad_dfa_audit.py"),
+            "--step", str(step_b), "--plan", str(plan_b),
+            "--timeout-s", "0.05", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    dt = time.monotonic() - t0
+    assert dt < 10.0, f"Timeout guard hung: {dt:.2f}s"
+    assert proc_to.returncode == 1, (proc_to.returncode, proc_to.stderr, proc_to.stdout[:400])
+    rep_to = json.loads(proc_to.stdout)
+    assert rep_to["status"] == "INCONCLUSIVE"
+    assert rep_to["timed_out"] is True
+    assert rep_to["timed_out_phase"] in ("import", "validity", "detached", "static_pairs", "trajectory_sweep", "tool_access", "support_checks", "clearance_profiles")
+    assert any("timed_out_phase" in lim for lim in rep_to["open_limitations"])
+    env_to = _assert_valid_envelope(rep_to, "cad_dfa")
+    assert env_to["cad_sha256"] == hashlib.sha256(step_b.read_bytes()).hexdigest()
+
+
+def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
+    """Triad 1.2 §6: generic --standards-dir / TRIAD_STANDARDS_DIR loader with reference_verified semantics."""
+    corpus_dir = tmp_path / "standards_corpus"
+    corpus_dir.mkdir()
+
+    # 1. Verified complete Latin standard
+    ecss_doc = {
+        "id": "ecss-e-st-10-04c-15nov2008",
+        "standard": "ECSS-E-ST-10-04C \u2014 Space engineering \u2014 Space environment",
+        "quality": "verified",
+        "complete": True,
+        "clauses": [{"clause": "1", "text": "Scope"}, {"clause": "4.2", "text": "Environment model"}],
+    }
+    ecss_p = corpus_dir / "ecss-e-st-10-04c-15nov2008.json"
+    ecss_p.write_text(json.dumps(ecss_doc, ensure_ascii=False), encoding="utf-8")
+    ecss_sha = hashlib.sha256(ecss_p.read_bytes()).hexdigest()
+
+    # 2. Verified complete Unicode/Cyrillic standard with em-dash inside code
+    cyr_doc = {
+        "id": "std-12172-2016",
+        "standard": "\u0421\u0422\u0414 12172\u20142016 \u2014 Synthetic Verified Standard",
+        "quality": "verified",
+        "complete": True,
+        "clauses": [{"clause": "1", "text": "General"}, {"clause": "5.1", "text": "Acceptance"}],
+    }
+    cyr_p = corpus_dir / "std-12172-2016.json"
+    cyr_p.write_text(json.dumps(cyr_doc, ensure_ascii=False), encoding="utf-8")
+    cyr_sha = hashlib.sha256(cyr_p.read_bytes()).hexdigest()
+
+    # 3. Partial/incomplete entry -> must yield INCONCLUSIVE (never PASS)
+    part_doc = {
+        "id": "iso-9999-2020",
+        "standard": "ISO 9999-2020 \u2014 Draft Partial Spec",
+        "quality": "partial",
+        "complete": False,
+        "clauses": [{"clause": "1", "text": "Scope"}],
+    }
+    (corpus_dir / "iso-9999-2020.json").write_text(json.dumps(part_doc), encoding="utf-8")
+
+    # 4. Non-standard metadata file in same folder -> skipped gracefully
+    (corpus_dir / "status.json").write_text(json.dumps({"generated_at": "2026-12-28", "count": 3}), encoding="utf-8")
+
+    ssot_schema = json.loads((SCHEMAS / "ssot_package.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(ssot_schema)
+    ssot_val = Draft202012Validator(ssot_schema)
+
+    base_pkg = {
+        "document_header": {"designation": "ASSY-STD-01", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0}],
+        "bom_items": [
+            {
+                "part_number": "P1", "qty": 1, "mass_each_kg": 1.0,
+                "standard_ref": "ECSS-E-ST-10-04C", "standard_clause": "4.2",
+            }
+        ],
+        "standard_references": [
+            {"standard": "\u0421\u0422\u0414 12172-2016", "clause": "5.1", "context": "material note"},
+        ],
+    }
+    assert not list(ssot_val.iter_errors(base_pkg))
+    pkg_p = tmp_path / "pkg_ok.json"
+    pkg_p.write_text(json.dumps(base_pkg, ensure_ascii=False), encoding="utf-8")
+
+    # Pass via --standards-dir
+    rc_ok, out_ok = _run_json("ssot_bom_check.py", ["--input", str(pkg_p), "--standards-dir", str(corpus_dir)])
+    assert rc_ok == 0 and out_ok["status"] == "PASS"
+    sc = out_ok["standards_corpus_checks"]
+    assert sc["corpus_indexed_count"] == 3
+    assert sc["verification_scope"] == "reference_existence_only"
+    assert sc["summary_status"] == "reference_verified"
+    by_code = {r["cited_standard"]: r for r in sc["references"]}
+    assert by_code["ECSS-E-ST-10-04C"]["status"] == "reference_verified"
+    assert by_code["ECSS-E-ST-10-04C"]["sha256"] == ecss_sha
+    assert by_code["ECSS-E-ST-10-04C"]["clause_found"] is True
+    assert "substantive" in by_code["ECSS-E-ST-10-04C"]["compliance_note"].lower()
+    assert by_code["\u0421\u0422\u0414 12172-2016"]["status"] == "reference_verified"
+    assert by_code["\u0421\u0422\u0414 12172-2016"]["sha256"] == cyr_sha
+    assert "standards_corpus" in out_ok["triad_envelope"]["checked_items"]
+
+    # Pass via TRIAD_STANDARDS_DIR env var (without --standards-dir flag)
+    env_run = subprocess.run(
+        [sys.executable, str(SCRIPTS / "ssot_bom_check.py"), "--input", str(pkg_p), "--json"],
+        env={**os.environ, "TRIAD_STANDARDS_DIR": str(corpus_dir)},
+        capture_output=True, text=True, check=False,
+    )
+    assert env_run.returncode == 0
+    assert json.loads(env_run.stdout)["standards_corpus_checks"]["summary_status"] == "reference_verified"
+
+    # Fake year (12172-85 vs 12172-2016) -> FAIL (rc 2)
+    pkg_fake = copy.deepcopy(base_pkg)
+    pkg_fake["standard_references"] = [{"standard": "\u0421\u0422\u0414 12172-85"}]
+    p_fake = tmp_path / "pkg_fake.json"
+    p_fake.write_text(json.dumps(pkg_fake, ensure_ascii=False), encoding="utf-8")
+    rc_fk, out_fk = _run_json("ssot_bom_check.py", ["--input", str(p_fake), "--standards-dir", str(corpus_dir)])
+    assert rc_fk == 2 and out_fk["status"] == "FAIL"
+    assert out_fk["standards_corpus_checks"]["references"][-1]["status"] == "not_found"
+
+    # Non-existent clause -> FAIL (rc 2)
+    pkg_bcl = copy.deepcopy(base_pkg)
+    pkg_bcl["bom_items"][0]["standard_clause"] = "9.9.9"
+    p_bcl = tmp_path / "pkg_bcl.json"
+    p_bcl.write_text(json.dumps(pkg_bcl, ensure_ascii=False), encoding="utf-8")
+    rc_cl, out_cl = _run_json("ssot_bom_check.py", ["--input", str(p_bcl), "--standards-dir", str(corpus_dir)])
+    assert rc_cl == 2 and out_cl["status"] == "FAIL"
+    assert out_cl["standards_corpus_checks"]["references"][0]["status"] == "clause_not_found"
+
+    # Partial / unverified corpus entry -> INCONCLUSIVE (rc 1)
+    pkg_part = copy.deepcopy(base_pkg)
+    pkg_part["standard_references"] = [{"standard": "ISO 9999-2020"}]
+    p_part = tmp_path / "pkg_part.json"
+    p_part.write_text(json.dumps(pkg_part, ensure_ascii=False), encoding="utf-8")
+    rc_pt, out_pt = _run_json("ssot_bom_check.py", ["--input", str(p_part), "--standards-dir", str(corpus_dir)])
+    assert rc_pt == 1 and out_pt["status"] == "INCONCLUSIVE"
+    assert out_pt["standards_corpus_checks"]["references"][-1]["status"] == "unverified_corpus_entry"
+
+    # Missing directory -> exit 64
+    rc_miss, out_miss = _run_json(
+        "ssot_bom_check.py", ["--input", str(pkg_p), "--standards-dir", str(tmp_path / "does_not_exist")]
+    )
+    assert rc_miss == 64 and out_miss["error_code"] == "MISSING_FILE"
+
+
+def test_triad_1_2_cots_zone_matrix_generator(tmp_path: Path):
+    """Triad 1.2 §3.6: compact zone_matrix -> operating_modes expansion with fail-closed coverage checks."""
+    cots_schema = json.loads((SCHEMAS / "cots_envelope.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(cots_schema)
+    cots_val = Draft202012Validator(cots_schema)
+
+    spec_zm = {
+        "zone_matrix": {
+            "cold_chamber": {"T_min_K": 4.2, "T_max_K": 300, "environments": ["vacuum"]},
+            "warm_rack": {
+                "modes": [
+                    {"name": "standby", "T_min_K": 273, "T_max_K": 320, "active": False, "environments": ["ambient"]},
+                    {"name": "run", "T_min_K": 285, "T_max_K": 315, "V_max_V": 24, "environments": ["ambient"]},
+                ]
+            },
+        },
+        "items": [
+            {
+                "id": "SENS_COLD", "part_number": "DIODE-4K", "verified": True,
+                "datasheet_source": "DS p.1", "source_type": "primary_datasheet",
+                "zone": "cold_chamber",
+                "rated": {"T_min_K": 1.4, "T_max_K": 325, "environments": ["vacuum"]},
+            },
+            {
+                "id": "PSU_WARM", "part_number": "PSU-24V", "verified": True,
+                "datasheet_source": "DS p.2", "source_type": "primary_datasheet",
+                "zone": "warm_rack",
+                "rated": {"T_min_K": 278, "T_max_K": 330, "V_max_V": 28, "environments": ["ambient"]},
+                "rated_survival": {"T_min_K": 250, "T_max_K": 340, "environments": ["ambient"]},
+            },
+            {
+                "id": "FEED_SPAN", "part_number": "FT-VAC", "verified": True,
+                "datasheet_source": "DS p.3", "source_type": "primary_datasheet",
+                "zones": ["cold_chamber", "warm_rack"],
+                "rated": {"T_min_K": 2.0, "T_max_K": 350, "V_max_V": 50, "environments": ["vacuum", "ambient"]},
+                "rated_survival": {"T_min_K": 2.0, "T_max_K": 360, "environments": ["vacuum", "ambient"]},
+            },
+        ],
+    }
+    assert not list(cots_val.iter_errors(spec_zm))
+    p_zm = tmp_path / "zm.json"
+    p_zm.write_text(json.dumps(spec_zm), encoding="utf-8")
+
+    rc_ok, out_ok = _run_json("cots_envelope_check.py", ["--input", str(p_zm), "--allow-self-attested"])
+    assert rc_ok == 0 and out_ok["status"] == "PASS"
+    assert out_ok["zone_matrix_summary"] == {
+        "defined_zones": ["cold_chamber", "warm_rack"],
+        "used_zones": ["cold_chamber", "warm_rack"],
+        "unused_zones": [],
+    }
+    env = _assert_valid_envelope(out_ok, "cots_envelope")
+    assert "zone_matrix" in env["checked_items"]
+    assert "zone:cold_chamber" in env["modes_checked"]
+    assert "zone:warm_rack/run" in env["modes_checked"]
+
+    # --expand-zones-only produces clean standard operating_modes JSON valid against schema!
+    rc_exp, exp_doc = _run_json("cots_envelope_check.py", ["--input", str(p_zm), "--expand-zones-only"])
+    assert rc_exp == 0 and "zone_matrix" not in exp_doc
+    assert not list(cots_val.iter_errors(exp_doc))
+    assert len(exp_doc["items"][2]["operating_modes"]) == 3
+
+    # Exceeding warm_rack rating fails cleanly
+    spec_fail = copy.deepcopy(spec_zm)
+    spec_fail["items"][1]["rated"]["V_max_V"] = 12
+    p_fl = tmp_path / "zm_fail.json"
+    p_fl.write_text(json.dumps(spec_fail), encoding="utf-8")
+    rc_fl, out_fl = _run_json("cots_envelope_check.py", ["--input", str(p_fl), "--allow-self-attested"])
+    assert rc_fl == 2 and out_fl["status"] == "FAIL" and "PSU_WARM" in out_fl["failed_items"]
+
+    # Fail-closed coverage errors: unassigned item, unknown zone, zone without zone_matrix, zone+zones
+    bad_unassigned = copy.deepcopy(spec_zm)
+    bad_unassigned["items"][0].pop("zone")
+    bad_unknown = copy.deepcopy(spec_zm)
+    bad_unknown["items"][0]["zone"] = "missing_zone"
+    bad_no_matrix = {"items": [copy.deepcopy(spec_zm["items"][0])]}
+    bad_both = copy.deepcopy(spec_zm)
+    bad_both["items"][0]["zones"] = ["cold_chamber"]
+    for idx, bad in enumerate((bad_unassigned, bad_unknown, bad_no_matrix, bad_both)):
+        bp = tmp_path / f"zm_bad_{idx}.json"
+        bp.write_text(json.dumps(bad), encoding="utf-8")
+        rc_b, out_b = _run_json("cots_envelope_check.py", ["--input", str(bp), "--allow-self-attested"])
+        assert rc_b == 64 and out_b["error_code"] == "SCHEMA_ERROR", (idx, rc_b, out_b)

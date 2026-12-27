@@ -627,6 +627,159 @@ def _check_safety_interlocks(interlocks: list[dict[str, Any]]) -> dict[str, Any]
     return {"status": _worst_status(statuses), "count": len(results), "results": results}
 
 
+def expand_zone_matrix(spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Expand a compact top-level `zone_matrix` + per-item `zone`/`zones` into standard `item.operating_modes`.
+
+    Returns (expanded_spec, zone_summary_or_None). Pure stdlib, fail-closed on missing/unknown zones.
+    """
+    if not isinstance(spec, dict):
+        raise ValueError("Specification must be a JSON object")
+    zm = spec.get("zone_matrix")
+    items = spec.get("items")
+
+    if zm is None:
+        if isinstance(items, list):
+            for idx, it in enumerate(items):
+                if isinstance(it, dict) and (it.get("zone") is not None or it.get("zones") is not None):
+                    raise ValueError(
+                        f"items[{idx}] declares 'zone'/'zones' without top-level 'zone_matrix'."
+                    )
+        return spec, None
+
+    if not isinstance(zm, dict) or not zm:
+        raise ValueError("'zone_matrix' must be a non-empty object mapping zone_name -> operating block or {modes: [...]}")
+
+    normalized_zones: dict[str, list[dict[str, Any]]] = {}
+    for raw_zname, zdef in zm.items():
+        if not isinstance(raw_zname, str) or not raw_zname.strip() or raw_zname != raw_zname.strip():
+            raise ValueError(f"zone_matrix key {raw_zname!r} must be a non-empty trimmed string")
+        if not isinstance(zdef, dict) or not zdef:
+            raise ValueError(f"zone_matrix[{raw_zname!r}] must be a non-empty object")
+        if "modes" in zdef:
+            _validate_allowed_keys(zdef, {"modes"}, f"zone_matrix[{raw_zname!r}]")
+            raw_modes = zdef["modes"]
+            if not isinstance(raw_modes, list) or not raw_modes:
+                raise ValueError(f"zone_matrix[{raw_zname!r}].modes must be a non-empty list")
+            seen_mn: set[str] = set()
+            mode_list: list[dict[str, Any]] = []
+            for mi, mobj in enumerate(raw_modes):
+                if not isinstance(mobj, dict):
+                    raise ValueError(f"zone_matrix[{raw_zname!r}].modes[{mi}] must be an object")
+                mname = mobj.get("name")
+                if not isinstance(mname, str) or not mname.strip():
+                    raise ValueError(f"zone_matrix[{raw_zname!r}].modes[{mi}] requires non-empty 'name'")
+                if mname in seen_mn:
+                    raise ValueError(f"zone_matrix[{raw_zname!r}].modes: duplicate mode name {mname!r}")
+                seen_mn.add(mname)
+                if "prohibited_environments" in mobj:
+                    raise ValueError(
+                        f"zone_matrix[{raw_zname!r}].modes[{mname}]: 'prohibited_environments' is valid only inside 'rated'"
+                    )
+                if "active" in mobj:
+                    _require_bool(mobj["active"], f"zone_matrix[{raw_zname!r}].modes[{mname}].active")
+                _norm_tags(mobj.get("environments"), f"zone_matrix[{raw_zname!r}].modes[{mname}].environments")
+                _parse_channels(
+                    mobj,
+                    f"zone_matrix[{raw_zname!r}].modes[{mname}]",
+                    allow_prohibited=False,
+                    skip_keys={"name", "active"},
+                )
+                entry = dict(mobj)
+                entry["name"] = f"zone:{raw_zname}/{mname}"
+                mode_list.append(entry)
+            normalized_zones[raw_zname] = mode_list
+        else:
+            if "prohibited_environments" in zdef:
+                raise ValueError(
+                    f"zone_matrix[{raw_zname!r}]: 'prohibited_environments' is valid only inside 'rated'"
+                )
+            _norm_tags(zdef.get("environments"), f"zone_matrix[{raw_zname!r}].environments")
+            _parse_channels(zdef, f"zone_matrix[{raw_zname!r}]", allow_prohibited=False)
+            entry = dict(zdef)
+            entry["name"] = f"zone:{raw_zname}"
+            normalized_zones[raw_zname] = [entry]
+
+    if not isinstance(items, list) or not items:
+        raise ValueError("'items' must be a non-empty list")
+
+    used_zones: set[str] = set()
+    expanded_items: list[dict[str, Any]] = []
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            raise ValueError(f"items[{idx}] must be an object")
+        cid = it.get("id") or f"items[{idx}]"
+        z_single = it.get("zone")
+        z_multi = it.get("zones")
+        has_explicit_modes = it.get("operating_modes") is not None
+
+        if z_single is not None and z_multi is not None:
+            raise ValueError(f"{cid}: cannot specify both 'zone' and 'zones'")
+        if (z_single is not None or z_multi is not None) and has_explicit_modes:
+            raise ValueError(f"{cid}: cannot combine 'zone'/'zones' with explicit 'operating_modes'")
+
+        if z_single is None and z_multi is None:
+            if not has_explicit_modes:
+                raise ValueError(
+                    f"{cid}: top-level 'zone_matrix' requires every item to assign 'zone'/'zones' "
+                    f"(from {sorted(normalized_zones)}) or explicit 'operating_modes' (fail-closed coverage)."
+                )
+            expanded_items.append(dict(it))
+            continue
+
+        if z_single is not None:
+            if not isinstance(z_single, str) or not z_single.strip():
+                raise ValueError(f"{cid}.zone must be a non-empty string")
+            item_zones = [z_single.strip()]
+        else:
+            if not isinstance(z_multi, list) or not z_multi or not all(isinstance(z, str) and z.strip() for z in z_multi):
+                raise ValueError(f"{cid}.zones must be a non-empty list of zone names")
+            item_zones = [z.strip() for z in z_multi]
+            if len(set(item_zones)) != len(item_zones):
+                raise ValueError(f"{cid}.zones contains duplicate zone names: {item_zones}")
+
+        unknown_z = [z for z in item_zones if z not in normalized_zones]
+        if unknown_z:
+            raise ValueError(
+                f"{cid}: references unknown zone(s) {unknown_z}; defined zone_matrix keys: {sorted(normalized_zones)}"
+            )
+
+        gen_modes: list[dict[str, Any]] = []
+        for z in item_zones:
+            used_zones.add(z)
+            for m_tpl in normalized_zones[z]:
+                gen_modes.append(dict(m_tpl))
+
+        new_it = {k: v for k, v in it.items() if k not in ("zone", "zones")}
+        # Honor item.inactive_in_modes on zone-generated modes when global operating_modes is absent
+        inact_raw = new_it.get("inactive_in_modes")
+        if inact_raw is not None and spec.get("operating_modes") is None:
+            if not isinstance(inact_raw, list) or not all(isinstance(x, str) and x.strip() for x in inact_raw):
+                raise ValueError(f"{cid}.inactive_in_modes must be a list of non-empty mode names")
+            gen_names = {m["name"] for m in gen_modes}
+            inact_clean = {x.strip() for x in inact_raw}
+            unknown_inact = sorted(inact_clean - gen_names)
+            if unknown_inact:
+                raise ValueError(
+                    f"{cid}.inactive_in_modes references unknown mode(s) {unknown_inact}; "
+                    f"generated zone modes: {sorted(gen_names)}"
+                )
+            for m in gen_modes:
+                if m["name"] in inact_clean:
+                    m["active"] = False
+            new_it.pop("inactive_in_modes", None)
+        new_it["operating_modes"] = gen_modes
+        expanded_items.append(new_it)
+
+    expanded_spec = {k: v for k, v in spec.items() if k != "zone_matrix"}
+    expanded_spec["items"] = expanded_items
+    summary = {
+        "defined_zones": sorted(normalized_zones),
+        "used_zones": sorted(used_zones),
+        "unused_zones": sorted(set(normalized_zones) - used_zones),
+    }
+    return expanded_spec, summary
+
+
 def check_cots_envelope(
     spec: dict[str, Any],
     *,
@@ -640,9 +793,11 @@ def check_cots_envelope(
         raise ValueError("Specification must be a JSON object")
     _validate_allowed_keys(
         spec,
-        {"operating_envelope", "operating_modes", "items", "safety_interlocks", "revision", "cad_sha256", "provenance"},
+        {"operating_envelope", "operating_modes", "zone_matrix", "items", "safety_interlocks", "revision", "cad_sha256", "provenance"},
         "cots_envelope",
     )
+    in_sha_orig = input_sha256 or tc.hash_canonical_json(spec)
+    spec, zone_summary = expand_zone_matrix(spec)
     top_prov = tc.validate_provenance_map(spec.get("provenance"), "cots_envelope.provenance")
     cad_sha = tc.normalize_sha256(spec.get("cad_sha256"), "cots_envelope.cad_sha256")
     revision = spec.get("revision")
@@ -1083,6 +1238,8 @@ def check_cots_envelope(
                 else:
                     eff_envs = default_envs | item_envs | m_envs
                 eff_modes.append((mname, is_act, m_op, eff_envs))
+                if mname not in modes_checked:
+                    modes_checked.append(mname)
 
             # Validate margin/warn/derating keys against union of all modes' active channels
             all_mode_channels: dict[tuple[str, str], tuple[str, Fraction]] = {}
@@ -1201,8 +1358,12 @@ def check_cots_envelope(
     if top_assumed:
         overall_prov = _worst_status([overall_prov, "INCONCLUSIVE"])
     assumed_all = tc.dedupe_strings(assumed_all + top_assumed)
-    checked_items = ["cots_operating_envelope"] + (["safety_interlocks"] if safety_out else [])
-    in_sha = input_sha256 or tc.hash_canonical_json(spec)
+    checked_items = (
+        ["cots_operating_envelope"]
+        + (["zone_matrix"] if zone_summary is not None else [])
+        + (["safety_interlocks"] if safety_out else [])
+    )
+    in_sha = in_sha_orig
     out: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "check": CHECK_NAME,
@@ -1223,6 +1384,8 @@ def check_cots_envelope(
         },
         "items": item_results,
     }
+    if zone_summary is not None:
+        out["zone_matrix_summary"] = zone_summary
     if assumed_all:
         out["assumed_parameters"] = assumed_all
     if safety_out is not None:
@@ -1330,6 +1493,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Allow self_attested items without evidence_file to exit 0 (default emits WARN / exit 3)",
     )
+    p.add_argument(
+        "--expand-zones-only",
+        action="store_true",
+        help="Expand top-level zone_matrix + per-item zone/zones into standard operating_modes JSON and exit 0",
+    )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
         ns = p.parse_args(args_list)
@@ -1351,6 +1519,16 @@ def main(argv: list[str] | None = None) -> int:
             text = in_path.read_text(encoding="utf-8")
             base_dir = Path(ns.base_dir) if ns.base_dir else in_path.resolve().parent
         raw = _loads_exact(text)
+        if ns.expand_zones_only:
+            expanded, _ = expand_zone_matrix(raw)
+
+            def _dec_default(o: Any) -> Any:
+                if isinstance(o, Decimal):
+                    return float(o)
+                raise TypeError(type(o).__name__)
+
+            print(json.dumps(expanded, indent=2, allow_nan=False, default=_dec_default))
+            return 0
         payload = check_cots_envelope(
             raw,
             base_dir=base_dir,

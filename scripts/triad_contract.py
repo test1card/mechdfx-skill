@@ -40,7 +40,7 @@ from typing import Any
 SCHEMA_VERSION = "1.0"
 CHECK_NAME = "triad_contract"
 TOOL_NAME = "mechdfx"
-TOOL_VERSION = "0.6.0"
+TOOL_VERSION = "0.7.0"
 TRIAD_ENVELOPE_SCHEMA = "triad_envelope.v1"
 TRIAD_REQUIREMENT_SCHEMA = "triad_requirement.v1"
 TRIAD_VCRM_SCHEMA = "triad_vcrm.v1"
@@ -49,6 +49,7 @@ WORKING_CLEARANCE_CAD_SCHEMA = "working_clearance_cad.v1"
 SCHEMAS_DIR = Path(__file__).resolve().parent.parent / "schemas"
 REQUIREMENT_SCHEMA_FILE = SCHEMAS_DIR / "triad_requirement.schema.json"
 CLEARANCE_SCHEMA_FILE = SCHEMAS_DIR / "working_clearance_cad.schema.json"
+QUANTITY_CATALOG_FILE = SCHEMAS_DIR / "quantity_catalog.json"
 
 EXIT_CODES = {
     "PASS": 0,
@@ -93,16 +94,68 @@ CANONICAL_CHECK_TYPES: tuple[str, ...] = (
 )
 CANONICAL_CHECK_TYPE_SET = frozenset(CANONICAL_CHECK_TYPES)
 
-CANONICAL_UNITS = frozenset({
-    "m", "mm", "um",
-    "N", "mN",
-    "Pa", "kPa", "MPa",
-    "W", "mW",
-    "K", "degC",
-    "Hz", "mHz",
-    "kg", "g",
-    "dimensionless",
-})
+def load_quantity_catalog() -> dict[str, Any]:
+    """Load the frozen Triad 1.2 quantity & unit catalog (schemas/quantity_catalog.json)."""
+    return json.loads(QUANTITY_CATALOG_FILE.read_text(encoding="utf-8"))
+
+
+def _init_quantity_catalog() -> tuple[frozenset[str], dict[str, str], tuple[tuple[str, str], ...]]:
+    cat = load_quantity_catalog()
+    unit_to_dim: dict[str, str] = {}
+    for dim_name, dim_spec in cat.get("dimensions", {}).items():
+        for u_name in dim_spec.get("units", {}):
+            unit_to_dim[str(u_name)] = str(dim_name)
+    raw_suffixes = cat.get("metric_suffix_dimensions", {})
+    # Sort longest-suffix-first so _mm2 matches before _m, _m2K_per_W before _W, _deltaK before _K, etc.
+    suffixes = tuple(
+        sorted(
+            ((str(suf), str(dim)) for suf, dim in raw_suffixes.items()),
+            key=lambda kv: (-len(kv[0]), kv[0]),
+        )
+    )
+    return frozenset(unit_to_dim.keys()), unit_to_dim, suffixes
+
+
+CANONICAL_UNITS, UNIT_TO_DIMENSION, METRIC_SUFFIX_DIMENSIONS = _init_quantity_catalog()
+
+_METRIC_SEMANTIC_PREFIXES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:contact_area|cross_section_area|bearing_area)(?:$|_)"), "area"),
+    (re.compile(r"^(?:heat_load|heat_leak|heat_input|heat_dissipation|heat_flow)(?:$|_)"), "power"),
+    (re.compile(r"^(?:energy_budget|stored_energy|impact_energy|thermal_energy)(?:$|_)"), "energy"),
+)
+
+
+def infer_metric_dimension(metric: str) -> str | None:
+    """Infer the physical dimension implied by a metric name from catalog suffixes (or unambiguous prefixes)."""
+    m = metric.strip()
+    if not m:
+        return None
+    for suffix, dim in METRIC_SUFFIX_DIMENSIONS:
+        if m.endswith(suffix):
+            return dim
+    low = m.lower()
+    if "_per_" in low or "_ratio" in low or "_flux" in low:
+        return None
+    for pat, dim in _METRIC_SEMANTIC_PREFIXES:
+        if pat.search(low):
+            return dim
+    return None
+
+
+def validate_metric_unit_dimension(metric: str, unit: str, context: str = "criterion") -> None:
+    """Fail-closed dimensional check: reject (metric, unit) pairs with incompatible physical dimensions."""
+    u_clean = unit.strip()
+    if u_clean not in CANONICAL_UNITS:
+        raise ValueError(
+            f"{context}.unit must be a canonical physical unit in {sorted(CANONICAL_UNITS)}, got {unit!r}"
+        )
+    unit_dim = UNIT_TO_DIMENSION[u_clean]
+    metric_dim = infer_metric_dimension(metric)
+    if metric_dim is not None and metric_dim != unit_dim:
+        raise ValueError(
+            f"{context}: dimensional mismatch — metric {metric.strip()!r} implies dimension "
+            f"{metric_dim!r}, incompatible with unit {u_clean!r} (dimension {unit_dim!r})."
+        )
 VALID_UPSTREAM_CAD_STATUSES = frozenset({"PASS", "DIAGNOSTIC", "WARN", "INCONCLUSIVE", "FAIL"})
 
 VERIFICATION_METHODS = frozenset({
@@ -689,6 +742,7 @@ def validate_triad_requirement(req: dict[str, Any], context: str = "triad_requir
     unit = crit.get("unit")
     if not isinstance(unit, str) or unit.strip() not in CANONICAL_UNITS:
         raise ValueError(f"{context}.criterion.unit must be a canonical physical unit in {sorted(CANONICAL_UNITS)}, got {unit!r}")
+    validate_metric_unit_dimension(crit["metric"], unit, f"{context}.criterion")
     op = crit.get("op")
     if op not in CRITERION_OPS:
         raise ValueError(f"{context}.criterion.op must be one of {sorted(CRITERION_OPS)}")

@@ -41,7 +41,11 @@ import json
 import math
 import numbers
 import os
+import signal
+import subprocess
 import sys
+import tempfile
+import time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -98,7 +102,64 @@ DEFAULT_MIN_SUBSTEP_MM = 0.25
 DEFAULT_KERNEL_TOL_MM = 1e-6
 MAX_SWEEP_EVALS = 2000
 MAX_CLEARANCE_STATIONS = 5000
+MAX_PAIR_TIMEOUT_RESTARTS = 8
+AUDIT_PHASES = (
+    "import",
+    "validity",
+    "detached",
+    "static_pairs",
+    "trajectory_sweep",
+    "tool_access",
+    "support_checks",
+    "clearance_profiles",
+)
 BEARING_MECHANISMS = ("contact", "threaded_fastener", "interference_fit")
+
+
+class _PhaseReporter:
+    """Flushed stderr phase logger and line-buffered JSONL progress writer for parent-guarded timeouts."""
+
+    def __init__(self, *, profile_phases: bool = False, progress_file: Path | None = None) -> None:
+        self.profile_phases = profile_phases
+        self.progress_file = progress_file
+        self.timings: dict[str, float] = {}
+        self._starts: dict[str, float] = {}
+        self._fh = open(progress_file, "a", encoding="utf-8") if progress_file is not None else None
+
+    def close(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def emit(self, event: str, **data: Any) -> None:
+        if self._fh is not None:
+            rec = {"event": event, "t": time.monotonic(), **data}
+            try:
+                self._fh.write(json.dumps(rec, allow_nan=False) + "\n")
+                self._fh.flush()
+            except OSError:
+                pass
+
+    def phase_start(self, phase: str, detail: str = "") -> None:
+        self._starts[phase] = time.perf_counter()
+        if self.profile_phases:
+            suffix = f" ({detail})" if detail else ""
+            print(f"[cad_dfa_audit] phase={phase} start{suffix}", file=sys.stderr, flush=True)
+        self.emit("phase_start", phase=phase, detail=detail)
+
+    def phase_end(self, phase: str, detail: str = "") -> float:
+        t0 = self._starts.pop(phase, None)
+        dt = round(time.perf_counter() - t0, 4) if t0 is not None else 0.0
+        self.timings[phase] = round(self.timings.get(phase, 0.0) + dt, 4)
+        if self.profile_phases:
+            suffix = f" ({detail})" if detail else ""
+            print(f"[cad_dfa_audit] phase={phase} done elapsed={dt:.3f}s{suffix}", file=sys.stderr, flush=True)
+        self.emit("phase_end", phase=phase, elapsed_s=dt, detail=detail)
+        return dt
 
 FREECAD_PROBE_PATHS = (
     "/usr/lib/freecad/lib",
@@ -700,14 +761,20 @@ class _FreeCADBackend:
         self.Import = import_mod
         self.bop_warning_count = 0
 
-    def _validate_solid(self, sh: Any, label: str) -> Any:
+    def is_valid_solid(self, sh: Any) -> tuple[bool, str | None]:
         if sh is None or sh.isNull() or not sh.Solids:
-            raise OCCTKernelError(f"Loaded part '{label}' contains no valid solid")
+            return False, "contains no valid solid"
         if hasattr(sh, "isValid") and not sh.isValid():
-            raise OCCTKernelError(f"Loaded part '{label}' has invalid B-Rep topology")
+            return False, "invalid B-Rep topology"
+        return True, None
+
+    def _validate_solid(self, sh: Any, label: str) -> Any:
+        ok, why = self.is_valid_solid(sh)
+        if not ok:
+            raise OCCTKernelError(f"Loaded part '{label}' has {why}")
         return sh
 
-    def load_step(self, step_path: Path) -> dict[str, Any]:
+    def load_step(self, step_path: Path, *, validate: bool = True) -> dict[str, Any]:
         doc_name = f"mechdfx_step_{abs(hash(str(step_path))) % 10_000_000}"
         doc_pref = None
         old_dup_labels = None
@@ -740,7 +807,7 @@ class _FreeCADBackend:
                     raise OCCTKernelError(f"Failed resolving world shape for '{label}': {exc}") from exc
                 if sh.isNull() or not sh.Solids:
                     return
-                raw_items.append((label, self._validate_solid(sh, label)))
+                raw_items.append((label, self._validate_solid(sh, label) if validate else sh))
 
             def walk(root: Any, obj: Any, sub_prefix: str, visited: set[str]) -> None:
                 tid = getattr(obj, "TypeId", "")
@@ -812,13 +879,13 @@ class _FreeCADBackend:
             "solid_count": len(solids),
         }
 
-    def load_single_step_shape(self, step_path: Path) -> Any:
+    def load_single_step_shape(self, step_path: Path, *, validate: bool = True) -> Any:
         sh = self.Part.Shape()
         try:
             sh.read(str(step_path))
         except Exception as exc:
             raise OCCTKernelError(f"FreeCAD failed to read STEP shape '{step_path}': {exc}") from exc
-        return self._validate_solid(sh, step_path.name)
+        return self._validate_solid(sh, step_path.name) if validate else sh
 
     def max_tolerance(self, shape: Any) -> float:
         try:
@@ -1230,11 +1297,17 @@ class _OCPBackend:
             "solid_count": len(solids),
         }
 
-    def _validate_solid(self, shape: Any, label: str) -> Any:
+    def is_valid_solid(self, shape: Any) -> tuple[bool, str | None]:
         if not self._has_solids(shape):
-            raise OCCTKernelError(f"Loaded part '{label}' contains no solids")
+            return False, "contains no solids"
         if not self._Analyzer(shape).IsValid():
-            raise OCCTKernelError(f"Loaded part '{label}' has invalid B-Rep topology")
+            return False, "invalid B-Rep topology"
+        return True, None
+
+    def _validate_solid(self, shape: Any, label: str) -> Any:
+        ok, why = self.is_valid_solid(shape)
+        if not ok:
+            raise OCCTKernelError(f"Loaded part '{label}' has {why}")
         return shape
 
     def max_tolerance(self, shape: Any) -> float:
@@ -1257,7 +1330,7 @@ class _OCPBackend:
                 pass
         return 1e-7
 
-    def _load_step_xcaf(self, step_path: Path) -> dict[str, Any] | None:
+    def _load_step_xcaf(self, step_path: Path, *, validate: bool = True) -> dict[str, Any] | None:
         """Canonical direct STEPCAFControl_Reader + XCAFDoc_ShapeTool loader (preserves names, placements & mm units)."""
         scc = self._imp_opt("STEPCAFControl")
         xd = self._imp_opt("XCAFDoc")
@@ -1335,7 +1408,7 @@ class _OCPBackend:
             if not acc_loc.IsIdentity():
                 sh = sh.Moved(acc_loc)
             nm = inst_name or get_name(lbl) or "solid"
-            raw_items.append((nm, self._validate_solid(sh, nm)))
+            raw_items.append((nm, self._validate_solid(sh, nm) if validate else sh))
 
         free_seq = seq_cls()
         stool.GetFreeShapes(free_seq)
@@ -1343,9 +1416,9 @@ class _OCPBackend:
             walk(free_seq.Value(i), tl.TopLoc_Location(), "")
         return _allocate_unique_labels(raw_items) if raw_items else None
 
-    def load_step(self, step_path: Path) -> dict[str, Any]:
+    def load_step(self, step_path: Path, *, validate: bool = True) -> dict[str, Any]:
         # 1. Canonical direct XCAF loader (preserves names, nested placements & locked mm units)
-        xcaf_shapes = self._load_step_xcaf(step_path)
+        xcaf_shapes = self._load_step_xcaf(step_path, validate=validate)
         if xcaf_shapes:
             return xcaf_shapes
 
@@ -1366,7 +1439,7 @@ class _OCPBackend:
                         lloc = getattr(node, "location", None)
                         wsh = node.moved(gloc * lloc.inverse()).wrapped if (gloc and lloc) else wrapped
                         lbl = (getattr(node, "label", "") or "solid").strip()
-                        raw_items.append((lbl, self._validate_solid(wsh, lbl)))
+                        raw_items.append((lbl, self._validate_solid(wsh, lbl) if validate else wsh))
                     for ch in children:
                         walk(ch)
                     return
@@ -1377,7 +1450,7 @@ class _OCPBackend:
                 if gloc is not None and lloc is not None:
                     wrapped = node.moved(gloc * lloc.inverse()).wrapped
                 lbl = (getattr(node, "label", "") or "solid").strip()
-                raw_items.append((lbl, self._validate_solid(wrapped, lbl)))
+                raw_items.append((lbl, self._validate_solid(wrapped, lbl) if validate else wrapped))
 
             walk(asm)
             if raw_items:
@@ -1404,12 +1477,12 @@ class _OCPBackend:
         idx = 0
         while exp.More():
             key = f"solid_{idx}"
-            raw_items.append((key, self._validate_solid(exp.Current(), key)))
+            raw_items.append((key, self._validate_solid(exp.Current(), key) if validate else exp.Current()))
             idx += 1
             exp.Next()
         return _allocate_unique_labels(raw_items)
 
-    def load_single_step_shape(self, step_path: Path) -> Any:
+    def load_single_step_shape(self, step_path: Path, *, validate: bool = True) -> Any:
         self._lock_mm_units()
         reader = self._STEPReader()
         self._lock_mm_units(reader=reader)
@@ -1418,7 +1491,8 @@ class _OCPBackend:
             raise OCCTKernelError(f"OCP STEPControl_Reader failed to read {step_path}")
         self._lock_mm_units(reader=reader)
         reader.TransferRoots()
-        return self._validate_solid(reader.OneShape(), step_path.name)
+        one = reader.OneShape()
+        return self._validate_solid(one, step_path.name) if validate else one
 
     def bbox(self, shape: Any) -> tuple[float, float, float, float, float, float]:
         box = self._Bnd_Box()
@@ -2059,11 +2133,19 @@ def audit_assembly(
     cad_sha256: str | None = None,
     geometry_files_sha256: dict[str, str] | None = None,
     input_sha256: str | None = None,
+    reporter: _PhaseReporter | None = None,
+    skip_static_pairs: set[frozenset[str]] | None = None,
+    validity_issues: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic 3D checks on loaded OCCT solid shapes + validated assembly plan."""
     validate_assembly_plan(plan)
     if not shapes:
         raise ValueError("No solid bodies loaded from STEP input")
+
+    rep = reporter or _PhaseReporter()
+    skip_pairs = skip_static_pairs or set()
+    invalid_parts_list: list[dict[str, str]] = list(validity_issues or [])
+    invalid_part_set: set[str] = {str(x["part"]) for x in invalid_parts_list if isinstance(x, dict) and x.get("part")}
 
     vol_tol = float(plan.get("vol_tol_mm3", DEFAULT_VOL_TOL_MM3))
     min_substep = float(plan.get("min_substep_mm", DEFAULT_MIN_SUBSTEP_MM))
@@ -2074,6 +2156,7 @@ def audit_assembly(
     sliver_vol = min(1e-12, 0.01 * vol_tol)
 
     part_names = sorted(shapes)
+    rep.emit("parts_loaded", parts=part_names, backend=backend.name)
 
     # Expand exact names & globs fail-closed before running geometry
     ground_parts = _expand_part_patterns(list(plan.get("ground_parts", [])), part_names, "ground_parts")
@@ -2158,50 +2241,76 @@ def audit_assembly(
     # ------------------------------------------------------------------
     # 0. Automatic fail-closed disconnected multisolid body check
     # ------------------------------------------------------------------
+    rep.phase_start("detached", f"parts={len(part_names)}")
     disconnected_parts: list[dict[str, Any]] = []
     disc_status = "PASS"
     if check_disc and hasattr(backend, "extract_solids"):
         for pname in part_names:
-            if pname in allow_multisolid:
+            if pname in allow_multisolid or pname in invalid_part_set:
                 continue
+            rep.emit("item_start", phase="detached", item=pname)
             dc = _check_disconnected_solids(backend, shapes[pname], disc_tol)
             if dc["disconnected"]:
-                disconnected_parts.append({
+                d_rec = {
                     "part": pname,
                     "solid_count": dc["solid_count"],
                     "component_count": dc["component_count"],
                     "min_component_gap_mm": dc["min_component_gap_mm"],
-                })
+                }
+                disconnected_parts.append(d_rec)
+                rep.emit("detached_defect", defect=d_rec)
         if disconnected_parts:
             disc_status = "FAIL"
+    rep.phase_end("detached", f"defects={len(disconnected_parts)}")
 
     # ------------------------------------------------------------------
     # 1. Static final-state collision check
     # ------------------------------------------------------------------
-    static_collisions = []
-    allowed_hits = []
+    candidate_static_pairs: list[tuple[str, str]] = []
+    unchecked_invalid_pairs: list[list[str]] = []
     for i in range(len(part_names)):
         for j in range(i + 1, len(part_names)):
             na, nb = part_names[i], part_names[j]
             if not _aabb_overlap(bboxes[na], bboxes[nb], pair_pad(na, nb)):
                 continue
-            vol = backend.common_volume(shapes[na], shapes[nb])
-            if vol > vol_tol:
-                pair_key = frozenset((na, nb))
-                if pair_key in allowed_pairs:
-                    allowed_hits.append({
-                        "parts": [na, nb],
-                        "overlap_volume_mm3": vol,
-                        "reason": allowed_pairs[pair_key]["reason"],
-                    })
-                else:
-                    static_collisions.append({"parts": [na, nb], "overlap_volume_mm3": vol})
-    static_status = "PASS" if not static_collisions else "FAIL"
+            if na in invalid_part_set or nb in invalid_part_set:
+                unchecked_invalid_pairs.append([na, nb])
+                continue
+            candidate_static_pairs.append((na, nb))
+
+    rep.phase_start("static_pairs", f"candidates={len(candidate_static_pairs)}")
+    rep.emit("static_candidates", pairs=[[na, nb] for na, nb in candidate_static_pairs])
+    static_collisions = []
+    allowed_hits = []
+    for na, nb in candidate_static_pairs:
+        pair_key = frozenset((na, nb))
+        if pair_key in skip_pairs:
+            continue
+        rep.emit("pair_start", pair=[na, nb])
+        vol = backend.common_volume(shapes[na], shapes[nb])
+        hit_rec: dict[str, Any] | None = None
+        allow_rec: dict[str, Any] | None = None
+        if vol > vol_tol:
+            if pair_key in allowed_pairs:
+                allow_rec = {
+                    "parts": [na, nb],
+                    "overlap_volume_mm3": vol,
+                    "reason": allowed_pairs[pair_key]["reason"],
+                }
+                allowed_hits.append(allow_rec)
+            else:
+                hit_rec = {"parts": [na, nb], "overlap_volume_mm3": vol}
+                static_collisions.append(hit_rec)
+        rep.emit("pair_done", pair=[na, nb], collision=hit_rec, allowed=allow_rec)
+    static_status = "FAIL" if static_collisions else ("INCONCLUSIVE" if (unchecked_invalid_pairs or skip_pairs) else "PASS")
+    rep.phase_end("static_pairs", f"collisions={len(static_collisions)}")
 
     # ------------------------------------------------------------------
     # 2. Ordered linear trajectory sweep T_i(s) on FULL [0, distance_mm]
     #    Supports both single-part and subassembly group steps (parts: [...])
     # ------------------------------------------------------------------
+    if resolved_steps:
+        rep.phase_start("trajectory_sweep", f"steps={len(resolved_steps)}")
     installed: list[str] = [gp for gp in ground_parts if gp not in seen_scheduled]
     unscheduled_non_ground = sorted(
         p for p in part_names if resolved_steps and p not in seen_scheduled and p not in ground_parts
@@ -2447,10 +2556,13 @@ def audit_assembly(
     if resolved_steps and positive_sweep_count == 0 and len(part_names) > len(ground_set):
         zero_dist_unverified = True
         sweep_statuses.append("INCONCLUSIVE")
+    if resolved_steps:
+        rep.phase_end("trajectory_sweep", f"steps={len(sweep_results)}")
 
     # ------------------------------------------------------------------
     # 3. 3D Tool-envelope clearance (cylinder, stepped_cylinder, line_segment_cylinder, wrench_arc, full_revolution)
     # ------------------------------------------------------------------
+    rep.phase_start("tool_access", f"checks={len(resolved_tools)}")
     # G1: map each occurrence and step ID to its step_index (-1 for unscheduled ground_parts) so simultaneous
     # group steps include ALL group members identically regardless of member ordering!
     part_to_step: dict[str, int] = {}
@@ -2562,10 +2674,12 @@ def audit_assembly(
             "status": t_status,
             "collisions": t_hits,
         })
+    rep.phase_end("tool_access", f"checks={len(tool_results)}")
 
     # ------------------------------------------------------------------
     # 4. Grounded directed support graph + immediate directional bearing engagement
     # ------------------------------------------------------------------
+    rep.phase_start("support_checks", f"checks={len(resolved_supports)}")
     support_results = []
     support_statuses: list[str] = []
     support_graph_summary: dict[str, Any] = {
@@ -2730,10 +2844,12 @@ def audit_assembly(
                 )
     else:
         checks_not_configured.append("support_checks")
+    rep.phase_end("support_checks", f"checks={len(support_results)}")
 
     # ------------------------------------------------------------------
     # 5. Full-axis clearance profile gap(z) (emits stations + conservative threshold + AABB prefilter)
     # ------------------------------------------------------------------
+    rep.phase_start("clearance_profiles", f"profiles={len(resolved_profiles)}")
     profile_results = []
     profile_statuses: list[str] = []
     axis_map = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
@@ -2922,14 +3038,26 @@ def audit_assembly(
             "pair_closest_points_mm": {k: pair_closest_points[k] for k in sorted(pair_closest_points)},
             "reason": p_reason,
         })
+    rep.phase_end("clearance_profiles", f"profiles={len(profile_results)}")
 
-    partial_audit = bool(checks_not_configured) or zero_dist_unverified
+    partial_audit = bool(checks_not_configured) or zero_dist_unverified or bool(invalid_parts_list)
     section_statuses = [disc_status, static_status, *sweep_statuses, *tool_statuses, *support_statuses, *profile_statuses]
+    if invalid_parts_list:
+        section_statuses.append("INCONCLUSIVE")
     if len(checks_evaluated) == 1 and not allow_static_only:
         section_statuses.append("INCONCLUSIVE")
 
     overall = _worst_status(section_statuses)
     open_lims: list[str] = []
+    if invalid_parts_list:
+        bad_names = [x["part"] for x in invalid_parts_list]
+        open_lims.append(
+            f"B-Rep validity failed on {len(invalid_parts_list)} solid(s): {bad_names}; affected Boolean pairs skipped."
+        )
+    if unchecked_invalid_pairs:
+        open_lims.append(
+            f"Skipped {len(unchecked_invalid_pairs)} static pair(s) involving invalid B-Rep solid(s)."
+        )
     if unscheduled_non_ground:
         open_lims.append(f"Unscheduled non-ground parts omitted from assembly_steps: {unscheduled_non_ground}.")
     if zero_dist_unverified:
@@ -2957,6 +3085,7 @@ def audit_assembly(
         "unscheduled_parts": unscheduled_non_ground,
         "parts_loaded": part_names,
         "vol_tol_mm3": vol_tol,
+        "phase_timings_s": dict(rep.timings),
         "open_limitations": open_lims,
         "disconnected_solids": {
             "status": disc_status,
@@ -2975,6 +3104,10 @@ def audit_assembly(
         "support_checks": support_results,
         "clearance_profiles": profile_results,
     }
+    if invalid_parts_list:
+        out["validity_issues"] = invalid_parts_list
+    if unchecked_invalid_pairs:
+        out["unchecked_pairs"] = unchecked_invalid_pairs
     if assumed_params:
         out["assumed_parameters"] = assumed_params
     if step_sha256 is not None:
@@ -2995,10 +3128,17 @@ def audit_assembly(
     )
 
 
-def load_shapes_for_plan(step_path: Path | None, plan: dict[str, Any], plan_dir: Path, backend: Any) -> dict[str, Any]:
+def load_shapes_for_plan(
+    step_path: Path | None,
+    plan: dict[str, Any],
+    plan_dir: Path,
+    backend: Any,
+    *,
+    validate: bool = True,
+) -> dict[str, Any]:
     shapes: dict[str, Any] = {}
     if step_path is not None:
-        shapes.update(backend.load_step(step_path))
+        shapes.update(backend.load_step(step_path, validate=validate))
     part_files = plan.get("part_files") or {}
     if not isinstance(part_files, dict):
         raise ValueError("part_files must be an object mapping part_name -> relative STEP path")
@@ -3008,8 +3148,29 @@ def load_shapes_for_plan(step_path: Path | None, plan: dict[str, Any], plan_dir:
         p = (plan_dir / rel).resolve()
         if not p.is_file():
             raise ValueError(f"part_files[{pname!r}] does not exist: {p}")
-        shapes[pname] = backend.load_single_step_shape(p)
+        shapes[pname] = backend.load_single_step_shape(p, validate=validate)
     return shapes
+
+
+def _check_shapes_validity(
+    shapes: dict[str, Any],
+    backend: Any,
+    reporter: _PhaseReporter,
+) -> list[dict[str, str]]:
+    """Phase 2 ('validity'): check B-Rep validity per loaded solid and report all invalid parts."""
+    reporter.phase_start("validity", f"parts={len(shapes)}")
+    issues: list[dict[str, str]] = []
+    check_fn = getattr(backend, "is_valid_solid", None)
+    for pname in sorted(shapes):
+        reporter.emit("item_start", phase="validity", item=pname)
+        if check_fn is not None:
+            ok, why = check_fn(shapes[pname])
+            if not ok:
+                rec = {"part": pname, "reason": why or "invalid B-Rep topology"}
+                issues.append(rec)
+                reporter.emit("validity_defect", defect=rec)
+    reporter.phase_end("validity", f"invalid={len(issues)}")
+    return issues
 
 
 def _self_test() -> int:
@@ -3092,6 +3253,409 @@ def _emit_error(
     return EXIT_CODES[status]
 
 
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a worker subprocess and its entire process group cleanly (SIGTERM -> SIGKILL)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=1.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _build_timeout_payload(
+    *,
+    state: dict[str, Any],
+    timeout_s: float | None,
+    pair_timeout_s: float | None,
+    step_sha: str | None,
+    cad_sha: str | None,
+    geom_manifest: dict[str, Any] | None,
+    input_sha: str,
+    revision: Any,
+    reason_prefix: str,
+) -> dict[str, Any]:
+    timed_out_phase = str(state.get("current_phase") or "import")
+    timed_out_item = state.get("current_item")
+    parts_loaded = list(state.get("parts_loaded") or [])
+    validity_issues = list(state.get("validity_issues") or [])
+    detached_defects = list(state.get("detached_defects") or [])
+    collisions = list(state.get("static_collisions") or [])
+    allowed_hits = list(state.get("allowed_hits") or [])
+    candidate_pairs: list[list[str]] = list(state.get("candidate_pairs") or [])
+    checked_set: set[tuple[str, str]] = set(state.get("checked_pairs") or set())
+    timed_out_pairs: list[list[str]] = list(state.get("timed_out_pairs") or [])
+    timed_out_pair_set = {(p[0], p[1]) for p in timed_out_pairs}
+    unchecked_pairs: list[list[str]] = []
+    for p in timed_out_pairs:
+        unchecked_pairs.append(p)
+    for pair in candidate_pairs:
+        key = (pair[0], pair[1])
+        if key not in checked_set and key not in timed_out_pair_set:
+            unchecked_pairs.append(pair)
+
+    open_lims: list[str] = []
+    item_note = f" on item {timed_out_item!r}" if timed_out_item is not None else ""
+    open_lims.append(
+        f"{reason_prefix}: timed_out_phase={timed_out_phase!r}{item_note} "
+        f"(timeout_s={timeout_s}, pair_timeout_s={pair_timeout_s})."
+    )
+    if timed_out_pairs:
+        open_lims.append(f"timed_out_pairs ({len(timed_out_pairs)}): {timed_out_pairs[:20]}")
+    if unchecked_pairs:
+        open_lims.append(
+            f"unchecked_pairs ({len(unchecked_pairs)} static candidate pair(s) not completed): "
+            f"{unchecked_pairs[:20]}"
+        )
+    if validity_issues:
+        open_lims.append(f"B-Rep validity failed on {len(validity_issues)} solid(s): {[x['part'] for x in validity_issues]}")
+
+    completed_phases = [ph for ph in AUDIT_PHASES if ph in (state.get("completed_phases") or set())]
+    skipped_phases = [ph for ph in AUDIT_PHASES if ph not in (state.get("completed_phases") or set())]
+
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "check": CHECK_NAME,
+        "backend": state.get("backend") or "unknown",
+        "status": "INCONCLUSIVE",
+        "partial_audit": True,
+        "timed_out": True,
+        "timed_out_phase": timed_out_phase,
+        "timed_out_item": timed_out_item,
+        "timeout_s": timeout_s,
+        "pair_timeout_s": pair_timeout_s,
+        "phase_timings_s": dict(state.get("phase_timings_s") or {}),
+        "checks_evaluated": completed_phases,
+        "checks_not_configured": skipped_phases,
+        "unscheduled_parts": [],
+        "parts_loaded": parts_loaded,
+        "unchecked_pairs": unchecked_pairs,
+        "timed_out_pairs": timed_out_pairs,
+        "open_limitations": open_lims,
+        "disconnected_solids": {
+            "status": "FAIL" if detached_defects else ("PASS" if "detached" in (state.get("completed_phases") or set()) else "INCONCLUSIVE"),
+            "enabled": True,
+            "disconnected_parts": detached_defects,
+        },
+        "static_collisions": {
+            "status": "FAIL" if collisions else "INCONCLUSIVE",
+            "collisions": collisions,
+            "allowed_interferences": allowed_hits,
+        },
+        "trajectory_sweep": [],
+        "tool_checks": [],
+        "support_graph": {"ground_parts": [], "grounded_parts": [], "ungrounded_parts": [], "unverified_parts": [], "exempt_parts": []},
+        "support_checks": [],
+        "clearance_profiles": [],
+    }
+    if validity_issues:
+        payload["validity_issues"] = validity_issues
+    if step_sha is not None:
+        payload["step_sha256"] = step_sha
+    if geom_manifest is not None:
+        payload["geometry_files_sha256"] = geom_manifest
+    return triad_c.attach_triad_envelope(
+        payload,
+        check_type="cad_dfa",
+        input_sha256=input_sha,
+        cad_sha256=cad_sha,
+        revision=revision,
+        modes_checked=["assembly"],
+        checked_items=completed_phases,
+        skipped_checks=skipped_phases,
+        open_limitations=open_lims,
+    )
+
+
+def _ingest_progress_lines(progress_file: Path, offset: int, state: dict[str, Any]) -> int:
+    if not progress_file.is_file():
+        return offset
+    try:
+        with open(progress_file, "r", encoding="utf-8") as fh:
+            fh.seek(offset)
+            chunk = fh.read()
+            new_offset = fh.tell()
+    except OSError:
+        return offset
+    if not chunk:
+        return new_offset
+    for line in chunk.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = ev.get("event")
+        now_m = time.monotonic()
+        if kind == "phase_start":
+            state["current_phase"] = ev.get("phase")
+            state["current_item"] = None
+            state["current_pair"] = None
+            state["current_pair_started_at"] = None
+        elif kind == "phase_end":
+            ph = ev.get("phase")
+            if isinstance(ph, str):
+                state["completed_phases"].add(ph)
+                state["phase_timings_s"][ph] = ev.get("elapsed_s", 0.0)
+            state["current_item"] = None
+            state["current_pair"] = None
+            state["current_pair_started_at"] = None
+        elif kind == "parts_loaded":
+            state["parts_loaded"] = ev.get("parts") or []
+            if ev.get("backend"):
+                state["backend"] = ev["backend"]
+        elif kind == "item_start":
+            state["current_phase"] = ev.get("phase") or state["current_phase"]
+            state["current_item"] = ev.get("item")
+        elif kind == "validity_defect":
+            d = ev.get("defect")
+            if isinstance(d, dict) and d not in state["validity_issues"]:
+                state["validity_issues"].append(d)
+        elif kind == "detached_defect":
+            d = ev.get("defect")
+            if isinstance(d, dict) and d not in state["detached_defects"]:
+                state["detached_defects"].append(d)
+        elif kind == "static_candidates":
+            if not state["candidate_pairs"]:
+                state["candidate_pairs"] = ev.get("pairs") or []
+        elif kind == "pair_start":
+            pair = ev.get("pair")
+            if isinstance(pair, list) and len(pair) == 2:
+                state["current_phase"] = "static_pairs"
+                state["current_item"] = pair
+                state["current_pair"] = (str(pair[0]), str(pair[1]))
+                state["current_pair_started_at"] = now_m
+        elif kind == "pair_done":
+            pair = ev.get("pair")
+            if isinstance(pair, list) and len(pair) == 2:
+                state["checked_pairs"].add((str(pair[0]), str(pair[1])))
+            state["current_pair"] = None
+            state["current_pair_started_at"] = None
+            coll = ev.get("collision")
+            if isinstance(coll, dict) and coll not in state["static_collisions"]:
+                state["static_collisions"].append(coll)
+            alw = ev.get("allowed")
+            if isinstance(alw, dict) and alw not in state["allowed_hits"]:
+                state["allowed_hits"].append(alw)
+    return new_offset
+
+
+def _run_guarded_audit(
+    *,
+    worker_base_args: list[str],
+    timeout_s: float | None,
+    pair_timeout_s: float | None,
+    profile_phases: bool,
+    step_sha: str | None,
+    cad_sha: str | None,
+    geom_manifest: dict[str, Any] | None,
+    input_sha: str,
+    revision: Any,
+    as_json: bool,
+) -> tuple[dict[str, Any], int]:
+    """Run cad_dfa_audit in a parent-monitored worker subprocess with job-level & pair-stall timeout guards."""
+    t_start = time.monotonic()
+    state: dict[str, Any] = {
+        "backend": None,
+        "current_phase": "import",
+        "current_item": None,
+        "current_pair": None,
+        "current_pair_started_at": None,
+        "completed_phases": set(),
+        "phase_timings_s": {},
+        "parts_loaded": [],
+        "validity_issues": [],
+        "detached_defects": [],
+        "candidate_pairs": [],
+        "checked_pairs": set(),
+        "timed_out_pairs": [],
+        "static_collisions": [],
+        "allowed_hits": [],
+    }
+    script_path = str(Path(__file__).resolve())
+    restarts = 0
+
+    with tempfile.TemporaryDirectory(prefix="mechdfx_cad_guard_") as td:
+        td_path = Path(td)
+        while True:
+            prog_file = td_path / f"progress_{restarts}.jsonl"
+            res_file = td_path / f"result_{restarts}.json"
+            skip_file = td_path / f"skip_{restarts}.json"
+
+            cmd = [
+                sys.executable,
+                script_path,
+                *worker_base_args,
+                "--_worker-progress-file",
+                str(prog_file),
+                "--_worker-result-file",
+                str(res_file),
+            ]
+            skip_all = [list(p) for p in sorted(state["checked_pairs"])] + list(state["timed_out_pairs"])
+            if skip_all:
+                skip_file.write_text(json.dumps(skip_all), encoding="utf-8")
+                cmd += ["--_worker-skip-pairs-file", str(skip_file)]
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=None if profile_phases else subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            offset = 0
+            pair_stalled = False
+            overall_timed_out = False
+
+            while True:
+                offset = _ingest_progress_lines(prog_file, offset, state)
+                rc = proc.poll()
+                if rc is not None:
+                    offset = _ingest_progress_lines(prog_file, offset, state)
+                    break
+
+                now_m = time.monotonic()
+                elapsed = now_m - t_start
+                if timeout_s is not None and elapsed >= timeout_s:
+                    overall_timed_out = True
+                    _kill_process_group(proc)
+                    offset = _ingest_progress_lines(prog_file, offset, state)
+                    break
+
+                cur_pair = state.get("current_pair")
+                cur_pair_t0 = state.get("current_pair_started_at")
+                if pair_timeout_s is not None and cur_pair is not None and cur_pair_t0 is not None:
+                    if (now_m - cur_pair_t0) >= pair_timeout_s:
+                        pair_stalled = True
+                        _kill_process_group(proc)
+                        offset = _ingest_progress_lines(prog_file, offset, state)
+                        pair_list = [cur_pair[0], cur_pair[1]]
+                        if pair_list not in state["timed_out_pairs"]:
+                            state["timed_out_pairs"].append(pair_list)
+                        state["current_pair"] = None
+                        state["current_pair_started_at"] = None
+                        break
+
+                time.sleep(0.05)
+
+            if proc.stderr is not None:
+                try:
+                    proc.stderr.close()
+                except OSError:
+                    pass
+
+            if overall_timed_out:
+                payload = _build_timeout_payload(
+                    state=state,
+                    timeout_s=timeout_s,
+                    pair_timeout_s=pair_timeout_s,
+                    step_sha=step_sha,
+                    cad_sha=cad_sha,
+                    geom_manifest=geom_manifest,
+                    input_sha=input_sha,
+                    revision=revision,
+                    reason_prefix="OCCT audit exceeded wall-clock timeout",
+                )
+                return payload, EXIT_CODES["INCONCLUSIVE"]
+
+            if pair_stalled:
+                restarts += 1
+                remaining_budget = (timeout_s - (time.monotonic() - t_start)) if timeout_s is not None else float("inf")
+                timed_set = {(p[0], p[1]) for p in state["timed_out_pairs"]}
+                remaining_pairs = [
+                    p for p in state["candidate_pairs"]
+                    if (p[0], p[1]) not in state["checked_pairs"] and (p[0], p[1]) not in timed_set
+                ]
+                if remaining_pairs and restarts <= MAX_PAIR_TIMEOUT_RESTARTS and remaining_budget > 2.0:
+                    if profile_phases:
+                        print(
+                            f"[cad_dfa_audit] pair_timeout_s={pair_timeout_s}s triggered on {state['timed_out_pairs'][-1]}; "
+                            f"resuming {len(remaining_pairs)} remaining pair(s) (restart {restarts}/{MAX_PAIR_TIMEOUT_RESTARTS})",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    continue
+                payload = _build_timeout_payload(
+                    state=state,
+                    timeout_s=timeout_s,
+                    pair_timeout_s=pair_timeout_s,
+                    step_sha=step_sha,
+                    cad_sha=cad_sha,
+                    geom_manifest=geom_manifest,
+                    input_sha=input_sha,
+                    revision=revision,
+                    reason_prefix="OCCT pair timeout guard halted static pair sweep",
+                )
+                return payload, EXIT_CODES["INCONCLUSIVE"]
+
+            # Worker exited cleanly (or errored/crashed)
+            if res_file.is_file():
+                worker_payload = json.loads(res_file.read_text(encoding="utf-8"))
+                # Merge any collisions/allowed hits accumulated before a pair-timeout restart
+                if state["timed_out_pairs"]:
+                    sc_block = worker_payload.setdefault("static_collisions", {"status": "INCONCLUSIVE", "collisions": [], "allowed_interferences": []})
+                    for c_rec in state["static_collisions"]:
+                        if c_rec not in sc_block["collisions"]:
+                            sc_block["collisions"].append(c_rec)
+                    for a_rec in state["allowed_hits"]:
+                        if a_rec not in sc_block["allowed_interferences"]:
+                            sc_block["allowed_interferences"].append(a_rec)
+                    sc_block["status"] = "FAIL" if sc_block["collisions"] else "INCONCLUSIVE"
+                    worker_payload["status"] = "INCONCLUSIVE"
+                    worker_payload["timed_out"] = True
+                    worker_payload["timed_out_phase"] = "static_pairs"
+                    worker_payload["timed_out_pairs"] = list(state["timed_out_pairs"])
+                    worker_payload["unchecked_pairs"] = list(state["timed_out_pairs"]) + list(worker_payload.get("unchecked_pairs") or [])
+                    lims = list(worker_payload.get("open_limitations") or [])
+                    lims.append(
+                        f"pair_timeout_s={pair_timeout_s}s triggered on {len(state['timed_out_pairs'])} static pair(s): "
+                        f"{state['timed_out_pairs'][:20]}"
+                    )
+                    worker_payload["open_limitations"] = triad_c.dedupe_strings(lims)
+                    if isinstance(worker_payload.get("triad_envelope"), dict):
+                        worker_payload["triad_envelope"]["status"] = "INCONCLUSIVE"
+                        worker_payload["triad_envelope"]["open_limitations"] = worker_payload["open_limitations"]
+                    return worker_payload, EXIT_CODES["INCONCLUSIVE"]
+                return worker_payload, EXIT_CODES.get(str(worker_payload.get("status")), int(proc.returncode or 1))
+
+            # Worker crashed without writing a result (e.g. OCCT C++ segfault/abort) -> fail closed INCONCLUSIVE!
+            payload = _build_timeout_payload(
+                state=state,
+                timeout_s=timeout_s,
+                pair_timeout_s=pair_timeout_s,
+                step_sha=step_sha,
+                cad_sha=cad_sha,
+                geom_manifest=geom_manifest,
+                input_sha=input_sha,
+                revision=revision,
+                reason_prefix=f"OCCT worker exited abnormally (rc={proc.returncode})",
+            )
+            payload["timed_out"] = False
+            payload["worker_returncode"] = int(proc.returncode)
+            return payload, EXIT_CODES["INCONCLUSIVE"]
+
+
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
     if not args_list:
@@ -3120,13 +3684,40 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional JSON mapping part name/glob (or 'default') -> density in kg/m^3 for --export-mass-props/--export-cad-facts",
     )
     p.add_argument("--backend", default="auto", choices=("auto", "freecad", "ocp"))
+    p.add_argument(
+        "--timeout-s",
+        type=float,
+        default=None,
+        help="Parent-guarded whole-audit wall-clock timeout in seconds (emits valid INCONCLUSIVE JSON on timeout)",
+    )
+    p.add_argument(
+        "--pair-timeout-s",
+        type=float,
+        default=None,
+        help="Parent-guarded per-static-pair stall timeout in seconds (skips stalled pair into unchecked_pairs and resumes)",
+    )
+    p.add_argument(
+        "--profile-phases",
+        action="store_true",
+        help="Emit flushed phase timing logs (import, validity, detached, static_pairs, ...) to stderr",
+    )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
+    p.add_argument("--_worker-progress-file", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_worker-result-file", type=Path, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_worker-skip-pairs-file", type=Path, default=None, help=argparse.SUPPRESS)
     try:
         ns = p.parse_args(args_list)
     except SystemExit as exc:
         return 0 if exc.code == 0 else _emit_error(want_json, "INVALID_ARGS", "Invalid CLI arguments")
     except _CLIUsageError as exc:
         return _emit_error(want_json, "INVALID_ARGS", str(exc))
+
+    if ns.timeout_s is not None and (not math.isfinite(ns.timeout_s) or ns.timeout_s <= 0):
+        return _emit_error(ns.json, "INVALID_ARGS", "--timeout-s must be a finite number > 0")
+    if ns.pair_timeout_s is not None and (not math.isfinite(ns.pair_timeout_s) or ns.pair_timeout_s <= 0):
+        return _emit_error(ns.json, "INVALID_ARGS", "--pair-timeout-s must be a finite number > 0")
+    if ns.timeout_s is not None and ns.pair_timeout_s is not None and ns.pair_timeout_s > ns.timeout_s:
+        return _emit_error(ns.json, "INVALID_ARGS", "--pair-timeout-s cannot exceed --timeout-s")
 
     if ns.print_schema:
         try:
@@ -3148,6 +3739,8 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(ns.json, "INVALID_ARGS", f"Cannot combine {extract_modes[0]} with --plan")
     if not extract_modes and ns.densities_json is not None:
         return _emit_error(ns.json, "INVALID_ARGS", "--densities-json applies only to --export-mass-props / --export-cad-facts")
+
+    is_worker = ns._worker_result_file is not None
 
     if extract_modes:
         if ns.step is None:
@@ -3172,6 +3765,30 @@ def main(argv: list[str] | None = None) -> int:
                 return _emit_error(ns.json, "IO_ERROR", str(exc))
             except (_JSONFormatError, ValueError) as exc:
                 return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
+
+        step_sha = hashlib.sha256(ns.step.read_bytes()).hexdigest()
+        if not is_worker and (ns.timeout_s is not None or ns.pair_timeout_s is not None):
+            w_args = ["--step", str(ns.step), extract_modes[0], "--backend", ns.backend, "--json"]
+            if ns.densities_json is not None:
+                w_args += ["--densities-json", str(ns.densities_json)]
+            if ns.profile_phases:
+                w_args.append("--profile-phases")
+            in_sha = triad_c.hash_canonical_json({"step_sha256": step_sha, "mode": extract_modes[0], "densities_sha256": densities_sha})
+            payload, rc = _run_guarded_audit(
+                worker_base_args=w_args,
+                timeout_s=ns.timeout_s,
+                pair_timeout_s=ns.pair_timeout_s,
+                profile_phases=bool(ns.profile_phases),
+                step_sha=step_sha,
+                cad_sha=step_sha,
+                geom_manifest=None,
+                input_sha=in_sha,
+                revision=None,
+                as_json=bool(ns.json or ns.export_mass_props or ns.export_cad_facts),
+            )
+            print(json.dumps(payload, indent=2, allow_nan=False))
+            return rc
+
         backend = load_occt_backend(ns.backend)
         if backend is None:
             return _emit_error(
@@ -3179,10 +3796,16 @@ def main(argv: list[str] | None = None) -> int:
                 "No OCCT Python kernel found (tried OCP/build123d and FreeCAD Part).",
                 status="INCONCLUSIVE",
             )
+        reporter = _PhaseReporter(profile_phases=bool(ns.profile_phases), progress_file=ns._worker_progress_file)
         try:
-            step_sha = hashlib.sha256(ns.step.read_bytes()).hexdigest()
-            with _suppress_c_stdout(bool(ns.json or ns.export_mass_props or ns.export_cad_facts)):
-                shapes = backend.load_step(ns.step)
+            with _suppress_c_stdout(bool(ns.json or ns.export_mass_props or ns.export_cad_facts or is_worker)):
+                reporter.phase_start("import", ns.step.name)
+                shapes = backend.load_step(ns.step, validate=False)
+                reporter.phase_end("import", f"parts={len(shapes)}")
+                reporter.emit("parts_loaded", parts=sorted(shapes), backend=backend.name)
+                val_issues = _check_shapes_validity(shapes, backend, reporter)
+                if val_issues:
+                    raise OCCTKernelError(f"Loaded part '{val_issues[0]['part']}' has {val_issues[0]['reason']}")
                 if ns.export_cad_facts:
                     payload = export_cad_facts(
                         shapes, backend, densities_kg_m3=densities,
@@ -3193,12 +3816,18 @@ def main(argv: list[str] | None = None) -> int:
                         shapes, backend, densities_kg_m3=densities,
                         step_sha256=step_sha, densities_sha256=densities_sha,
                     )
+                payload["phase_timings_s"] = dict(reporter.timings)
         except OCCTKernelError as exc:
             return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
         except OSError as exc:
             return _emit_error(ns.json, "IO_ERROR", str(exc))
         except ValueError as exc:
             return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
+        finally:
+            reporter.close()
+        if is_worker:
+            ns._worker_result_file.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+            return 0
         if ns.json or ns.export_mass_props or ns.export_cad_facts:
             print(json.dumps(payload, indent=2, allow_nan=False))
         else:
@@ -3241,6 +3870,59 @@ def main(argv: list[str] | None = None) -> int:
     if ns.step is not None and not ns.step.is_file():
         return _emit_error(ns.json, "MISSING_FILE", f"STEP file does not exist: {ns.step}")
 
+    step_sha = hashlib.sha256(ns.step.read_bytes()).hexdigest() if ns.step is not None else None
+    part_file_shas: dict[str, str] = {}
+    for pname, rel in sorted((plan.get("part_files") or {}).items()):
+        pf = (plan_dir / rel).resolve()
+        if pf.is_file():
+            part_file_shas[str(pname)] = hashlib.sha256(pf.read_bytes()).hexdigest()
+    has_part_files = bool(plan.get("part_files"))
+    geom_manifest: dict[str, Any] = {
+        "primary_step_sha256": step_sha,
+        "part_files_sha256": part_file_shas,
+    }
+    eff_cad_sha = triad_c.hash_canonical_json(geom_manifest) if has_part_files else step_sha
+    eff_in_sha = (
+        triad_c.hash_canonical_json({"plan_sha256": triad_c.hash_text(plan_text), "geometry_manifest": geom_manifest})
+        if has_part_files
+        else triad_c.hash_text(plan_text)
+    )
+
+    if not is_worker and (ns.timeout_s is not None or ns.pair_timeout_s is not None):
+        with tempfile.TemporaryDirectory(prefix="mechdfx_plan_stdin_") as p_td:
+            worker_plan_arg = str(ns.plan)
+            if ns.plan == "-":
+                tmp_plan_p = Path(p_td) / "plan.json"
+                tmp_plan_p.write_text(plan_text, encoding="utf-8")
+                worker_plan_arg = str(tmp_plan_p)
+            w_args = ["--plan", worker_plan_arg, "--backend", ns.backend, "--json"]
+            if ns.step is not None:
+                w_args += ["--step", str(ns.step)]
+            if ns.profile_phases:
+                w_args.append("--profile-phases")
+            payload, rc = _run_guarded_audit(
+                worker_base_args=w_args,
+                timeout_s=ns.timeout_s,
+                pair_timeout_s=ns.pair_timeout_s,
+                profile_phases=bool(ns.profile_phases),
+                step_sha=step_sha,
+                cad_sha=eff_cad_sha,
+                geom_manifest=geom_manifest if has_part_files else None,
+                input_sha=eff_in_sha,
+                revision=plan.get("revision"),
+                as_json=bool(ns.json),
+            )
+        if ns.json:
+            print(json.dumps(payload, indent=2, allow_nan=False))
+        else:
+            print(
+                f"STATUS: {payload['status']} (backend={payload.get('backend')}, "
+                f"parts={len(payload.get('parts_loaded') or [])}, timed_out={payload.get('timed_out', False)})"
+            )
+            for lim in payload.get("open_limitations") or []:
+                print(f"  limitation: {lim}")
+        return rc
+
     backend = load_occt_backend(ns.backend)
     if backend is None:
         return _emit_error(
@@ -3253,26 +3935,21 @@ def main(argv: list[str] | None = None) -> int:
             status="INCONCLUSIVE",
         )
 
+    skip_static_pairs: set[frozenset[str]] = set()
+    if ns._worker_skip_pairs_file is not None and ns._worker_skip_pairs_file.is_file():
+        raw_skip = json.loads(ns._worker_skip_pairs_file.read_text(encoding="utf-8"))
+        for pair in raw_skip:
+            if isinstance(pair, list) and len(pair) == 2:
+                skip_static_pairs.add(frozenset((str(pair[0]), str(pair[1]))))
+
+    reporter = _PhaseReporter(profile_phases=bool(ns.profile_phases), progress_file=ns._worker_progress_file)
     try:
-        step_sha = hashlib.sha256(ns.step.read_bytes()).hexdigest() if ns.step is not None else None
-        part_file_shas: dict[str, str] = {}
-        for pname, rel in sorted((plan.get("part_files") or {}).items()):
-            pf = (plan_dir / rel).resolve()
-            if pf.is_file():
-                part_file_shas[str(pname)] = hashlib.sha256(pf.read_bytes()).hexdigest()
-        has_part_files = bool(plan.get("part_files"))
-        geom_manifest: dict[str, Any] = {
-            "primary_step_sha256": step_sha,
-            "part_files_sha256": part_file_shas,
-        }
-        eff_cad_sha = triad_c.hash_canonical_json(geom_manifest) if has_part_files else step_sha
-        eff_in_sha = (
-            triad_c.hash_canonical_json({"plan_sha256": triad_c.hash_text(plan_text), "geometry_manifest": geom_manifest})
-            if has_part_files
-            else triad_c.hash_text(plan_text)
-        )
-        with _suppress_c_stdout(bool(ns.json)):
-            shapes = load_shapes_for_plan(ns.step, plan, plan_dir, backend)
+        with _suppress_c_stdout(bool(ns.json or is_worker)):
+            reporter.phase_start("import", ns.step.name if ns.step is not None else "part_files")
+            shapes = load_shapes_for_plan(ns.step, plan, plan_dir, backend, validate=False)
+            reporter.phase_end("import", f"parts={len(shapes)}")
+            reporter.emit("parts_loaded", parts=sorted(shapes), backend=backend.name)
+            val_issues = _check_shapes_validity(shapes, backend, reporter)
             payload = audit_assembly(
                 shapes,
                 plan,
@@ -3281,8 +3958,31 @@ def main(argv: list[str] | None = None) -> int:
                 cad_sha256=eff_cad_sha,
                 geometry_files_sha256=geom_manifest if has_part_files else None,
                 input_sha256=eff_in_sha,
+                reporter=reporter,
+                skip_static_pairs=skip_static_pairs,
+                validity_issues=val_issues,
             )
     except OCCTKernelError as exc:
+        if is_worker:
+            err_payload = {
+                "schema_version": SCHEMA_VERSION,
+                "check": CHECK_NAME,
+                "backend": backend.name,
+                "status": "INCONCLUSIVE",
+                "error_code": "OCCT_KERNEL_ERROR",
+                "error": str(exc),
+                "phase_timings_s": dict(reporter.timings),
+            }
+            triad_c.attach_triad_envelope(
+                err_payload,
+                check_type="cad_dfa",
+                input_sha256=eff_in_sha,
+                cad_sha256=eff_cad_sha,
+                revision=plan.get("revision"),
+                open_limitations=[str(exc)],
+            )
+            ns._worker_result_file.write_text(json.dumps(err_payload, allow_nan=False), encoding="utf-8")
+            return EXIT_CODES["INCONCLUSIVE"]
         return _emit_error(ns.json, "OCCT_KERNEL_ERROR", str(exc), status="INCONCLUSIVE", backend_name=backend.name)
     except FileNotFoundError as exc:
         return _emit_error(ns.json, "MISSING_FILE", str(exc))
@@ -3290,6 +3990,12 @@ def main(argv: list[str] | None = None) -> int:
         return _emit_error(ns.json, "IO_ERROR", str(exc))
     except (ValueError, KeyError, TypeError) as exc:
         return _emit_error(ns.json, "SCHEMA_ERROR", str(exc))
+    finally:
+        reporter.close()
+
+    if is_worker:
+        ns._worker_result_file.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
+        return EXIT_CODES[payload["status"]]
 
     if ns.json:
         print(json.dumps(payload, indent=2, allow_nan=False))
