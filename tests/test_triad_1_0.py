@@ -2483,11 +2483,11 @@ def test_triad_1_2_occt_timeout_guard_and_phase_profiling(tmp_path: Path):
 
 
 def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
-    """Triad 1.2 §6: generic --standards-dir / TRIAD_STANDARDS_DIR loader with reference_verified semantics."""
+    """Triad 1.2 §6: format-agnostic --standards-dir / TRIAD_STANDARDS_DIR loader (JSON/YAML/MD/TXT/PDF + .standards-map.json)."""
     corpus_dir = tmp_path / "standards_corpus"
     corpus_dir.mkdir()
 
-    # 1. Verified complete Latin standard
+    # 1. JSON style A: standard/quality/complete/clauses
     ecss_doc = {
         "id": "ecss-e-st-10-04c-15nov2008",
         "standard": "ECSS-E-ST-10-04C \u2014 Space engineering \u2014 Space environment",
@@ -2499,19 +2499,55 @@ def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
     ecss_p.write_text(json.dumps(ecss_doc, ensure_ascii=False), encoding="utf-8")
     ecss_sha = hashlib.sha256(ecss_p.read_bytes()).hexdigest()
 
-    # 2. Verified complete Unicode/Cyrillic standard with em-dash inside code
+    # 2. JSON style B: different schema keys (designation/status/sections/number) + Unicode em-dash
     cyr_doc = {
-        "id": "std-12172-2016",
-        "standard": "\u0421\u0422\u0414 12172\u20142016 \u2014 Synthetic Verified Standard",
-        "quality": "verified",
-        "complete": True,
-        "clauses": [{"clause": "1", "text": "General"}, {"clause": "5.1", "text": "Acceptance"}],
+        "designation": "\u0421\u0422\u0414 12172\u20142016",
+        "title": "Synthetic Verified Standard",
+        "status": "approved",
+        "sections": [{"number": "1"}, {"number": "5.1"}],
     }
     cyr_p = corpus_dir / "std-12172-2016.json"
     cyr_p.write_text(json.dumps(cyr_doc, ensure_ascii=False), encoding="utf-8")
     cyr_sha = hashlib.sha256(cyr_p.read_bytes()).hexdigest()
 
-    # 3. Partial/incomplete entry -> must yield INCONCLUSIVE (never PASS)
+    # 3. JSON style C: minimal JSON without clauses or quality -> honest reference_file_present
+    min_p = corpus_dir / "asme-y14-44-2008.json"
+    min_p.write_text(json.dumps({"code": "ASME Y14.44-2008", "title": "Reference Designations"}), encoding="utf-8")
+    min_sha = hashlib.sha256(min_p.read_bytes()).hexdigest()
+
+    # 4. YAML file with number/verified/items/id
+    yml_p = corpus_dir / "iso-3290-2.yaml"
+    yml_p.write_text(
+        "number: ISO 3290-2\n"
+        "title: Rolling bearings - Balls\n"
+        "verified: true\n"
+        "items:\n"
+        "  - id: '5.2'\n"
+        "    text: Grade tolerances\n",
+        encoding="utf-8",
+    )
+    yml_sha = hashlib.sha256(yml_p.read_bytes()).hexdigest()
+
+    # 5. Markdown file with # heading and ## 9.2.2 numbered clause heading
+    md_p = corpus_dir / "iec-60204-1.md"
+    md_p.write_text(
+        "# IEC 60204-1 \u2014 Safety of Machinery\n\n"
+        "## 9.2.2 Stop functions\n"
+        "Category 0 and Category 1 stop rules.\n",
+        encoding="utf-8",
+    )
+    md_sha = hashlib.sha256(md_p.read_bytes()).hexdigest()
+
+    # 6. Plain-text file with numbered section
+    txt_p = corpus_dir / "din-912.txt"
+    txt_p.write_text("DIN 912 \u2014 Hexagon socket head cap screws\n\n3.1 Dimensions\n", encoding="utf-8")
+
+    # 7. Binary PDF file (filename stem + SHA-256 only, no fake OCR)
+    pdf_p = corpus_dir / "ISO_2768-1.pdf"
+    pdf_p.write_bytes(b"%PDF-1.4\n% synthetic standard file\n%%EOF\n")
+    pdf_sha = hashlib.sha256(pdf_p.read_bytes()).hexdigest()
+
+    # 8. Partial/incomplete entry -> must yield INCONCLUSIVE (never PASS)
     part_doc = {
         "id": "iso-9999-2020",
         "standard": "ISO 9999-2020 \u2014 Draft Partial Spec",
@@ -2521,15 +2557,16 @@ def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
     }
     (corpus_dir / "iso-9999-2020.json").write_text(json.dumps(part_doc), encoding="utf-8")
 
-    # 4. Non-standard metadata file in same folder -> skipped gracefully
-    (corpus_dir / "status.json").write_text(json.dumps({"generated_at": "2026-12-28", "count": 3}), encoding="utf-8")
+    # 9. Non-standard metadata file in same folder -> skipped gracefully
+    (corpus_dir / "status.json").write_text(json.dumps({"generated_at": "2026-12-28", "count": 8}), encoding="utf-8")
 
     ssot_schema = json.loads((SCHEMAS / "ssot_package.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(ssot_schema)
     ssot_val = Draft202012Validator(ssot_schema)
 
+    # Heterogeneous mix: JSON (3 styles) + YAML + Markdown + TXT + PDF in ONE package!
     base_pkg = {
-        "document_header": {"designation": "ASSY-STD-01", "revision": "A"},
+        "document_header": {"designation": "ASSY-STD-01", "revision": "A", "designation_standard": "ASME Y14.44-2008"},
         "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0}],
         "bom_items": [
             {
@@ -2539,19 +2576,22 @@ def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
         ],
         "standard_references": [
             {"standard": "\u0421\u0422\u0414 12172-2016", "clause": "5.1", "context": "material note"},
+            {"standard": "ISO 3290-2", "clause": "5.2", "context": "ball grade"},
+            {"standard": "IEC 60204-1", "clause": "9.2.2", "context": "stop categories"},
+            {"standard": "DIN 912", "clause": "3.1", "context": "fastener dims"},
+            {"standard": "ISO 2768-1", "context": "general tolerances pdf"},
         ],
     }
     assert not list(ssot_val.iter_errors(base_pkg))
     pkg_p = tmp_path / "pkg_ok.json"
     pkg_p.write_text(json.dumps(base_pkg, ensure_ascii=False), encoding="utf-8")
 
-    # Pass via --standards-dir
     rc_ok, out_ok = _run_json("ssot_bom_check.py", ["--input", str(pkg_p), "--standards-dir", str(corpus_dir)])
     assert rc_ok == 0 and out_ok["status"] == "PASS"
     sc = out_ok["standards_corpus_checks"]
-    assert sc["corpus_indexed_count"] == 3
+    assert sc["corpus_indexed_count"] == 8
     assert sc["verification_scope"] == "reference_existence_only"
-    assert sc["summary_status"] == "reference_verified"
+    assert sc["format_counts"] == {"json": 4, "yaml": 1, "markdown": 1, "text": 1, "pdf": 1}
     by_code = {r["cited_standard"]: r for r in sc["references"]}
     assert by_code["ECSS-E-ST-10-04C"]["status"] == "reference_verified"
     assert by_code["ECSS-E-ST-10-04C"]["sha256"] == ecss_sha
@@ -2559,6 +2599,15 @@ def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
     assert "substantive" in by_code["ECSS-E-ST-10-04C"]["compliance_note"].lower()
     assert by_code["\u0421\u0422\u0414 12172-2016"]["status"] == "reference_verified"
     assert by_code["\u0421\u0422\u0414 12172-2016"]["sha256"] == cyr_sha
+    assert by_code["ASME Y14.44-2008"]["status"] == "reference_file_present"
+    assert by_code["ASME Y14.44-2008"]["sha256"] == min_sha
+    assert by_code["ISO 3290-2"]["status"] == "reference_verified"
+    assert by_code["ISO 3290-2"]["sha256"] == yml_sha and by_code["ISO 3290-2"]["clause_found"] is True
+    assert by_code["IEC 60204-1"]["status"] == "reference_file_present"
+    assert by_code["IEC 60204-1"]["sha256"] == md_sha and by_code["IEC 60204-1"]["clause_found"] is True
+    assert by_code["DIN 912"]["status"] == "reference_file_present" and by_code["DIN 912"]["clause_found"] is True
+    assert by_code["ISO 2768-1"]["status"] == "reference_file_present"
+    assert by_code["ISO 2768-1"]["source_format"] == "pdf" and by_code["ISO 2768-1"]["sha256"] == pdf_sha
     assert "standards_corpus" in out_ok["triad_envelope"]["checked_items"]
 
     # Pass via TRIAD_STANDARDS_DIR env var (without --standards-dir flag)
@@ -2568,7 +2617,16 @@ def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
         capture_output=True, text=True, check=False,
     )
     assert env_run.returncode == 0
-    assert json.loads(env_run.stdout)["standards_corpus_checks"]["summary_status"] == "reference_verified"
+    assert json.loads(env_run.stdout)["status"] == "PASS"
+
+    # Requesting a clause on a PDF (no OCR) -> honest INCONCLUSIVE (clause_unverified, rc 1)
+    pkg_pdf_cl = copy.deepcopy(base_pkg)
+    pkg_pdf_cl["standard_references"] = [{"standard": "ISO 2768-1", "clause": "4.1"}]
+    p_pdf_cl = tmp_path / "pkg_pdf_cl.json"
+    p_pdf_cl.write_text(json.dumps(pkg_pdf_cl), encoding="utf-8")
+    rc_pc, out_pc = _run_json("ssot_bom_check.py", ["--input", str(p_pdf_cl), "--standards-dir", str(corpus_dir)])
+    assert rc_pc == 1 and out_pc["status"] == "INCONCLUSIVE"
+    assert out_pc["standards_corpus_checks"]["references"][-1]["status"] == "clause_unverified"
 
     # Fake year (12172-85 vs 12172-2016) -> FAIL (rc 2)
     pkg_fake = copy.deepcopy(base_pkg)
@@ -2579,23 +2637,60 @@ def test_triad_1_2_pluggable_standards_corpus_loader(tmp_path: Path):
     assert rc_fk == 2 and out_fk["status"] == "FAIL"
     assert out_fk["standards_corpus_checks"]["references"][-1]["status"] == "not_found"
 
-    # Non-existent clause -> FAIL (rc 2)
+    # Non-existent clause on JSON or Markdown -> FAIL (rc 2)
     pkg_bcl = copy.deepcopy(base_pkg)
-    pkg_bcl["bom_items"][0]["standard_clause"] = "9.9.9"
+    pkg_bcl["standard_references"] = [{"standard": "IEC 60204-1", "clause": "9.9.9"}]
     p_bcl = tmp_path / "pkg_bcl.json"
-    p_bcl.write_text(json.dumps(pkg_bcl, ensure_ascii=False), encoding="utf-8")
+    p_bcl.write_text(json.dumps(pkg_bcl), encoding="utf-8")
     rc_cl, out_cl = _run_json("ssot_bom_check.py", ["--input", str(p_bcl), "--standards-dir", str(corpus_dir)])
     assert rc_cl == 2 and out_cl["status"] == "FAIL"
-    assert out_cl["standards_corpus_checks"]["references"][0]["status"] == "clause_not_found"
+    assert out_cl["standards_corpus_checks"]["references"][-1]["status"] == "clause_not_found"
 
     # Partial / unverified corpus entry -> INCONCLUSIVE (rc 1)
     pkg_part = copy.deepcopy(base_pkg)
     pkg_part["standard_references"] = [{"standard": "ISO 9999-2020"}]
     p_part = tmp_path / "pkg_part.json"
-    p_part.write_text(json.dumps(pkg_part, ensure_ascii=False), encoding="utf-8")
+    p_part.write_text(json.dumps(pkg_part), encoding="utf-8")
     rc_pt, out_pt = _run_json("ssot_bom_check.py", ["--input", str(p_part), "--standards-dir", str(corpus_dir)])
     assert rc_pt == 1 and out_pt["status"] == "INCONCLUSIVE"
     assert out_pt["standards_corpus_checks"]["references"][-1]["status"] == "unverified_corpus_entry"
+
+    # Custom corporate schema via .standards-map.json!
+    corp_dir = tmp_path / "corp_corpus"
+    corp_dir.mkdir()
+    (corp_dir / ".standards-map.json").write_text(
+        json.dumps({
+            "code_keys": ["corp_doc_num"],
+            "title_keys": ["doc_heading"],
+            "verified_keys": ["qa_state"],
+            "clauses_keys": ["paragraphs"],
+            "clause_id_keys": ["para_ref"],
+            "verified_values": ["qa_signed"],
+        }),
+        encoding="utf-8",
+    )
+    corp_file = corp_dir / "corp_001.json"
+    corp_file.write_text(
+        json.dumps({
+            "corp_doc_num": "ACME-STD-402",
+            "doc_heading": "Corporate Flange Finish",
+            "qa_state": "qa_signed",
+            "paragraphs": [{"para_ref": "A.3", "body": "Ra <= 1.6 um"}],
+        }),
+        encoding="utf-8",
+    )
+    corp_pkg = {
+        "document_header": {"designation": "ASSY-CORP-01", "revision": "A"},
+        "cad_parts": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0}],
+        "bom_items": [{"part_number": "P1", "qty": 1, "mass_each_kg": 1.0, "standard_ref": "ACME-STD-402", "standard_clause": "A.3"}],
+    }
+    p_corp = tmp_path / "pkg_corp.json"
+    p_corp.write_text(json.dumps(corp_pkg), encoding="utf-8")
+    rc_cp, out_cp = _run_json("ssot_bom_check.py", ["--input", str(p_corp), "--standards-dir", str(corp_dir)])
+    assert rc_cp == 0 and out_cp["status"] == "PASS"
+    ref_cp = out_cp["standards_corpus_checks"]["references"][0]
+    assert ref_cp["status"] == "reference_verified" and ref_cp["clause_found"] is True
+    assert ref_cp["sha256"] == hashlib.sha256(corp_file.read_bytes()).hexdigest()
 
     # Missing directory -> exit 64
     rc_miss, out_miss = _run_json(

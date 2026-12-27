@@ -19,13 +19,14 @@ multi-zone COTS `zone_matrix` generator — with zero Lean dependency and zero d
   - Enforced fail-closed dimensional validation in `validate_triad_requirement`: metric suffixes/prefixes
     mismatched against `criterion.unit` (e.g. `contact_area_mm2` with `"mm"` or `delta_T_deltaK` with `"K"`)
     fail closed with `ValueError` / `SCHEMA_ERROR`.
-- **Generic pluggable external standards corpus loader (`scripts/ssot_bom_check.py`, `schemas/ssot_package.schema.json`):**
-  - Added `--standards-dir <dir>` (and `TRIAD_STANDARDS_DIR` env fallback) supporting open
-    `standards_corpus.v1` JSON files (`{id, standard, quality, complete, clauses: [{clause, text}]}`).
-  - Verifies existence, `quality == "verified"` & `complete == true`, optional clause IDs
-    (`bom_items[].standard_clause`, `standard_references[]`, or inline clause markers), and pins exact
-    SHA-256 digests, emitting honest `reference_verified` status (reference existence only, never
-    claiming automatic substantive compliance).
+- **Format-agnostic pluggable external standards corpus loader (`scripts/ssot_bom_check.py`, `schemas/ssot_package.schema.json`):**
+  - Added `--standards-dir <dir>` (and `TRIAD_STANDARDS_DIR` env fallback) supporting any mix of
+    JSON/YAML (flexible key aliases: `code`/`designation`/`standard`/`number`/`id`, optional
+    `verified`/`status`/`quality`/`complete`, optional `clauses`/`sections`/`items`), Markdown/TXT
+    (frontmatter/`#` heading/filename + numbered section headings), PDF (filename + SHA-256,
+    `reference_file_present` with no fake OCR), and optional `.standards-map.json` field overrides.
+  - Emits honest `reference_verified` / `reference_file_present` status with pinned SHA-256
+    (`verification_scope: "reference_existence_only"`, never claiming automatic substantive compliance).
 - **Multi-zone COTS generator (`scripts/cots_envelope_check.py`, `schemas/cots_envelope.schema.json`):**
   - Added top-level `zone_matrix` + per-item `zone` / `zones` (plus `--expand-zones-only` and
     `expand_zone_matrix()`), expanding compact zone tables into `item.operating_modes` with fail-closed

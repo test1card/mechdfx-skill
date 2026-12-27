@@ -67,7 +67,31 @@ INLINE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 CLAUSE_PREFIX_RE = re.compile(r"^(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434\.)\s*", re.IGNORECASE)
-_STANDARDS_CORPUS_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_STANDARDS_CORPUS_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+
+_DEFAULT_CODE_KEYS: tuple[str, ...] = ("code", "designation", "standard", "number", "doc_id", "document_id", "id")
+_DEFAULT_TITLE_KEYS: tuple[str, ...] = ("title", "name", "standard", "description")
+_DEFAULT_VERIFIED_KEYS: tuple[str, ...] = ("verified", "status", "quality")
+_DEFAULT_COMPLETE_KEYS: tuple[str, ...] = ("complete", "is_complete")
+_DEFAULT_CLAUSES_KEYS: tuple[str, ...] = ("clauses", "sections", "items", "articles")
+_DEFAULT_CLAUSE_ID_KEYS: tuple[str, ...] = ("clause", "id", "number", "section", "code")
+_DEFAULT_VERIFIED_VALUES: frozenset[str] = frozenset({
+    "verified", "approved", "active", "released", "published", "valid", "current",
+})
+_DEFAULT_UNVERIFIED_VALUES: frozenset[str] = frozenset({
+    "partial", "draft", "unverified", "incomplete", "deprecated", "withdrawn", "superseded", "invalid", "obsolete",
+})
+_MD_HEADING_CLAUSE_RE = re.compile(
+    r"^#{1,6}\s+(?:(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434(?:\u0435\u043b)?\.?)\s*)?"
+    r"([A-Za-z]?\d+(?:[.\-]\d+)*)\b",
+    re.IGNORECASE,
+)
+_TXT_CLAUSE_RE = re.compile(
+    r"^(?:(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434(?:\u0435\u043b)?\.?)\s+([A-Za-z]?\d+(?:[.\-]\d+)*)"
+    r"|(\d+(?:\.\d+)+)\s+\S)",
+    re.IGNORECASE,
+)
+_CORPUS_SUPPORTED_EXTS: frozenset[str] = frozenset({".json", ".yaml", ".yml", ".md", ".txt", ".pdf"})
 
 VERIFICATION_BOUNDARY = (
     "Calculator verifies 1:1 tabular consistency across supplied JSON/CSV exports, declarative extract_checks, "
@@ -554,14 +578,332 @@ def _split_inline_standard_clause(raw_ref: str) -> tuple[str, str | None]:
     return raw_ref.strip(), None
 
 
+def _coerce_key_list(raw: Any, defaults: tuple[str, ...], field_name: str) -> tuple[str, ...]:
+    if raw is None:
+        return defaults
+    if isinstance(raw, str):
+        if not raw.strip():
+            raise ValueError(f".standards-map.json.{field_name} must be non-empty")
+        custom = [raw.strip()]
+    elif isinstance(raw, list) and all(isinstance(x, str) and x.strip() for x in raw):
+        custom = [x.strip() for x in raw]
+    else:
+        raise ValueError(f".standards-map.json.{field_name} must be a string or list of non-empty strings")
+    out: list[str] = []
+    for k in (*custom, *defaults):
+        if k not in out:
+            out.append(k)
+    return tuple(out)
+
+
+def _load_standards_field_map(standards_dir: Path) -> tuple[dict[str, Any], int]:
+    """Load optional corpus-local .standards-map.json key overrides."""
+    map_path = standards_dir / ".standards-map.json"
+    if not map_path.is_file():
+        return {
+            "code_keys": _DEFAULT_CODE_KEYS,
+            "title_keys": _DEFAULT_TITLE_KEYS,
+            "verified_keys": _DEFAULT_VERIFIED_KEYS,
+            "complete_keys": _DEFAULT_COMPLETE_KEYS,
+            "clauses_keys": _DEFAULT_CLAUSES_KEYS,
+            "clause_id_keys": _DEFAULT_CLAUSE_ID_KEYS,
+            "verified_values": _DEFAULT_VERIFIED_VALUES,
+            "unverified_values": _DEFAULT_UNVERIFIED_VALUES,
+        }, 0
+    raw = json.loads(map_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(".standards-map.json must be a JSON object")
+    allowed_map_keys = {
+        "code_keys", "title_keys", "verified_keys", "complete_keys",
+        "clauses_keys", "clause_id_keys", "verified_values", "unverified_values",
+    }
+    _validate_allowed_keys(raw, allowed_map_keys, ".standards-map.json")
+    v_vals = (
+        frozenset(x.lower() for x in _coerce_key_list(raw["verified_values"], tuple(_DEFAULT_VERIFIED_VALUES), "verified_values"))
+        if "verified_values" in raw else _DEFAULT_VERIFIED_VALUES
+    )
+    u_vals = (
+        frozenset(x.lower() for x in _coerce_key_list(raw["unverified_values"], tuple(_DEFAULT_UNVERIFIED_VALUES), "unverified_values"))
+        if "unverified_values" in raw else _DEFAULT_UNVERIFIED_VALUES
+    )
+    return {
+        "code_keys": _coerce_key_list(raw.get("code_keys"), _DEFAULT_CODE_KEYS, "code_keys"),
+        "title_keys": _coerce_key_list(raw.get("title_keys"), _DEFAULT_TITLE_KEYS, "title_keys"),
+        "verified_keys": _coerce_key_list(raw.get("verified_keys"), _DEFAULT_VERIFIED_KEYS, "verified_keys"),
+        "complete_keys": _coerce_key_list(raw.get("complete_keys"), _DEFAULT_COMPLETE_KEYS, "complete_keys"),
+        "clauses_keys": _coerce_key_list(raw.get("clauses_keys"), _DEFAULT_CLAUSES_KEYS, "clauses_keys"),
+        "clause_id_keys": _coerce_key_list(raw.get("clause_id_keys"), _DEFAULT_CLAUSE_ID_KEYS, "clause_id_keys"),
+        "verified_values": v_vals,
+        "unverified_values": u_vals,
+    }, map_path.stat().st_mtime_ns
+
+
+def _parse_yaml_scalar(raw: str) -> Any:
+    v = raw.strip()
+    if not v:
+        return ""
+    if (v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'")):
+        return v[1:-1]
+    low = v.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("null", "~"):
+        return None
+    return v
+
+
+def _parse_simple_yaml_mapping(text: str) -> dict[str, Any]:
+    """Pure-stdlib YAML subset parser (flat keys, frontmatter, and simple lists of scalars/mappings)."""
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(text)
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        pass
+    out: dict[str, Any] = {}
+    cur_list_key: str | None = None
+    cur_item: dict[str, Any] | None = None
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        line = raw_line.strip()
+        if indent == 0 and ":" in line and not line.startswith("-"):
+            k, rest = line.split(":", 1)
+            key = k.strip().strip('"').strip("'")
+            rest_s = rest.strip()
+            if rest_s:
+                out[key] = _parse_yaml_scalar(rest_s)
+                cur_list_key = None
+                cur_item = None
+            else:
+                out[key] = []
+                cur_list_key = key
+                cur_item = None
+        elif cur_list_key is not None and line.startswith("-"):
+            after = line[1:].strip()
+            if ":" in after:
+                k, rest = after.split(":", 1)
+                cur_item = {k.strip().strip('"').strip("'"): _parse_yaml_scalar(rest)}
+                out[cur_list_key].append(cur_item)
+            elif after:
+                out[cur_list_key].append(_parse_yaml_scalar(after))
+                cur_item = None
+        elif cur_list_key is not None and cur_item is not None and ":" in line:
+            k, rest = line.split(":", 1)
+            cur_item[k.strip().strip('"').strip("'")] = _parse_yaml_scalar(rest)
+    return out
+
+
+def _infer_verified_status(doc: dict[str, Any], fmap: dict[str, Any]) -> str:
+    """Resolve explicit verification status ('verified' | 'unverified' | 'file_present') from arbitrary dict keys."""
+    pos = False
+    neg = False
+    for k in fmap["complete_keys"]:
+        if k in doc and doc[k] is not None:
+            v = doc[k]
+            if v is False or (isinstance(v, str) and v.strip().lower() in ("false", "no", "0")):
+                neg = True
+    for k in fmap["verified_keys"]:
+        if k not in doc or doc[k] is None:
+            continue
+        v = doc[k]
+        if isinstance(v, bool):
+            if v:
+                pos = True
+            else:
+                neg = True
+        elif isinstance(v, str) and v.strip():
+            low = v.strip().lower()
+            if low in fmap["unverified_values"]:
+                neg = True
+            elif low in fmap["verified_values"]:
+                pos = True
+    if neg:
+        return "unverified"
+    if pos:
+        return "verified"
+    return "file_present"
+
+
+def _extract_clauses_from_mapping(doc: dict[str, Any], fmap: dict[str, Any]) -> set[str] | None:
+    """Extract normalized clause IDs from flexible clause keys; returns None when document omits clauses."""
+    for ck in fmap["clauses_keys"]:
+        if ck not in doc or doc[ck] is None:
+            continue
+        raw = doc[ck]
+        if isinstance(raw, list):
+            ids: set[str] = set()
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    ids.add(_normalize_clause_id(item))
+                elif isinstance(item, dict):
+                    for idk in fmap["clause_id_keys"]:
+                        val = item.get(idk)
+                        if isinstance(val, (str, int)) and str(val).strip():
+                            ids.add(_normalize_clause_id(str(val)))
+                            break
+            return ids
+        if isinstance(raw, dict):
+            return {_normalize_clause_id(str(k)) for k in raw.keys() if str(k).strip()}
+    return None
+
+
+def _parse_markdown_or_text_header(text: str, stem: str, fmap: dict[str, Any]) -> tuple[str, str, str, list[str]]:
+    """Extract (canonical_code, title, verified_status, aliases) from Markdown/TXT frontmatter, heading, or stem."""
+    fm: dict[str, Any] = {}
+    body = text
+    if text.startswith("---\n") or text.startswith("---\r\n"):
+        parts = re.split(r"\r?\n---\r?\n", text[4:], maxsplit=1)
+        if len(parts) == 2:
+            fm = _parse_simple_yaml_mapping(parts[0])
+            body = parts[1]
+
+    verified_status = _infer_verified_status(fm, fmap) if fm else "file_present"
+    code_raw: str | None = None
+    title_raw: str | None = None
+    aliases: list[str] = []
+
+    for k in fmap["code_keys"]:
+        v = fm.get(k)
+        if isinstance(v, str) and v.strip():
+            if code_raw is None:
+                code_raw = v.strip()
+            else:
+                aliases.append(v.strip())
+    for k in fmap["title_keys"]:
+        v = fm.get(k)
+        if isinstance(v, str) and v.strip():
+            title_raw = v.strip()
+            break
+
+    first_heading: str | None = None
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("#"):
+            first_heading = s.lstrip("#").strip()
+            break
+        if first_heading is None:
+            first_heading = s
+            break
+
+    if code_raw is None and first_heading:
+        code_raw = first_heading
+    if title_raw is None:
+        title_raw = first_heading or stem
+    if code_raw is None:
+        code_raw = stem.replace("_", " ")
+    aliases.append(stem.replace("_", " "))
+    aliases.append(stem)
+    return _normalize_standard_designation(code_raw), title_raw, verified_status, aliases
+
+
+def _extract_clauses_from_text(text: str, is_markdown: bool) -> set[str] | None:
+    body = text
+    if text.startswith("---\n") or text.startswith("---\r\n"):
+        parts = re.split(r"\r?\n---\r?\n", text[4:], maxsplit=1)
+        if len(parts) == 2:
+            body = parts[1]
+    ids: set[str] = set()
+    for line in body.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if is_markdown and s.startswith("#"):
+            m = _MD_HEADING_CLAUSE_RE.match(s)
+            if m:
+                ids.add(_normalize_clause_id(m.group(1)))
+        else:
+            m = _TXT_CLAUSE_RE.match(s)
+            if m:
+                cl = m.group(1) or m.group(2)
+                if cl:
+                    ids.add(_normalize_clause_id(cl))
+    return ids if ids else None
+
+
+def _parse_structured_entry(doc: dict[str, Any], fp: Path, fmt: str, fmap: dict[str, Any]) -> dict[str, Any] | None:
+    """Build lightweight internal index record from a JSON/YAML mapping using flexible key aliases."""
+    code_candidates: list[str] = []
+    for k in fmap["code_keys"]:
+        v = doc.get(k)
+        if isinstance(v, str) and v.strip():
+            code_candidates.append(v.strip())
+
+    title_val: str | None = None
+    for k in fmap["title_keys"]:
+        v = doc.get(k)
+        if isinstance(v, str) and v.strip():
+            title_val = v.strip()
+            break
+
+    has_std_markers = bool(code_candidates) or any(
+        k in doc for k in (*fmap["clauses_keys"], *fmap["verified_keys"], *fmap["title_keys"])
+    )
+    if not has_std_markers:
+        return None
+
+    primary_raw = code_candidates[0] if code_candidates else fp.stem.replace("_", " ")
+    canonical_code = _normalize_standard_designation(primary_raw)
+    if not canonical_code:
+        return None
+    verified_status = _infer_verified_status(doc, fmap)
+    aliases = [*code_candidates[1:], fp.stem, fp.stem.replace("_", " ")]
+    return {
+        "path": fp,
+        "filename": fp.name,
+        "source_format": fmt,
+        "canonical_code": canonical_code,
+        "title": title_val or primary_raw,
+        "verified_status": verified_status,
+        "aliases": aliases,
+    }
+
+
+def _register_index_entry(
+    entry: dict[str, Any],
+    primary_idx: dict[str, list[dict[str, Any]]],
+    compact_idx: dict[str, list[dict[str, Any]]],
+    alias_idx: dict[str, list[dict[str, Any]]],
+) -> None:
+    p_key = entry["canonical_code"]
+    if p_key:
+        primary_idx.setdefault(p_key, []).append(entry)
+        c_key = _compact_standard_key(p_key)
+        if c_key:
+            compact_idx.setdefault(c_key, []).append(entry)
+        stripped = PAREN_SUFFIX_RE.sub("", p_key).strip()
+        if stripped and stripped != p_key:
+            alias_idx.setdefault(stripped, []).append(entry)
+            sc_key = _compact_standard_key(stripped)
+            if sc_key:
+                alias_idx.setdefault(sc_key, []).append(entry)
+    for raw_a in entry.get("aliases") or ():
+        a_key = _normalize_standard_designation(raw_a)
+        if a_key:
+            alias_idx.setdefault(a_key, []).append(entry)
+            ac_key = _compact_standard_key(a_key)
+            if ac_key:
+                alias_idx.setdefault(ac_key, []).append(entry)
+
+
 def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
-    """Load and cache a fast lookup index over an external standards_corpus.v1 directory of *.json files."""
+    """Load and cache a format-agnostic index over a heterogeneous standards directory (JSON/YAML/MD/TXT/PDF + .standards-map.json)."""
     resolved = standards_dir.resolve()
     if not resolved.is_dir():
         raise FileNotFoundError(f"Standards corpus directory does not exist: {standards_dir}")
-    json_files = sorted(resolved.glob("*.json"))
+    fmap, map_mtime = _load_standards_field_map(resolved)
+    all_files = sorted(
+        p for p in resolved.iterdir()
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _CORPUS_SUPPORTED_EXTS
+    )
     dir_mtime = resolved.stat().st_mtime_ns
-    cache_key = (str(resolved), dir_mtime, len(json_files))
+    cache_key = (str(resolved), dir_mtime, map_mtime, len(all_files))
     cached = _STANDARDS_CORPUS_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -570,51 +912,66 @@ def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
     compact_idx: dict[str, list[dict[str, Any]]] = {}
     alias_idx: dict[str, list[dict[str, Any]]] = {}
     indexed_count = 0
+    format_counts: dict[str, int] = {}
 
-    for fp in json_files:
-        try:
-            doc = json.loads(fp.read_bytes())
-        except Exception:
-            continue
-        if not isinstance(doc, dict):
-            continue
-        raw_std = doc.get("standard")
-        raw_id = doc.get("id")
-        if not isinstance(raw_std, str) or not raw_std.strip():
+    for fp in all_files:
+        ext = fp.suffix.lower()
+        entry: dict[str, Any] | None = None
+        if ext == ".json":
+            try:
+                doc = json.loads(fp.read_bytes())
+            except Exception:
+                continue
+            if isinstance(doc, dict):
+                entry = _parse_structured_entry(doc, fp, "json", fmap)
+        elif ext in (".yaml", ".yml"):
+            try:
+                doc = _parse_simple_yaml_mapping(fp.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if isinstance(doc, dict):
+                entry = _parse_structured_entry(doc, fp, "yaml", fmap)
+        elif ext in (".md", ".txt"):
+            try:
+                txt = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            fmt = "markdown" if ext == ".md" else "text"
+            code, title, v_st, aliases = _parse_markdown_or_text_header(txt, fp.stem, fmap)
+            if code:
+                entry = {
+                    "path": fp,
+                    "filename": fp.name,
+                    "source_format": fmt,
+                    "canonical_code": code,
+                    "title": title,
+                    "verified_status": v_st,
+                    "aliases": aliases,
+                }
+        elif ext == ".pdf":
+            code = _normalize_standard_designation(fp.stem.replace("_", " "))
+            if code:
+                entry = {
+                    "path": fp,
+                    "filename": fp.name,
+                    "source_format": "pdf",
+                    "canonical_code": code,
+                    "title": fp.stem,
+                    "verified_status": "file_present",
+                    "aliases": [fp.stem],
+                }
+
+        if entry is None:
             continue
         indexed_count += 1
-        meta = {
-            "path": fp,
-            "filename": fp.name,
-            "id": str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else fp.stem,
-            "standard": raw_std.strip(),
-            "quality": doc.get("quality"),
-            "complete": doc.get("complete") is True,
-            "clause_count": len(doc.get("clauses")) if isinstance(doc.get("clauses"), list) else 0,
-        }
-        p_key = _normalize_standard_designation(raw_std)
-        if p_key:
-            primary_idx.setdefault(p_key, []).append(meta)
-            c_key = _compact_standard_key(p_key)
-            if c_key:
-                compact_idx.setdefault(c_key, []).append(meta)
-            stripped = PAREN_SUFFIX_RE.sub("", p_key).strip()
-            if stripped and stripped != p_key:
-                alias_idx.setdefault(stripped, []).append(meta)
-                sc_key = _compact_standard_key(stripped)
-                if sc_key:
-                    alias_idx.setdefault(sc_key, []).append(meta)
-        if isinstance(raw_id, str) and raw_id.strip():
-            id_key = _normalize_standard_designation(raw_id)
-            if id_key:
-                alias_idx.setdefault(id_key, []).append(meta)
-                ic_key = _compact_standard_key(id_key)
-                if ic_key:
-                    alias_idx.setdefault(ic_key, []).append(meta)
+        format_counts[entry["source_format"]] = format_counts.get(entry["source_format"], 0) + 1
+        _register_index_entry(entry, primary_idx, compact_idx, alias_idx)
 
     index_obj = {
         "indexed_count": indexed_count,
-        "total_json_files": len(json_files),
+        "total_files_scanned": len(all_files),
+        "format_counts": format_counts,
+        "field_map": fmap,
         "primary": primary_idx,
         "compact": compact_idx,
         "alias": alias_idx,
@@ -637,7 +994,6 @@ def _lookup_standard_in_corpus(
     ):
         hits = index_obj[bucket_name].get(key)
         if hits:
-            # Deduplicate by path while preserving deterministic order
             seen_p: set[Path] = set()
             uniq = []
             for h in hits:
@@ -648,6 +1004,39 @@ def _lookup_standard_in_corpus(
     return [], "none"
 
 
+def _load_matched_record(entry: dict[str, Any], fmap: dict[str, Any]) -> dict[str, Any]:
+    """Materialize the minimal §6 internal record (canonical_code, title, verified_status, clause_ids_or_none, source_file, sha256)."""
+    fp: Path = entry["path"]
+    raw_bytes = fp.read_bytes()
+    file_sha = hashlib.sha256(raw_bytes).hexdigest()
+    fmt = entry["source_format"]
+    clauses_or_none: set[str] | None = None
+
+    if fmt == "json":
+        doc = json.loads(raw_bytes)
+        if isinstance(doc, dict):
+            clauses_or_none = _extract_clauses_from_mapping(doc, fmap)
+    elif fmt == "yaml":
+        doc = _parse_simple_yaml_mapping(raw_bytes.decode("utf-8", errors="replace"))
+        if isinstance(doc, dict):
+            clauses_or_none = _extract_clauses_from_mapping(doc, fmap)
+    elif fmt in ("markdown", "text"):
+        txt = raw_bytes.decode("utf-8", errors="replace")
+        clauses_or_none = _extract_clauses_from_text(txt, is_markdown=(fmt == "markdown"))
+    elif fmt == "pdf":
+        clauses_or_none = None  # Honest: no OCR attempted on binary PDF
+
+    return {
+        "canonical_code": entry["canonical_code"],
+        "title": entry["title"],
+        "verified_status": entry["verified_status"],
+        "clause_ids_or_none": clauses_or_none,
+        "source_file": entry["filename"],
+        "source_format": fmt,
+        "sha256": file_sha,
+    }
+
+
 def _check_standards_corpus(
     standards_dir: Path,
     doc_header: dict[str, str] | None,
@@ -656,12 +1045,13 @@ def _check_standards_corpus(
     diffs: list[str],
     inconclusive_reasons: list[str],
 ) -> dict[str, Any]:
-    """Verify cited standards and optional clauses against an external pluggable standards_corpus.v1 directory.
+    """Format-agnostic verification of cited standards & optional clauses against --standards-dir / TRIAD_STANDARDS_DIR.
 
-    Honesty invariant: confirms reference/clause existence ('reference_verified') and records exact file SHA-256;
-    never asserts automatic substantive technical compliance with the cited standard.
+    Honesty invariant: emits 'reference_verified' / 'reference_file_present' confirming reference/clause existence
+    with exact SHA-256 — never asserts automatic substantive technical compliance with the cited standard.
     """
     index_obj = load_standards_corpus_index(standards_dir)
+    fmap = index_obj["field_map"]
     citations: list[tuple[str, str | None, str]] = []
 
     if doc_header and doc_header.get("designation_standard"):
@@ -713,6 +1103,7 @@ def _check_standards_corpus(
     results: list[dict[str, Any]] = []
     any_fail = False
     any_inconclusive = False
+    any_file_present_only = False
 
     for std_code, clause_id, ctx in citations:
         hits, match_tier = _lookup_standard_in_corpus(index_obj, std_code)
@@ -728,57 +1119,70 @@ def _check_standards_corpus(
             })
             continue
 
-        verified_hits = [h for h in hits if h["quality"] == "verified" and h["complete"] is True]
+        verified_hits = [h for h in hits if h["verified_status"] == "verified"]
+        present_hits = [h for h in hits if h["verified_status"] == "file_present"]
         if len(verified_hits) > 1:
             any_inconclusive = True
-            cand_ids = [h["id"] for h in verified_hits]
+            cand_files = [h["filename"] for h in verified_hits]
             inconclusive_reasons.append(
-                f"Ambiguous standards corpus match for '{std_code}' ({ctx}): multiple verified entries {cand_ids}."
+                f"Ambiguous standards corpus match for '{std_code}' ({ctx}): multiple verified entries {cand_files}."
             )
             results.append({
                 "cited_standard": std_code,
                 "cited_clause": clause_id,
                 "context": ctx,
                 "status": "ambiguous_match",
-                "candidates": cand_ids,
+                "candidates": cand_files,
                 "sha256": None,
             })
             continue
 
-        chosen = verified_hits[0] if len(verified_hits) == 1 else hits[0]
-        raw_bytes = chosen["path"].read_bytes()
-        file_sha = hashlib.sha256(raw_bytes).hexdigest()
-        full_doc = json.loads(raw_bytes)
-        quality_val = full_doc.get("quality")
-        complete_val = full_doc.get("complete") is True
-        entry_verified = (quality_val == "verified" and complete_val)
+        if len(verified_hits) == 1:
+            chosen = verified_hits[0]
+        elif len(present_hits) == 1:
+            chosen = present_hits[0]
+        elif len(present_hits) > 1:
+            # Prefer structured/text over binary PDF when both sit side-by-side for the same standard
+            rank = {"json": 0, "yaml": 1, "markdown": 2, "text": 3, "pdf": 4}
+            present_hits.sort(key=lambda h: (rank.get(h["source_format"], 9), h["filename"]))
+            chosen = present_hits[0]
+        else:
+            chosen = hits[0]
+
+        rec_data = _load_matched_record(chosen, fmap)
+        v_status = rec_data["verified_status"]
+        clauses_set = rec_data["clause_ids_or_none"]
 
         clause_found: bool | None = None
-        if clause_id is not None:
-            want_cl = _normalize_clause_id(clause_id)
-            clauses_raw = full_doc.get("clauses")
-            clause_ids_norm: set[str] = set()
-            if isinstance(clauses_raw, list):
-                for cl_row in clauses_raw:
-                    if isinstance(cl_row, dict) and isinstance(cl_row.get("clause"), str) and cl_row["clause"].strip():
-                        clause_ids_norm.add(_normalize_clause_id(cl_row["clause"]))
-            clause_found = want_cl in clause_ids_norm
+        if clause_id is not None and clauses_set is not None:
+            clause_found = _normalize_clause_id(clause_id) in clauses_set
 
         if clause_found is False:
             any_fail = True
             diffs.append(
-                f"Clause '{clause_id}' not found in standard '{chosen['standard']}' (id={chosen['id']!r}, {ctx})."
+                f"Clause '{clause_id}' not found in standard '{rec_data['canonical_code']}' "
+                f"(file={rec_data['source_file']!r}, {ctx})."
             )
             ref_status = "clause_not_found"
-        elif not entry_verified:
+        elif v_status == "unverified":
             any_inconclusive = True
             inconclusive_reasons.append(
                 f"Standard '{std_code}' ({ctx}) matched unverified/incomplete corpus entry "
-                f"'{chosen['id']}' (quality={quality_val!r}, complete={complete_val})."
+                f"'{rec_data['source_file']}'."
             )
             ref_status = "unverified_corpus_entry"
-        else:
+        elif clause_id is not None and clauses_set is None:
+            any_inconclusive = True
+            inconclusive_reasons.append(
+                f"Standard '{std_code}' ({ctx}) matched '{rec_data['source_file']}' ({rec_data['source_format']}), "
+                f"but clause '{clause_id}' could not be machine-verified (no parsed clause index; manual check required)."
+            )
+            ref_status = "clause_unverified"
+        elif v_status == "verified":
             ref_status = "reference_verified"
+        else:
+            any_file_present_only = True
+            ref_status = "reference_file_present"
 
         rec: dict[str, Any] = {
             "cited_standard": std_code,
@@ -786,16 +1190,16 @@ def _check_standards_corpus(
             "context": ctx,
             "status": ref_status,
             "match_tier": match_tier,
-            "corpus_id": chosen["id"],
-            "corpus_standard": chosen["standard"],
-            "corpus_file": chosen["filename"],
-            "quality": quality_val,
-            "complete": complete_val,
-            "sha256": file_sha,
+            "canonical_code": rec_data["canonical_code"],
+            "title": rec_data["title"],
+            "verified_status": v_status,
+            "source_file": rec_data["source_file"],
+            "source_format": rec_data["source_format"],
+            "sha256": rec_data["sha256"],
         }
         if clause_found is not None:
             rec["clause_found"] = clause_found
-        if ref_status == "reference_verified":
+        if ref_status in ("reference_verified", "reference_file_present"):
             rec["compliance_note"] = (
                 "Reference existence verified in external standards corpus only; "
                 "substantive technical compliance requires human engineering verification."
@@ -808,11 +1212,14 @@ def _check_standards_corpus(
         summary = "failed"
     elif any_inconclusive:
         summary = "incomplete"
+    elif any_file_present_only:
+        summary = "reference_file_present"
     else:
         summary = "reference_verified"
 
     return {
         "corpus_indexed_count": index_obj["indexed_count"],
+        "format_counts": index_obj["format_counts"],
         "verification_scope": "reference_existence_only",
         "summary_status": summary,
         "references": results,
@@ -2141,7 +2548,7 @@ def main(argv: list[str] | None = None) -> int:
         "--standards-dir",
         type=Path,
         default=None,
-        help="External pluggable standards_corpus.v1 directory of *.json files (or set TRIAD_STANDARDS_DIR)",
+        help="External format-agnostic standards directory (JSON/YAML/MD/TXT/PDF + optional .standards-map.json; or TRIAD_STANDARDS_DIR)",
     )
     p.add_argument("--json", action="store_true", help="Emit strict JSON output")
     try:
