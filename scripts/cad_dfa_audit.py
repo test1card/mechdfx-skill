@@ -2573,6 +2573,7 @@ def audit_assembly(
         "grounded_parts": [],
         "ungrounded_parts": [],
         "unverified_parts": [],
+        "exempt_parts": sorted(exempt_map.keys()),
     }
 
     if resolved_supports:
@@ -2783,23 +2784,32 @@ def audit_assembly(
         has_collision = False
         pair_min_gaps: dict[str, float] = {}
         pair_collisions: dict[str, bool] = {}
+        pair_closest_points: dict[str, list[list[float]] | None] = {}
 
-        def _record_pair(a_name: str, b_name: str, d_mm: float, is_coll: bool) -> None:
+        def _record_pair(
+            a_name: str,
+            b_name: str,
+            d_mm: float,
+            is_coll: bool,
+            pts: list[list[float]] | None = None,
+        ) -> None:
             pk = f"{a_name}||{b_name}" if a_name < b_name else f"{b_name}||{a_name}"
             if is_coll:
                 pair_collisions[pk] = True
                 pair_min_gaps[pk] = 0.0
+                pair_closest_points[pk] = None
             else:
                 pair_collisions.setdefault(pk, False)
                 prev = pair_min_gaps.get(pk)
                 if prev is None or d_mm < prev:
                     pair_min_gaps[pk] = d_mm
+                    pair_closest_points[pk] = pts
 
         for na, sa in win_a:
             for nb, sb in win_b:
                 ov = backend.common_volume(sa, sb)
                 if ov > vol_tol:
-                    _record_pair(na, nb, 0.0, True)
+                    _record_pair(na, nb, 0.0, True, None)
                     if not has_collision:
                         has_collision = True
                         global_min_gap = 0.0
@@ -2813,7 +2823,7 @@ def audit_assembly(
                         }
                     continue
                 d_val, p1, p2 = backend.min_distance(sa, sb)
-                _record_pair(na, nb, d_val, False)
+                _record_pair(na, nb, d_val, False, [list(p1), list(p2)])
                 if not has_collision and d_val < global_min_gap:
                     global_min_gap = d_val
                     global_min_info = {
@@ -2845,7 +2855,7 @@ def audit_assembly(
                     for nb, sb in slabs_b:
                         ov = backend.common_volume(sa, sb)
                         if ov > vol_tol:
-                            _record_pair(na, nb, 0.0, True)
+                            _record_pair(na, nb, 0.0, True, None)
                             if not st_coll:
                                 st_min = 0.0
                                 st_pair = [na, nb]
@@ -2854,7 +2864,7 @@ def audit_assembly(
                             has_collision = True
                             continue
                         d_val, p1, p2 = backend.min_distance(sa, sb)
-                        _record_pair(na, nb, d_val, False)
+                        _record_pair(na, nb, d_val, False, [list(p1), list(p2)])
                         if not st_coll and d_val < st_min:
                             st_min = d_val
                             st_pair = [na, nb]
@@ -2909,6 +2919,7 @@ def audit_assembly(
             "stations": stations_out,
             "pair_min_gaps_mm": {k: pair_min_gaps[k] for k in sorted(pair_min_gaps)},
             "pair_collisions": {k: pair_collisions[k] for k in sorted(pair_collisions)},
+            "pair_closest_points_mm": {k: pair_closest_points[k] for k in sorted(pair_closest_points)},
             "reason": p_reason,
         })
 

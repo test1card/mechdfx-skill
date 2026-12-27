@@ -2206,3 +2206,148 @@ def test_astra_triad11_round4_r4_05_r4_06_r4_07_d5_d11_regressions(tmp_path):
         p_plan.write_text(json.dumps(plan_d11), encoding="utf-8")
         rc_d11, r_d11 = _run_json("cad_dfa_audit.py", ["--step", str(step_b), "--plan", str(p_plan)])
         assert rc_d11 == exp_rc and r_d11["clearance_profiles"][0]["status"] == exp_st
+
+
+def test_astra_triad11_round5_r5_03_r5_04_e4_e7_regressions(tmp_path: Path):
+    """Direct regressions for Astra Triad 1.1 Round 5 P0s R5-03 (E4 support completeness & pair witness) & R5-04 (E7 zero-slack support distance bound)."""
+    backend = _require_occt_or_skip()
+    if backend is None:
+        return
+    step_b = EX_DIR / "rev_b_fixed.step"
+    rc_live, live_rep = _run_json("cad_dfa_audit.py", ["--step", str(step_b), "--plan", str(EX_DIR / "assembly_plan.json")])
+    assert rc_live == 0 and live_rep["status"] == "PASS"
+    # Producer emits support_graph.exempt_parts and per-pair closest_points_mm witness
+    assert live_rep["support_graph"].get("exempt_parts") == []
+    assert "cartridge_carrier||outer_shroud" in live_rep["clearance_profiles"][0]["pair_closest_points_mm"]
+
+    def _run_wc(rep_obj: dict, *, dg_mfg: int = 350, dg_asm: int = 250, g_req_um: int | None = 1800, extra: list[str] | None = None) -> tuple[int, dict]:
+        rp = tmp_path / f"r5_{abs(hash(json.dumps(rep_obj, sort_keys=True)))}_{g_req_um}.json"
+        rp.write_text(json.dumps(rep_obj), encoding="utf-8")
+        args = [
+            "working-clearance-cad", "--clearance-id", "C",
+            "--cad-report", str(rp), "--profile-id", rep_obj["clearance_profiles"][0]["id"],
+            "--dg-mfg-um", str(dg_mfg), "--dg-asm-um", str(dg_asm),
+            "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+        ]
+        if g_req_um is not None:
+            args += ["--g-req-um", str(g_req_um)]
+        if extra:
+            args += extra
+        return _run_json("triad_contract.py", args)
+
+    # --- E4 control: unmodified live report PASSES with 2499 um measured_cad ---
+    rc_ctl, p_ctl = _run_wc(live_rep)
+    assert rc_ctl == 0 and p_ctl["status"] == "PASS" and p_ctl["g_cad_min_um"] == 2499
+    assert p_ctl["provenance"]["g_cad_min_um"] == "measured_cad"
+
+    # --- E4 (R5-03): contact, no_details, missing, asserted, profile -> ALL REJECTED (rc 64) ---
+    for case in ("contact", "no_details", "missing", "asserted", "profile"):
+        j = copy.deepcopy(live_rep)
+        pr = j["clearance_profiles"][0]
+        sup = next(s for s in j["support_checks"] if s["part"] == "cartridge_carrier")
+        pr["group_b_parts"].append("base_flange")
+        pr["pair_min_gaps_mm"]["base_flange||cartridge_carrier"] = 2.5
+        pr["pair_collisions"]["base_flange||cartridge_carrier"] = False
+        if case == "no_details":
+            sup.pop("details")
+        elif case == "missing":
+            j.pop("support_checks")
+        elif case == "asserted":
+            j["support_checks"] = []
+        elif case == "profile":
+            j["support_checks"].remove(sup)
+        rc_e4, p_e4 = _run_wc(j)
+        assert rc_e4 == 64, f"E4 {case} must fail closed with rc 64, got rc={rc_e4} payload={p_e4}"
+        assert "support_checks" in p_e4["error"] or "R5-03" in p_e4["error"], (case, p_e4)
+
+    # --- R5-03 extra: even WITHOUT expanding group_b_parts, stripping/emptying/dropping support_checks fails closed ---
+    for case in ("missing_only", "empty_only", "drop_one_only"):
+        j = copy.deepcopy(live_rep)
+        if case == "missing_only":
+            j.pop("support_checks")
+        elif case == "empty_only":
+            j["support_checks"] = []
+        else:
+            j["support_checks"] = [s for s in j["support_checks"] if s["part"] != "cartridge_carrier"]
+        rc_s, p_s = _run_wc(j)
+        assert rc_s == 64 and "R5-03" in p_s["error"], (case, rc_s, p_s)
+
+    # --- R5-03 extra: even if support_checks & support_graph are completely removed, bare summary pair without 3D witness fails closed ---
+    j_bare = copy.deepcopy(live_rep)
+    j_bare.pop("support_checks")
+    j_bare.pop("support_graph")
+    j_bare["checks_evaluated"] = [c for c in j_bare["checks_evaluated"] if c != "support_checks"]
+    j_bare["triad_envelope"]["checked_items"] = [c for c in j_bare["triad_envelope"]["checked_items"] if c != "support_checks"]
+    j_bare["clearance_profiles"][0]["group_b_parts"].append("base_flange")
+    j_bare["clearance_profiles"][0]["pair_min_gaps_mm"]["base_flange||cartridge_carrier"] = 2.5
+    j_bare["clearance_profiles"][0]["pair_collisions"]["base_flange||cartridge_carrier"] = False
+    rc_bare, p_bare = _run_wc(j_bare)
+    assert rc_bare == 64 and "R5-03" in p_bare["error"], (rc_bare, p_bare)
+
+    # --- E4 contactStep: direct --step measurement on expanded group yields 0 um FAIL (rc 2) ---
+    rc_cs, p_cs = _run_json("triad_contract.py", [
+        "working-clearance-cad", "--clearance-id", "C",
+        "--step", str(step_b),
+        "--group-a", "cartridge_carrier",
+        "--group-b", "outer_shroud", "base_flange",
+        "--dg-mfg-um", "350", "--dg-asm-um", "250", "--g-req-um", "1800",
+        "--prov-mfg", "extracted_drawing", "--prov-asm", "confirmed_engineer",
+    ])
+    assert rc_cs == 2 and p_cs["status"] == "FAIL" and p_cs["g_cad_min_um"] == 0
+
+    # --- E7 (R5-04): micro, microNoDetails, microOver, microZero, microOne, microOneZero -> ALL REJECTED (rc 64) ---
+    e7_gaps = {
+        "micro": 0.001,
+        "microNoDetails": 0.001,
+        "microOver": 0.00101,
+        "microZero": 0.0,
+        "microOne": 0.001002,
+        "microOneZero": 0.001002,
+    }
+    for case, gap in e7_gaps.items():
+        j = copy.deepcopy(live_rep)
+        pr = j["clearance_profiles"][0]
+        sup = next(s for s in j["support_checks"] if s["part"] == "cartridge_carrier")
+        pr["group_b_parts"].append("base_flange")
+        pr.update(min_gap_mm=gap, min_required_gap_mm=0.0005, kernel_tol_mm=1e-6)
+        st = pr["worst_station"]
+        st.update(
+            closest_pair=["cartridge_carrier", "base_flange"],
+            closest_points_mm=[[0, 0, 42], [gap, 0, 42]],
+            gap_mm=gap,
+        )
+        for ii, entry in enumerate(pr["stations"]):
+            if entry["z_range_mm"] == st["z_range_mm"]:
+                pr["stations"][ii] = copy.deepcopy(st)
+        pr["pair_min_gaps_mm"]["base_flange||cartridge_carrier"] = gap
+        pr["pair_collisions"]["base_flange||cartridge_carrier"] = False
+        pr["pair_closest_points_mm"]["base_flange||cartridge_carrier"] = [[0, 0, 42], [gap, 0, 42]]
+        if case == "microNoDetails":
+            sup.pop("details")
+        if case == "microOne":
+            sup["min_distance_mm"] = sup["details"]["base_flange"]["min_distance_mm"] = 0.000002
+        g_req = 1 if case.startswith("microOne") else None
+        rc_e7, p_e7 = _run_wc(j, dg_mfg=0, dg_asm=0, g_req_um=g_req)
+        assert rc_e7 == 64, f"E7 {case} must fail closed with rc 64, got rc={rc_e7} payload={p_e7}"
+
+    # --- R5-04 exact boundary check: consistent sup_d = gap = 0.000002 mm floors conservatively to 0 um -> FAIL against g_req_um=1 ---
+    j_eq = copy.deepcopy(live_rep)
+    pr_eq = j_eq["clearance_profiles"][0]
+    sup_eq = next(s for s in j_eq["support_checks"] if s["part"] == "cartridge_carrier")
+    sup_eq["min_distance_mm"] = sup_eq["details"]["base_flange"]["min_distance_mm"] = 0.000002
+    pr_eq["group_b_parts"].append("base_flange")
+    pr_eq.update(min_gap_mm=0.000002, min_required_gap_mm=0.0, kernel_tol_mm=1e-6)
+    st_eq = pr_eq["worst_station"]
+    st_eq.update(
+        closest_pair=["cartridge_carrier", "base_flange"],
+        closest_points_mm=[[0, 0, 42], [0.000002, 0, 42]],
+        gap_mm=0.000002,
+    )
+    for ii, entry in enumerate(pr_eq["stations"]):
+        if entry["z_range_mm"] == st_eq["z_range_mm"]:
+            pr_eq["stations"][ii] = copy.deepcopy(st_eq)
+    pr_eq["pair_min_gaps_mm"]["base_flange||cartridge_carrier"] = 0.000002
+    pr_eq["pair_collisions"]["base_flange||cartridge_carrier"] = False
+    pr_eq["pair_closest_points_mm"]["base_flange||cartridge_carrier"] = [[0, 0, 42], [0.000002, 0, 42]]
+    rc_eq, p_eq = _run_wc(j_eq, dg_mfg=0, dg_asm=0, g_req_um=1)
+    assert rc_eq == 2 and p_eq["status"] == "FAIL" and p_eq["g_cad_min_um"] == 0

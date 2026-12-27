@@ -24,6 +24,7 @@ Run with no arguments for a built-in self-test.
 from __future__ import annotations
 
 import argparse
+import collections
 import difflib
 import hashlib
 import json
@@ -1215,16 +1216,147 @@ def _validate_closest_points_distance(
     return d_pts_dec
 
 
+def _normalize_optional_part_list(raw: Any, label: str) -> set[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{label} must be a list of part name strings")
+    out: set[str] = set()
+    for i, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip() or item != item.strip():
+            raise ValueError(f"{label}[{i}] must be a non-empty trimmed string, got {item!r}")
+        out.add(item)
+    return out
+
+
 def _check_report_cross_section_contacts(
     rep: dict[str, Any],
     pair_gap_map: dict[frozenset[str], Decimal],
     claimed_min_gap: Decimal,
     prof_status: str,
     profile_id: str,
-) -> None:
-    """R3-04 & R4-05: Cross-check declared pair_min_gaps_mm / min_gap_mm against support_checks, static_collisions & contacts."""
+    profile_parts: set[str],
+) -> list[Decimal]:
+    """R3-04, R4-05, R5-03 & R5-04: Cross-check declared support_checks completeness and zero-slack support/contact bounds.
+
+    Returns exact Decimal distances observed for any matching pair in support_checks/contacts so callers
+    bound eff_gap_dec from above BEFORE threshold checks and micrometer floor.
+    """
+    support_observed_gaps: list[Decimal] = []
+
+    raw_ce = rep.get("checks_evaluated")
+    if raw_ce is not None and not isinstance(raw_ce, list):
+        raise ValueError("cad_report.checks_evaluated must be a list")
+    env = rep.get("triad_envelope") if isinstance(rep.get("triad_envelope"), dict) else {}
+    env_ci = env.get("checked_items")
+    support_declared = (
+        (isinstance(raw_ce, list) and "support_checks" in raw_ce)
+        or (isinstance(env_ci, list) and "support_checks" in env_ci)
+    )
+    sg = rep.get("support_graph")
+    sg_has_data = isinstance(sg, dict) and any(
+        bool(sg.get(k)) for k in ("ground_parts", "grounded_parts", "ungrounded_parts", "unverified_parts")
+    )
+
     # 1. support_checks[] (part, supported_by, valid_supporters, min_distance_mm, details)
     sup_checks = rep.get("support_checks")
+    if support_declared or sg_has_data:
+        raw_cnc = rep.get("checks_not_configured")
+        if isinstance(raw_cnc, list) and "support_checks" in raw_cnc:
+            raise ValueError(
+                "cad_report contradicts itself: 'support_checks' appears in both evaluated/checked items and checks_not_configured (R5-03)."
+            )
+        if not isinstance(sup_checks, list) or not sup_checks:
+            raise ValueError(
+                "cad_report declares 'support_checks' (or populated support_graph) but omits or empties support_checks[] "
+                "(R5-03 fail-closed; cannot grant measured_cad without complete support records)."
+            )
+        if not isinstance(sg, dict):
+            raise ValueError(
+                "cad_report declares 'support_checks' without a valid 'support_graph' object (R5-03 fail-closed)."
+            )
+        ground_set = _normalize_optional_part_list(sg.get("ground_parts"), "cad_report.support_graph.ground_parts")
+        if not ground_set:
+            raise ValueError("cad_report.support_graph.ground_parts must be non-empty when support_checks is declared (R5-03).")
+        grounded_set = _normalize_optional_part_list(sg.get("grounded_parts"), "cad_report.support_graph.grounded_parts")
+        ungrounded_set = _normalize_optional_part_list(sg.get("ungrounded_parts"), "cad_report.support_graph.ungrounded_parts")
+        unverified_set = _normalize_optional_part_list(sg.get("unverified_parts"), "cad_report.support_graph.unverified_parts")
+        has_exempt_field = "exempt_parts" in sg and sg.get("exempt_parts") is not None
+        exempt_set = (
+            _normalize_optional_part_list(sg.get("exempt_parts"), "cad_report.support_graph.exempt_parts")
+            if has_exempt_field else set()
+        )
+
+        if rep.get("status") == "PASS" and (ungrounded_set or unverified_set):
+            raise ValueError(
+                f"cad_report claims status='PASS' while support_graph has ungrounded_parts={sorted(ungrounded_set)} "
+                f"or unverified_parts={sorted(unverified_set)} (R5-03 fail-closed)."
+            )
+
+        checked_parts_set: set[str] = set()
+        adj: dict[str, list[str]] = {}
+        for sci, sc in enumerate(sup_checks):
+            if not isinstance(sc, dict):
+                raise ValueError(f"cad_report.support_checks[{sci}] must be an object")
+            part_name = sc.get("part")
+            if not isinstance(part_name, str) or not part_name.strip() or part_name != part_name.strip():
+                raise ValueError(f"cad_report.support_checks[{sci}].part must be a non-empty trimmed string (R5-03)")
+            if part_name in checked_parts_set:
+                raise ValueError(f"cad_report.support_checks contains duplicate entry for part {part_name!r} (R5-03)")
+            checked_parts_set.add(part_name)
+            raw_sup_by = sc.get("supported_by")
+            sup_by_set = (
+                _normalize_optional_part_list(raw_sup_by, f"support_checks[{sci}].supported_by")
+                if raw_sup_by is not None else set()
+            )
+            raw_valid = sc.get("valid_supporters")
+            valid_sups_set = (
+                _normalize_optional_part_list(raw_valid, f"support_checks[{sci}].valid_supporters")
+                if raw_valid is not None else set()
+            )
+            if raw_sup_by is not None and not valid_sups_set.issubset(sup_by_set):
+                raise ValueError(
+                    f"cad_report.support_checks[{sci}] ({part_name!r}) valid_supporters {sorted(valid_sups_set)} "
+                    f"exceeds supported_by {sorted(sup_by_set)} (R5-03)."
+                )
+            for s_name in valid_sups_set:
+                adj.setdefault(s_name, []).append(part_name)
+
+        missing_grounded = sorted(grounded_set - ground_set - checked_parts_set)
+        if missing_grounded:
+            raise ValueError(
+                f"cad_report.support_checks is incomplete: grounded non-ground part(s) {missing_grounded} "
+                f"missing from support_checks[] (R5-03 fail-closed; re-measure from --step)."
+            )
+
+        reachable: set[str] = set(ground_set)
+        queue: collections.deque[str] = collections.deque(sorted(ground_set))
+        while queue:
+            cur = queue.popleft()
+            for nxt in adj.get(cur, ()):
+                if nxt not in reachable:
+                    reachable.add(nxt)
+                    queue.append(nxt)
+        if reachable != grounded_set:
+            raise ValueError(
+                f"cad_report.support_graph.grounded_parts ({sorted(grounded_set)}) disagrees with support_checks[] "
+                f"reachability from ground_parts ({sorted(reachable)}) (R5-03 fail-closed)."
+            )
+
+        accounted_support_parts = ground_set | checked_parts_set | exempt_set
+        missing_profile_parts = sorted(p for p in profile_parts if p not in accounted_support_parts or p in unverified_set)
+        if missing_profile_parts:
+            raise ValueError(
+                f"Clearance profile {profile_id!r} references part(s) {missing_profile_parts} omitted from "
+                f"support_checks/ground_parts coverage (R5-03 fail-closed; re-measure from --step)."
+            )
+        if has_exempt_field and isinstance(rep.get("parts_loaded"), list):
+            loaded_set = {p for p in rep["parts_loaded"] if isinstance(p, str)}
+            unaccounted = sorted(loaded_set - accounted_support_parts - unverified_set)
+            if unaccounted:
+                raise ValueError(
+                    f"cad_report.support_checks omits loaded part(s) {unaccounted} not in ground/checked/exempt/unverified "
+                    f"(R5-03 fail-closed)."
+                )
+
     if sup_checks is not None:
         if not isinstance(sup_checks, list):
             raise ValueError("cad_report.support_checks must be a list")
@@ -1260,6 +1392,8 @@ def _check_report_cross_section_contacts(
                 _to_exact_decimal(raw_sc_min, f"support_checks[{sci}].min_distance_mm")
                 if raw_sc_min is not None else None
             )
+            if sc_min_dec is not None and sc_min_dec < 0:
+                raise ValueError(f"support_checks[{sci}].min_distance_mm must be >= 0")
 
             all_sups = set(sup_by_list) | valid_sups | set(details_map.keys())
             relevant_sups = [s for s in sorted(all_sups) if frozenset((p_clean, s)) in pair_gap_map]
@@ -1295,42 +1429,48 @@ def _check_report_cross_section_contacts(
                 claimed_pair = pair_gap_map[fkey]
                 det = details_map.get(sup_name)
 
-                # R4-05: missing/incomplete details for a relevant supporter cannot exclude contact!
+                # R4-05 & R5-04: missing/incomplete details for a relevant supporter cannot exclude contact (ZERO 1 um slack!)
                 if det is None or det.get("min_distance_mm") is None:
-                    if sup_name in valid_sups and (claimed_pair > Decimal("1e-3") or claimed_min_gap > Decimal("1e-3")):
+                    if sup_name in valid_sups and (claimed_pair > Decimal("0") or claimed_min_gap > Decimal("0")):
                         raise ValueError(
                             f"Clearance profile {profile_id!r} claims positive gap ({claimed_pair} mm) for valid_supporter "
-                            f"pair ({p_clean!r}, {sup_name!r}) without contradicting details in support_checks[{sci}] (R4-05)."
+                            f"pair ({p_clean!r}, {sup_name!r}) without contradicting details in support_checks[{sci}] (R4-05/R5-04)."
                         )
-                    if sc_min_dec is None or claimed_pair > sc_min_dec + Decimal("1e-3") or claimed_min_gap > sc_min_dec + Decimal("1e-3"):
+                    if sc_min_dec is None or claimed_pair > sc_min_dec + Decimal("1e-9") or claimed_min_gap > sc_min_dec + Decimal("1e-9"):
                         raise ValueError(
                             f"Clearance profile {profile_id!r} claims gap ({claimed_pair} mm / min {claimed_min_gap} mm) "
                             f"for pair ({p_clean!r}, {sup_name!r}) while support_checks[{sci}] omits details[{sup_name!r}] "
-                            f"(summary min_distance_mm={sc_min_dec}); contact cannot be ruled out (R4-05; re-measure from --step)."
+                            f"(summary min_distance_mm={sc_min_dec}); contact cannot be ruled out (R4-05/R5-04; re-measure from --step)."
                         )
+                    support_observed_gaps.append(sc_min_dec)
                     continue
 
                 raw_md = det.get("min_distance_mm")
                 sup_d = _to_exact_decimal(raw_md, f"support_checks[{sci}].details[{sup_name}].min_distance_mm")
-                if claimed_pair > sup_d + Decimal("1e-3") or claimed_min_gap > sup_d + Decimal("1e-3"):
+                if sup_d < 0:
+                    raise ValueError(f"support_checks[{sci}].details[{sup_name}].min_distance_mm must be >= 0")
+                # R5-04: ZERO 0.001 mm slack! Reject ANY inflation above support min_distance_mm!
+                if claimed_pair > sup_d + Decimal("1e-9") or claimed_min_gap > sup_d + Decimal("1e-9"):
                     raise ValueError(
                         f"Clearance profile {profile_id!r} claims gap ({claimed_pair} mm / min {claimed_min_gap} mm) "
                         f"for pair ({p_clean!r}, {sup_name!r}) contradicting same-report support_checks "
-                        f"min_distance_mm={sup_d} mm (R3-04/R4-05 cross-section conflict; re-measure from --step)."
+                        f"min_distance_mm={sup_d} mm (R3-04/R4-05/R5-04 zero-slack conflict; re-measure from --step)."
                     )
                 raw_ov = det.get("preexisting_overlap_mm3")
                 if raw_ov is not None:
                     ov_d = _to_exact_decimal(raw_ov, f"support_checks[{sci}].details[{sup_name}].preexisting_overlap_mm3")
-                    if ov_d > 0 and (claimed_pair > Decimal("1e-3") or claimed_min_gap > Decimal("1e-3")):
+                    if ov_d > 0 and (claimed_pair > Decimal("0") or claimed_min_gap > Decimal("0")):
                         raise ValueError(
                             f"Clearance profile {profile_id!r} claims positive gap for pair ({p_clean!r}, {sup_name!r}) "
-                            f"contradicting same-report support_checks preexisting_overlap_mm3={ov_d} (R3-04)."
+                            f"contradicting same-report support_checks preexisting_overlap_mm3={ov_d} (R3-04/R5-04)."
                         )
-                if det.get("within_contact_tol") is True and claimed_pair > Decimal("1e-3") and sup_d > Decimal("1e-3"):
+                if det.get("within_contact_tol") is True and (sup_d < claimed_pair or sup_d < claimed_min_gap):
                     raise ValueError(
-                        f"Clearance profile {profile_id!r} contradicts within_contact_tol=true on pair "
-                        f"({p_clean!r}, {sup_name!r}) in same-report support_checks (R4-05)."
+                        f"Clearance profile {profile_id!r} claims gap ({claimed_pair} mm / min {claimed_min_gap} mm) "
+                        f"> support min_distance_mm={sup_d} mm with within_contact_tol=true on pair "
+                        f"({p_clean!r}, {sup_name!r}) in same-report support_checks (R4-05/R5-04)."
                     )
+                support_observed_gaps.append(sup_d)
 
     # 2. static_collisions.{collisions, allowed_interferences}
     stat_coll = rep.get("static_collisions")
@@ -1374,11 +1514,16 @@ def _check_report_cross_section_contacts(
                 continue
             raw_d = item.get("min_distance_mm", item.get("gap_mm", 0))
             item_d = _to_exact_decimal(raw_d, f"{top_key}.min_distance_mm")
-            if pair_gap_map[fkey] > item_d + Decimal("1e-3") or claimed_min_gap > item_d + Decimal("1e-3"):
+            if item_d < 0:
+                raise ValueError(f"{top_key}.min_distance_mm must be >= 0")
+            if pair_gap_map[fkey] > item_d + Decimal("1e-9") or claimed_min_gap > item_d + Decimal("1e-9"):
                 raise ValueError(
                     f"Clearance profile {profile_id!r} contradicts same-report {top_key} distance {item_d} mm "
-                    f"for pair {sorted(fkey)} (R3-04)."
+                    f"for pair {sorted(fkey)} (R3-04/R5-04)."
                 )
+            support_observed_gaps.append(item_d)
+
+    return support_observed_gaps
 
 
 def _extract_gap_from_cad_report(
@@ -1570,8 +1715,35 @@ def _extract_gap_from_cad_report(
     )
 
     observed_gaps: list[Decimal] = [worst_gap_dec, *pair_gap_map.values()]
+    witnessed_pairs: set[frozenset[str]] = set()
     if worst_pts_dec is not None:
         observed_gaps.append(worst_pts_dec)
+        witnessed_pairs.add(frozenset((worst["closest_pair"][0], worst["closest_pair"][1])))
+    elif worst_coll:
+        witnessed_pairs.add(frozenset((worst["closest_pair"][0], worst["closest_pair"][1])))
+
+    # R5-03: validate optional pair_closest_points_mm witness map (emitted per evaluated pair by cad_dfa_audit.py)
+    raw_pair_pts = prof.get("pair_closest_points_mm")
+    if raw_pair_pts is not None:
+        if not isinstance(raw_pair_pts, dict):
+            raise ValueError(f"clearance_profiles[{profile_id}].pair_closest_points_mm must be an object")
+        for pk, pts_val in raw_pair_pts.items():
+            p0, p1 = _parse_pair_map_key(pk, f"clearance_profiles[{profile_id}].pair_closest_points_mm")
+            fkey = frozenset((p0, p1))
+            if fkey not in pair_gap_map:
+                raise ValueError(f"clearance_profiles[{profile_id}].pair_closest_points_mm contains unknown pair {pk!r}")
+            is_pair_coll = pair_coll_map.get(fkey, False)
+            p_pts_dec = _validate_closest_points_distance(
+                pts_val,
+                pair_gap_map[fkey],
+                is_pair_coll,
+                f"clearance_profiles[{profile_id}].pair_closest_points_mm[{pk}]",
+                require_when_non_collision=True,
+            )
+            if p_pts_dec is not None:
+                observed_gaps.append(p_pts_dec)
+            witnessed_pairs.add(fkey)
+
     any_collision = worst_coll or any(pair_coll_map.values())
 
     # Q5: scan provenance & assumed_parameters across report, profile, worst_station, AND EVERY station in stations[]!
@@ -1622,6 +1794,9 @@ def _extract_gap_from_cad_report(
         observed_gaps.append(st_gap_dec)
         if st_pts_dec is not None:
             observed_gaps.append(st_pts_dec)
+            witnessed_pairs.add(frozenset((st_rec["closest_pair"][0], st_rec["closest_pair"][1])))
+        elif st_coll:
+            witnessed_pairs.add(frozenset((st_rec["closest_pair"][0], st_rec["closest_pair"][1])))
 
         st_assump, st_prov = _collect_node_provenance_assumptions(
             st_rec, f"clearance_profiles[{profile_id}].stations[{si}]"
@@ -1650,8 +1825,24 @@ def _extract_gap_from_cad_report(
 
     eff_gap_dec = min(gap_dec, true_min_dec)
 
-    # R3-04: cross-check all group_a x group_b pairs against support_checks / static_collisions / contacts in same report!
-    _check_report_cross_section_contacts(rep, pair_gap_map, eff_gap_dec, prof_status, profile_id)
+    # R3-04, R4-05, R5-03 & R5-04: verify support_checks completeness & zero-slack cross-section distance bounds!
+    support_observed_gaps = _check_report_cross_section_contacts(
+        rep, pair_gap_map, eff_gap_dec, prof_status, profile_id, ga_set | gb_set
+    )
+    if support_observed_gaps:
+        observed_gaps.extend(support_observed_gaps)
+        eff_gap_dec = min(gap_dec, min(observed_gaps))
+
+    # R5-03: forbid granting measured_cad to any pair backed only by a bare summary number without a 3D witness!
+    unwitnessed_pairs = [
+        sorted(fkey) for fkey in pair_gap_map
+        if not pair_coll_map.get(fkey, False) and fkey not in witnessed_pairs
+    ]
+    if unwitnessed_pairs:
+        raise ValueError(
+            f"Clearance profile {profile_id!r} pair(s) {unwitnessed_pairs} in pair_min_gaps_mm lack a 3D "
+            f"closest_points_mm witness (bare summary number rejected per R5-03; regenerate report or measure from --step)."
+        )
 
     # R3-05 & R4-07: re-verify upstream PASS/WARN admissibility with the SAME effective tolerance eff_ktol_dec used by floor!
     if eff_gap_dec < req_gap_dec - Decimal("1e-12"):
