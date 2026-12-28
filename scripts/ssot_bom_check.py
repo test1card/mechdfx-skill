@@ -67,7 +67,7 @@ INLINE_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 CLAUSE_PREFIX_RE = re.compile(r"^(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434\.)\s*", re.IGNORECASE)
-_STANDARDS_CORPUS_CACHE: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+_STANDARDS_FILE_CACHE: dict[tuple[str, str], tuple[bytes, dict[str, Any] | None]] = {}
 
 _DEFAULT_CODE_KEYS: tuple[str, ...] = ("code", "designation", "standard", "number", "doc_id", "document_id", "id")
 _DEFAULT_TITLE_KEYS: tuple[str, ...] = ("title", "name", "standard", "description")
@@ -78,8 +78,12 @@ _DEFAULT_CLAUSE_ID_KEYS: tuple[str, ...] = ("clause", "id", "number", "section",
 _DEFAULT_VERIFIED_VALUES: frozenset[str] = frozenset({
     "verified", "approved", "active", "released", "published", "valid", "current",
 })
+_DEFAULT_BOOL_TRUE_VALUES: frozenset[str] = frozenset({"true", "yes", "1"})
+_DEFAULT_BOOL_FALSE_VALUES: frozenset[str] = frozenset({"false", "no", "0", "off", "n", "none", "null"})
 _DEFAULT_UNVERIFIED_VALUES: frozenset[str] = frozenset({
-    "partial", "draft", "unverified", "incomplete", "deprecated", "withdrawn", "superseded", "invalid", "obsolete",
+    "false", "no", "0", "off", "n", "none", "null",
+    "partial", "draft", "preliminary", "unverified", "incomplete", "pending",
+    "deprecated", "withdrawn", "superseded", "revoked", "invalid", "obsolete", "rejected", "failed",
 })
 _MD_HEADING_CLAUSE_RE = re.compile(
     r"^#{1,6}\s+(?:(?:clause|cl\.|section|sec\.|\u043f\.|\u0440\u0430\u0437\u0434(?:\u0435\u043b)?\.?)\s*)?"
@@ -699,18 +703,21 @@ def _parse_simple_yaml_mapping(text: str) -> dict[str, Any]:
 
 
 def _infer_verified_status(doc: dict[str, Any], fmap: dict[str, Any]) -> str:
-    """Resolve explicit verification status ('verified' | 'unverified' | 'file_present') from arbitrary dict keys."""
+    """Resolve explicit verification status ('verified' | 'unverified' | 'file_present') with strict negative precedence (M3)."""
     pos = False
     neg = False
     for k in fmap["complete_keys"]:
         if k in doc and doc[k] is not None:
             v = doc[k]
-            if v is False or (isinstance(v, str) and v.strip().lower() in ("false", "no", "0")):
+            if v is False or (isinstance(v, str) and v.strip().lower() in _DEFAULT_BOOL_FALSE_VALUES):
+                neg = True
+            elif isinstance(v, str) and v.strip().lower() in fmap["unverified_values"]:
                 neg = True
     for k in fmap["verified_keys"]:
         if k not in doc or doc[k] is None:
             continue
         v = doc[k]
+        is_bool_flag_key = k.lower() in ("verified", "is_verified")
         if isinstance(v, bool):
             if v:
                 pos = True
@@ -718,10 +725,13 @@ def _infer_verified_status(doc: dict[str, Any], fmap: dict[str, Any]) -> str:
                 neg = True
         elif isinstance(v, str) and v.strip():
             low = v.strip().lower()
-            if low in fmap["unverified_values"]:
+            if low in _DEFAULT_BOOL_FALSE_VALUES or low in fmap["unverified_values"]:
                 neg = True
-            elif low in fmap["verified_values"]:
+            elif low in fmap["verified_values"] or (is_bool_flag_key and low in _DEFAULT_BOOL_TRUE_VALUES):
                 pos = True
+            elif is_bool_flag_key:
+                # Unknown/unrecognized string on an explicit 'verified' flag must never allow another key to upgrade trust
+                neg = True
     if neg:
         return "unverified"
     if pos:
@@ -892,21 +902,87 @@ def _register_index_entry(
                 alias_idx.setdefault(ac_key, []).append(entry)
 
 
+def _parse_corpus_bytes(
+    raw_bytes: bytes,
+    fp: Path,
+    fmap: dict[str, Any],
+    *,
+    include_clauses: bool = False,
+) -> dict[str, Any] | None:
+    """Parse a single byte snapshot into a normalized corpus record (single-snapshot consistency, M2)."""
+    ext = fp.suffix.lower()
+    entry: dict[str, Any] | None = None
+    clauses_or_none: set[str] | None = None
+    if ext == ".json":
+        try:
+            doc = json.loads(raw_bytes)
+        except Exception:
+            return None
+        if isinstance(doc, dict):
+            entry = _parse_structured_entry(doc, fp, "json", fmap)
+            if entry is not None and include_clauses:
+                clauses_or_none = _extract_clauses_from_mapping(doc, fmap)
+    elif ext in (".yaml", ".yml"):
+        try:
+            doc = _parse_simple_yaml_mapping(raw_bytes.decode("utf-8", errors="replace"))
+        except Exception:
+            return None
+        if isinstance(doc, dict):
+            entry = _parse_structured_entry(doc, fp, "yaml", fmap)
+            if entry is not None and include_clauses:
+                clauses_or_none = _extract_clauses_from_mapping(doc, fmap)
+    elif ext in (".md", ".txt"):
+        txt = raw_bytes.decode("utf-8", errors="replace")
+        fmt = "markdown" if ext == ".md" else "text"
+        code, title, v_st, aliases = _parse_markdown_or_text_header(txt, fp.stem, fmap)
+        if code:
+            entry = {
+                "path": fp,
+                "filename": fp.name,
+                "source_format": fmt,
+                "canonical_code": code,
+                "title": title,
+                "verified_status": v_st,
+                "aliases": aliases,
+            }
+            if include_clauses:
+                clauses_or_none = _extract_clauses_from_text(txt, is_markdown=(fmt == "markdown"))
+    elif ext == ".pdf":
+        code = _normalize_standard_designation(fp.stem.replace("_", " "))
+        if code:
+            entry = {
+                "path": fp,
+                "filename": fp.name,
+                "source_format": "pdf",
+                "canonical_code": code,
+                "title": fp.stem,
+                "verified_status": "file_present",
+                "aliases": [fp.stem],
+            }
+            clauses_or_none = None
+    if entry is not None and include_clauses:
+        entry = {
+            **entry,
+            "clause_ids_or_none": clauses_or_none,
+            "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        }
+    return entry
+
+
 def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
-    """Load and cache a format-agnostic index over a heterogeneous standards directory (JSON/YAML/MD/TXT/PDF + .standards-map.json)."""
+    """Load a format-agnostic index over a heterogeneous standards directory with content-hash cache invalidation (M2)."""
     resolved = standards_dir.resolve()
     if not resolved.is_dir():
         raise FileNotFoundError(f"Standards corpus directory does not exist: {standards_dir}")
-    fmap, map_mtime = _load_standards_field_map(resolved)
+    fmap, _ = _load_standards_field_map(resolved)
+    fmap_sig = tc.hash_canonical_json({
+        k: sorted(v) if isinstance(v, frozenset) else list(v)
+        for k, v in fmap.items()
+    })
     all_files = sorted(
         p for p in resolved.iterdir()
         if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _CORPUS_SUPPORTED_EXTS
     )
-    dir_mtime = resolved.stat().st_mtime_ns
-    cache_key = (str(resolved), dir_mtime, map_mtime, len(all_files))
-    cached = _STANDARDS_CORPUS_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
 
     primary_idx: dict[str, list[dict[str, Any]]] = {}
     compact_idx: dict[str, list[dict[str, Any]]] = {}
@@ -915,51 +991,18 @@ def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
     format_counts: dict[str, int] = {}
 
     for fp in all_files:
-        ext = fp.suffix.lower()
-        entry: dict[str, Any] | None = None
-        if ext == ".json":
-            try:
-                doc = json.loads(fp.read_bytes())
-            except Exception:
-                continue
-            if isinstance(doc, dict):
-                entry = _parse_structured_entry(doc, fp, "json", fmap)
-        elif ext in (".yaml", ".yml"):
-            try:
-                doc = _parse_simple_yaml_mapping(fp.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                continue
-            if isinstance(doc, dict):
-                entry = _parse_structured_entry(doc, fp, "yaml", fmap)
-        elif ext in (".md", ".txt"):
-            try:
-                txt = fp.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            fmt = "markdown" if ext == ".md" else "text"
-            code, title, v_st, aliases = _parse_markdown_or_text_header(txt, fp.stem, fmap)
-            if code:
-                entry = {
-                    "path": fp,
-                    "filename": fp.name,
-                    "source_format": fmt,
-                    "canonical_code": code,
-                    "title": title,
-                    "verified_status": v_st,
-                    "aliases": aliases,
-                }
-        elif ext == ".pdf":
-            code = _normalize_standard_designation(fp.stem.replace("_", " "))
-            if code:
-                entry = {
-                    "path": fp,
-                    "filename": fp.name,
-                    "source_format": "pdf",
-                    "canonical_code": code,
-                    "title": fp.stem,
-                    "verified_status": "file_present",
-                    "aliases": [fp.stem],
-                }
+        try:
+            raw_bytes = fp.read_bytes()
+        except OSError:
+            continue
+        digest = hashlib.sha256(raw_bytes).digest()
+        ck = (str(fp), fmap_sig)
+        cached = _STANDARDS_FILE_CACHE.get(ck)
+        if cached is not None and cached[0] == digest:
+            entry = cached[1]
+        else:
+            entry = _parse_corpus_bytes(raw_bytes, fp, fmap, include_clauses=False)
+            _STANDARDS_FILE_CACHE[ck] = (digest, entry)
 
         if entry is None:
             continue
@@ -967,7 +1010,7 @@ def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
         format_counts[entry["source_format"]] = format_counts.get(entry["source_format"], 0) + 1
         _register_index_entry(entry, primary_idx, compact_idx, alias_idx)
 
-    index_obj = {
+    return {
         "indexed_count": indexed_count,
         "total_files_scanned": len(all_files),
         "format_counts": format_counts,
@@ -976,8 +1019,6 @@ def load_standards_corpus_index(standards_dir: Path) -> dict[str, Any]:
         "compact": compact_idx,
         "alias": alias_idx,
     }
-    _STANDARDS_CORPUS_CACHE[cache_key] = index_obj
-    return index_obj
 
 
 def _lookup_standard_in_corpus(
@@ -1005,35 +1046,20 @@ def _lookup_standard_in_corpus(
 
 
 def _load_matched_record(entry: dict[str, Any], fmap: dict[str, Any]) -> dict[str, Any]:
-    """Materialize the minimal §6 internal record (canonical_code, title, verified_status, clause_ids_or_none, source_file, sha256)."""
+    """Materialize the minimal §6 internal record from ONE byte snapshot (zero TOCTOU between status/clauses/sha256, M2)."""
     fp: Path = entry["path"]
     raw_bytes = fp.read_bytes()
-    file_sha = hashlib.sha256(raw_bytes).hexdigest()
-    fmt = entry["source_format"]
-    clauses_or_none: set[str] | None = None
-
-    if fmt == "json":
-        doc = json.loads(raw_bytes)
-        if isinstance(doc, dict):
-            clauses_or_none = _extract_clauses_from_mapping(doc, fmap)
-    elif fmt == "yaml":
-        doc = _parse_simple_yaml_mapping(raw_bytes.decode("utf-8", errors="replace"))
-        if isinstance(doc, dict):
-            clauses_or_none = _extract_clauses_from_mapping(doc, fmap)
-    elif fmt in ("markdown", "text"):
-        txt = raw_bytes.decode("utf-8", errors="replace")
-        clauses_or_none = _extract_clauses_from_text(txt, is_markdown=(fmt == "markdown"))
-    elif fmt == "pdf":
-        clauses_or_none = None  # Honest: no OCR attempted on binary PDF
-
+    parsed = _parse_corpus_bytes(raw_bytes, fp, fmap, include_clauses=True)
+    if parsed is None:
+        raise ValueError(f"Matched standards file '{fp.name}' changed or became unparseable during verification")
     return {
-        "canonical_code": entry["canonical_code"],
-        "title": entry["title"],
-        "verified_status": entry["verified_status"],
-        "clause_ids_or_none": clauses_or_none,
-        "source_file": entry["filename"],
-        "source_format": fmt,
-        "sha256": file_sha,
+        "canonical_code": parsed["canonical_code"],
+        "title": parsed["title"],
+        "verified_status": parsed["verified_status"],
+        "clause_ids_or_none": parsed.get("clause_ids_or_none"),
+        "source_file": parsed["filename"],
+        "source_format": parsed["source_format"],
+        "sha256": parsed["sha256"],
     }
 
 
@@ -1330,8 +1356,11 @@ def check_ssot_consistency(
     bom_unmodeled_mass = Fraction(0)
     bom_consumable_mass = Fraction(0)
     unquantified_ar_items: list[str] = []
+    ar_mass_allowance_items: list[str] = []
+    missing_mass_items: list[str] = []
     cad_has_all_masses = True
     bom_has_all_required_masses = True
+    bom_consumables_have_all_masses = True
     bom_meta: dict[str, dict[str, Any]] = {}
 
     for pn, c_row in sorted(cad_by_pn.items()):
@@ -1343,6 +1372,7 @@ def check_ssot_consistency(
             cad_total_mass += c_qty * cm
         else:
             cad_has_all_masses = False
+            missing_mass_items.append(f"cad_parts:{pn}")
         if pn not in bom_by_pn:
             diffs["cad_vs_bom"].append(f"Part '{pn}' present in CAD (qty={c_qty}) but missing from BOM.")
 
@@ -1425,15 +1455,15 @@ def check_ssot_consistency(
         bom_qty_classification[pn] = cls_rec
 
         if is_ar:
-            unquantified_ar_items.append(pn)
             if b_row.get("mass_each_kg") is not None:
                 bm = _to_fraction(b_row["mass_each_kg"], f"bom_items[{pn}].mass_each_kg")
                 if bm < 0:
                     raise ValueError(f"bom_items[{pn}].mass_each_kg must be >= 0")
-                if bm > 0 and (spec.get("declared_total_mass_kg") is not None or spec.get("mass_ledger") is not None):
-                    inconclusive_reasons.append(
-                        f"Unquantified AR item '{pn}' specifies mass_each_kg={float(bm):g} kg excluded from numeric mass rollup."
-                    )
+                # Addendum 1.2.1 §A3 (P1 #1 parity with EngCert): explicit numeric AR mass allowance counts ONCE (1 x mass_each_kg)
+                bom_consumable_mass += bm
+                ar_mass_allowance_items.append(pn)
+            else:
+                unquantified_ar_items.append(pn)
         elif b_row.get("mass_each_kg") is not None:
             bm = _to_fraction(b_row["mass_each_kg"], f"bom_items[{pn}].mass_each_kg")
             if bm < 0:
@@ -1447,8 +1477,14 @@ def check_ssot_consistency(
             elif status in ("bulk_consumable", "consumable"):
                 bom_consumable_mass += m_contrib
         else:
-            if status in ("modeled", "unmodeled_discrete"):
+            # Addendum 1.2.1 §A3 (M1): ANY quantitative (qty > 0) non-reference item — INCLUDING consumable/bulk_consumable —
+            # with mass_each_kg: null MUST NEVER default to 0 kg!
+            assert isinstance(b_qty_val, Fraction)
+            if status in ("modeled", "unmodeled_discrete", "bulk_consumable", "consumable") and b_qty_val > 0:
                 bom_has_all_required_masses = False
+                missing_mass_items.append(f"bom_items:{pn}")
+                if status in ("bulk_consumable", "consumable"):
+                    bom_consumables_have_all_masses = False
 
         if pn not in cad_by_pn:
             if status == "modeled":
@@ -1526,6 +1562,7 @@ def check_ssot_consistency(
     bom_total_mass = bom_modeled_mass + bom_unmodeled_mass + bom_consumable_mass
 
     # 2. Mass rollup consistency + optional mass_ledger
+    missing_mass_items = sorted(set(missing_mass_items))
     if cad_has_all_masses and bom_has_all_required_masses:
         checked_sections.append("mass_rollup")
         if not _close_exact(cad_total_mass, bom_modeled_mass, rollup_abs_tol, rollup_rel_tol):
@@ -1534,8 +1571,10 @@ def check_ssot_consistency(
                 f"BOM(modeled)={float(bom_modeled_mass):.6g} kg."
             )
     else:
+        unchecked_sections.append("mass_rollup")
         inconclusive_reasons.append(
-            "Mass rollup skipped because one or more CAD or modeled/unmodeled_discrete BOM rows omit mass_each_kg."
+            f"Mass rollup incomplete: missing mass_each_kg on quantitative part(s) {missing_mass_items} "
+            f"(known partial BOM mass={float(bom_total_mass):.6g} kg; Addendum 1.2.1 §A3)."
         )
 
     if spec.get("declared_total_mass_kg") is not None:
@@ -1544,7 +1583,9 @@ def check_ssot_consistency(
             raise ValueError("declared_total_mass_kg must be >= 0")
         if not bom_has_all_required_masses:
             diffs["mass_rollup"].append(
-                "declared_total_mass_kg provided, but some modeled/unmodeled_discrete BOM items lack mass_each_kg."
+                f"declared_total_mass_kg provided ({float(decl):.6g} kg), but quantitative BOM item(s) "
+                f"{[x for x in missing_mass_items if x.startswith('bom_items:')]} omit mass_each_kg "
+                f"(known partial BOM mass={float(bom_total_mass):.6g} kg; Addendum 1.2.1 §A3)."
             )
         elif not _close_exact(bom_total_mass, decl, rollup_abs_tol, rollup_rel_tol):
             diffs["mass_rollup"].append(
@@ -1596,8 +1637,10 @@ def check_ssot_consistency(
                 f"mass_ledger.fluids_or_consumables_kg ({float(fluids):.6g} kg) disagrees with BOM consumable sum "
                 f"({float(bom_consumable_mass):.6g} kg; |delta| > tol {float(r_tol):g} kg)."
             )
-        if not cad_has_all_masses:
-            inconclusive_reasons.append("mass_ledger cannot reconcile because CAD rows omit mass_each_kg.")
+        if not cad_has_all_masses or not bom_has_all_required_masses:
+            inconclusive_reasons.append(
+                f"mass_ledger cannot reconcile because quantitative CAD/BOM rows omit mass_each_kg: {missing_mass_items}."
+            )
         else:
             reconciled = cad_total_mass + oem_d + excl + bom_unmodeled_mass + bom_consumable_mass
             delta = reconciled - tb_m
@@ -2409,11 +2452,14 @@ def check_ssot_consistency(
         "verified_source_artifacts": verified_artifacts,
         "cad_total_mass_kg": float(cad_total_mass) if cad_has_all_masses else None,
         "bom_total_mass_kg": float(bom_total_mass) if bom_has_all_required_masses else None,
+        "bom_known_partial_mass_kg": float(bom_total_mass),
         "bom_modeled_mass_kg": float(bom_modeled_mass) if bom_has_all_required_masses else None,
         "bom_unmodeled_discrete_mass_kg": float(bom_unmodeled_mass) if bom_has_all_required_masses else None,
-        "bom_consumable_mass_kg": float(bom_consumable_mass),
+        "bom_consumable_mass_kg": float(bom_consumable_mass) if bom_consumables_have_all_masses else None,
+        "missing_mass_items": missing_mass_items,
         "bom_qty_classification": bom_qty_classification,
         "unquantified_ar_items": sorted(unquantified_ar_items),
+        "ar_mass_allowance_items": sorted(ar_mass_allowance_items),
         "fff_interchangeability_signoffs": fff_signoffs,
         "discrepancies": diffs,
     }

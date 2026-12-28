@@ -99,7 +99,12 @@ def load_quantity_catalog() -> dict[str, Any]:
     return json.loads(QUANTITY_CATALOG_FILE.read_text(encoding="utf-8"))
 
 
-def _init_quantity_catalog() -> tuple[frozenset[str], dict[str, str], tuple[tuple[str, str], ...]]:
+def _init_quantity_catalog() -> tuple[
+    frozenset[str],
+    dict[str, str],
+    tuple[tuple[str, str], ...],
+    tuple[tuple[str, re.Pattern[str], str], ...],
+]:
     cat = load_quantity_catalog()
     unit_to_dim: dict[str, str] = {}
     for dim_name, dim_spec in cat.get("dimensions", {}).items():
@@ -113,48 +118,64 @@ def _init_quantity_catalog() -> tuple[frozenset[str], dict[str, str], tuple[tupl
             key=lambda kv: (-len(kv[0]), kv[0]),
         )
     )
-    return frozenset(unit_to_dim.keys()), unit_to_dim, suffixes
+    sem_rules = tuple(
+        (str(r["id"]), re.compile(str(r["pattern"]), re.IGNORECASE), str(r["dimension"]))
+        for r in cat.get("semantic_dimension_rules", [])
+    )
+    return frozenset(unit_to_dim.keys()), unit_to_dim, suffixes, sem_rules
 
 
-CANONICAL_UNITS, UNIT_TO_DIMENSION, METRIC_SUFFIX_DIMENSIONS = _init_quantity_catalog()
+CANONICAL_UNITS, UNIT_TO_DIMENSION, METRIC_SUFFIX_DIMENSIONS, SEMANTIC_DIMENSION_RULES = _init_quantity_catalog()
 
-_METRIC_SEMANTIC_PREFIXES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^(?:contact_area|cross_section_area|bearing_area)(?:$|_)"), "area"),
-    (re.compile(r"^(?:heat_load|heat_leak|heat_input|heat_dissipation|heat_flow)(?:$|_)"), "power"),
-    (re.compile(r"^(?:energy_budget|stored_energy|impact_energy|thermal_energy)(?:$|_)"), "energy"),
-)
+
+def infer_metric_dimensions(metric: str) -> tuple[str | None, str | None]:
+    """Return (suffix_dim, semantic_dim) per Triad 1.2 Addendum 1.2.1 §A1."""
+    base = metric.strip().split(":", 1)[0].strip()
+    if not base:
+        return None, None
+    suffix_dim: str | None = None
+    for suffix, dim in METRIC_SUFFIX_DIMENSIONS:
+        if base.endswith(suffix):
+            suffix_dim = dim
+            break
+    semantic_dim: str | None = None
+    for _rid, pat, dim in SEMANTIC_DIMENSION_RULES:
+        if pat.search(base):
+            semantic_dim = dim
+            break
+    return suffix_dim, semantic_dim
 
 
 def infer_metric_dimension(metric: str) -> str | None:
-    """Infer the physical dimension implied by a metric name from catalog suffixes (or unambiguous prefixes)."""
-    m = metric.strip()
-    if not m:
-        return None
-    for suffix, dim in METRIC_SUFFIX_DIMENSIONS:
-        if m.endswith(suffix):
-            return dim
-    low = m.lower()
-    if "_per_" in low or "_ratio" in low or "_flux" in low:
-        return None
-    for pat, dim in _METRIC_SEMANTIC_PREFIXES:
-        if pat.search(low):
-            return dim
-    return None
+    """Infer the physical dimension implied by a metric name (raising ValueError on internal suffix/semantic conflict)."""
+    suffix_dim, semantic_dim = infer_metric_dimensions(metric)
+    if suffix_dim is not None and semantic_dim is not None and suffix_dim != semantic_dim:
+        raise ValueError(
+            f"Internal dimensional conflict in metric {metric.strip()!r}: "
+            f"suffix implies {suffix_dim!r}, semantic name implies {semantic_dim!r} (Addendum 1.2.1 §A1)."
+        )
+    return suffix_dim or semantic_dim
 
 
 def validate_metric_unit_dimension(metric: str, unit: str, context: str = "criterion") -> None:
-    """Fail-closed dimensional check: reject (metric, unit) pairs with incompatible physical dimensions."""
+    """Fail-closed dimensional check (Addendum 1.2.1 §A1): reject internal name conflicts & unit mismatches."""
     u_clean = unit.strip()
     if u_clean not in CANONICAL_UNITS:
         raise ValueError(
             f"{context}.unit must be a canonical physical unit in {sorted(CANONICAL_UNITS)}, got {unit!r}"
         )
     unit_dim = UNIT_TO_DIMENSION[u_clean]
-    metric_dim = infer_metric_dimension(metric)
-    if metric_dim is not None and metric_dim != unit_dim:
+    suffix_dim, semantic_dim = infer_metric_dimensions(metric)
+    if suffix_dim is not None and semantic_dim is not None and suffix_dim != semantic_dim:
+        raise ValueError(
+            f"{context}: internal dimensional conflict in metric {metric.strip()!r} — "
+            f"suffix implies {suffix_dim!r}, semantic name implies {semantic_dim!r} (Addendum 1.2.1 §A1)."
+        )
+    expected_dim = suffix_dim or semantic_dim
+    if expected_dim is not None and expected_dim != unit_dim:
         raise ValueError(
             f"{context}: dimensional mismatch — metric {metric.strip()!r} implies dimension "
-            f"{metric_dim!r}, incompatible with unit {u_clean!r} (dimension {unit_dim!r})."
+            f"{expected_dim!r}, incompatible with unit {u_clean!r} (dimension {unit_dim!r})."
         )
 VALID_UPSTREAM_CAD_STATUSES = frozenset({"PASS", "DIAGNOSTIC", "WARN", "INCONCLUSIVE", "FAIL"})
 

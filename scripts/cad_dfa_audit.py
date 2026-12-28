@@ -3386,7 +3386,13 @@ def _build_timeout_payload(
     )
 
 
-def _ingest_progress_lines(progress_file: Path, offset: int, state: dict[str, Any]) -> int:
+def _ingest_progress_lines(
+    progress_file: Path,
+    offset: int,
+    state: dict[str, Any],
+    *,
+    pair_timeout_s: float | None = None,
+) -> int:
     if not progress_file.is_file():
         return offset
     try:
@@ -3408,11 +3414,13 @@ def _ingest_progress_lines(progress_file: Path, offset: int, state: dict[str, An
             continue
         kind = ev.get("event")
         now_m = time.monotonic()
+        ev_t = ev.get("t")
         if kind == "phase_start":
             state["current_phase"] = ev.get("phase")
             state["current_item"] = None
             state["current_pair"] = None
             state["current_pair_started_at"] = None
+            state["current_pair_worker_t0"] = None
         elif kind == "phase_end":
             ph = ev.get("phase")
             if isinstance(ph, str):
@@ -3421,6 +3429,7 @@ def _ingest_progress_lines(progress_file: Path, offset: int, state: dict[str, An
             state["current_item"] = None
             state["current_pair"] = None
             state["current_pair_started_at"] = None
+            state["current_pair_worker_t0"] = None
         elif kind == "parts_loaded":
             state["parts_loaded"] = ev.get("parts") or []
             if ev.get("backend"):
@@ -3446,12 +3455,25 @@ def _ingest_progress_lines(progress_file: Path, offset: int, state: dict[str, An
                 state["current_item"] = pair
                 state["current_pair"] = (str(pair[0]), str(pair[1]))
                 state["current_pair_started_at"] = now_m
+                state["current_pair_worker_t0"] = float(ev_t) if isinstance(ev_t, (int, float)) else None
         elif kind == "pair_done":
             pair = ev.get("pair")
+            w_t0 = state.get("current_pair_worker_t0")
             if isinstance(pair, list) and len(pair) == 2:
-                state["checked_pairs"].add((str(pair[0]), str(pair[1])))
+                pair_tup = (str(pair[0]), str(pair[1]))
+                state["checked_pairs"].add(pair_tup)
+                # M4: compute exact pair duration from worker monotonic timestamps (pair_done.t - pair_start.t)
+                if w_t0 is not None and isinstance(ev_t, (int, float)):
+                    dur_s = max(0.0, float(ev_t) - w_t0)
+                    state["pair_durations_s"][f"{pair_tup[0]}||{pair_tup[1]}"] = round(dur_s, 6)
+                    if pair_timeout_s is not None and dur_s > pair_timeout_s:
+                        state["over_budget_pairs"].append({
+                            "parts": [pair_tup[0], pair_tup[1]],
+                            "duration_s": round(dur_s, 6),
+                        })
             state["current_pair"] = None
             state["current_pair_started_at"] = None
+            state["current_pair_worker_t0"] = None
             coll = ev.get("collision")
             if isinstance(coll, dict) and coll not in state["static_collisions"]:
                 state["static_collisions"].append(coll)
@@ -3482,6 +3504,7 @@ def _run_guarded_audit(
         "current_item": None,
         "current_pair": None,
         "current_pair_started_at": None,
+        "current_pair_worker_t0": None,
         "completed_phases": set(),
         "phase_timings_s": {},
         "parts_loaded": [],
@@ -3490,6 +3513,8 @@ def _run_guarded_audit(
         "candidate_pairs": [],
         "checked_pairs": set(),
         "timed_out_pairs": [],
+        "over_budget_pairs": [],
+        "pair_durations_s": {},
         "static_collisions": [],
         "allowed_hits": [],
     }
@@ -3529,10 +3554,10 @@ def _run_guarded_audit(
             overall_timed_out = False
 
             while True:
-                offset = _ingest_progress_lines(prog_file, offset, state)
+                offset = _ingest_progress_lines(prog_file, offset, state, pair_timeout_s=pair_timeout_s)
                 rc = proc.poll()
                 if rc is not None:
-                    offset = _ingest_progress_lines(prog_file, offset, state)
+                    offset = _ingest_progress_lines(prog_file, offset, state, pair_timeout_s=pair_timeout_s)
                     break
 
                 now_m = time.monotonic()
@@ -3540,7 +3565,7 @@ def _run_guarded_audit(
                 if timeout_s is not None and elapsed >= timeout_s:
                     overall_timed_out = True
                     _kill_process_group(proc)
-                    offset = _ingest_progress_lines(prog_file, offset, state)
+                    offset = _ingest_progress_lines(prog_file, offset, state, pair_timeout_s=pair_timeout_s)
                     break
 
                 cur_pair = state.get("current_pair")
@@ -3549,15 +3574,16 @@ def _run_guarded_audit(
                     if (now_m - cur_pair_t0) >= pair_timeout_s:
                         pair_stalled = True
                         _kill_process_group(proc)
-                        offset = _ingest_progress_lines(prog_file, offset, state)
+                        offset = _ingest_progress_lines(prog_file, offset, state, pair_timeout_s=pair_timeout_s)
                         pair_list = [cur_pair[0], cur_pair[1]]
                         if pair_list not in state["timed_out_pairs"]:
                             state["timed_out_pairs"].append(pair_list)
                         state["current_pair"] = None
                         state["current_pair_started_at"] = None
+                        state["current_pair_worker_t0"] = None
                         break
 
-                time.sleep(0.05)
+                time.sleep(0.01)
 
             if proc.stderr is not None:
                 try:
@@ -3612,8 +3638,12 @@ def _run_guarded_audit(
             # Worker exited cleanly (or errored/crashed)
             if res_file.is_file():
                 worker_payload = json.loads(res_file.read_text(encoding="utf-8"))
-                # Merge any collisions/allowed hits accumulated before a pair-timeout restart
-                if state["timed_out_pairs"]:
+                total_elapsed = time.monotonic() - t_start
+                total_budget_exceeded = timeout_s is not None and total_elapsed > timeout_s
+                over_budget_pairs = list(state["over_budget_pairs"])
+                # Merge any collisions/allowed hits accumulated before a pair-timeout restart,
+                # OR enforce M4 when completed pairs exceeded --pair-timeout-s or total elapsed exceeded --timeout-s!
+                if state["timed_out_pairs"] or over_budget_pairs or total_budget_exceeded:
                     sc_block = worker_payload.setdefault("static_collisions", {"status": "INCONCLUSIVE", "collisions": [], "allowed_interferences": []})
                     for c_rec in state["static_collisions"]:
                         if c_rec not in sc_block["collisions"]:
@@ -3624,14 +3654,30 @@ def _run_guarded_audit(
                     sc_block["status"] = "FAIL" if sc_block["collisions"] else "INCONCLUSIVE"
                     worker_payload["status"] = "INCONCLUSIVE"
                     worker_payload["timed_out"] = True
-                    worker_payload["timed_out_phase"] = "static_pairs"
-                    worker_payload["timed_out_pairs"] = list(state["timed_out_pairs"])
-                    worker_payload["unchecked_pairs"] = list(state["timed_out_pairs"]) + list(worker_payload.get("unchecked_pairs") or [])
-                    lims = list(worker_payload.get("open_limitations") or [])
-                    lims.append(
-                        f"pair_timeout_s={pair_timeout_s}s triggered on {len(state['timed_out_pairs'])} static pair(s): "
-                        f"{state['timed_out_pairs'][:20]}"
+                    worker_payload["timed_out_phase"] = (
+                        "static_pairs" if (state["timed_out_pairs"] or over_budget_pairs) else (state.get("current_phase") or "total_budget")
                     )
+                    worker_payload["timeout_s"] = timeout_s
+                    worker_payload["pair_timeout_s"] = pair_timeout_s
+                    lims = list(worker_payload.get("open_limitations") or [])
+                    if state["timed_out_pairs"]:
+                        worker_payload["timed_out_pairs"] = list(state["timed_out_pairs"])
+                        worker_payload["unchecked_pairs"] = list(state["timed_out_pairs"]) + list(worker_payload.get("unchecked_pairs") or [])
+                        lims.append(
+                            f"pair_timeout_s={pair_timeout_s}s triggered on {len(state['timed_out_pairs'])} static pair(s): "
+                            f"{state['timed_out_pairs'][:20]}"
+                        )
+                    if over_budget_pairs:
+                        worker_payload["over_budget_pairs"] = over_budget_pairs
+                        worst_ob = max(over_budget_pairs, key=lambda x: x["duration_s"])
+                        lims.append(
+                            f"pair_timeout_s={pair_timeout_s}s exceeded on {len(over_budget_pairs)} completed static pair(s) "
+                            f"(worst={worst_ob['parts']} at {worst_ob['duration_s']:.6f}s; M4 fail-closed)."
+                        )
+                    if total_budget_exceeded:
+                        lims.append(
+                            f"timeout_s={timeout_s}s exceeded on completion (elapsed={total_elapsed:.4f}s; M4 fail-closed)."
+                        )
                     worker_payload["open_limitations"] = triad_c.dedupe_strings(lims)
                     if isinstance(worker_payload.get("triad_envelope"), dict):
                         worker_payload["triad_envelope"]["status"] = "INCONCLUSIVE"

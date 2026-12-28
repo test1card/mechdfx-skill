@@ -2781,3 +2781,206 @@ def test_triad_1_2_cots_zone_matrix_generator(tmp_path: Path):
         bp.write_text(json.dumps(bad), encoding="utf-8")
         rc_b, out_b = _run_json("cots_envelope_check.py", ["--input", str(bp), "--allow-self-attested"])
         assert rc_b == 64 and out_b["error_code"] == "SCHEMA_ERROR", (idx, rc_b, out_b)
+
+
+def test_astra_triad12_signoff_x1_m1_p1_m2_m3_m4_regressions(tmp_path: Path):
+    """Direct regressions for all Astra Triad 1.2 Sign-Off findings: X1, M1, P1 #1 (AR numeric), M2, M3, M4."""
+    # --- X1 (Addendum 1.2.1 §A1): semantic_dimension_rules + internal conflict fail-closed ---
+    cat = tc.load_quantity_catalog()
+    assert isinstance(cat.get("semantic_dimension_rules"), list) and len(cat["semantic_dimension_rules"]) >= 15
+
+    def _req(metric: str, unit: str) -> dict:
+        return {
+            "schema": "triad_requirement.v1",
+            "id": f"X1-{metric}",
+            "statement": f"Check {metric}",
+            "source_ref": "ADD-1.2.1",
+            "mode": "operating",
+            "target_object": "housing",
+            "verification_method": "analysis",
+            "owner_tool": "mechdfx",
+            "criterion": {"metric": metric, "op": "<=", "limit": 1.0, "unit": unit},
+            "depends_on": [],
+            "analysis_status": "PASS",
+            "experimental_status": "NOT_REQUIRED",
+        }
+
+    # Positive controls required by Addendum 1.2.1 §A1
+    for metric, unit in (
+        ("heat_load", "W"),
+        ("energy_total", "J"),
+        ("contact_area_mm2", "mm2"),
+        ("working_clearance_um", "um"),
+        ("thermal_resistance", "K/W"),
+        ("thermal_contact_resistance", "m2*K/W"),
+        ("temp_max_K", "K"),
+        ("temp_rise_deltaK", "deltaK"),
+    ):
+        assert tc.validate_triad_requirement_doc(_req(metric, unit))["status"] == "PASS"
+
+    # Negative pairs required by Addendum 1.2.1 §A1 (incl. internal conflict contact_area_mm / mm!)
+    for metric, unit in (
+        ("heat_load", "J"),
+        ("energy_total", "W"),
+        ("contact_area_mm", "mm"),
+        ("contact_area_mm", "mm2"),
+        ("contact_area_mm2", "mm"),
+        ("temp_max_K", "deltaK"),
+        ("temp_rise_deltaK", "K"),
+        ("thermal_resistance", "m2*K/W"),
+        ("thermal_contact_resistance", "K/W"),
+    ):
+        with pytest.raises(ValueError, match="dimensional"):
+            tc.validate_triad_requirement_doc(_req(metric, unit))
+
+    # --- M1 (Addendum 1.2.1 §A3): quantitative consumable/bulk_consumable with mass_each_kg=null NEVER gives 0 kg PASS! ---
+    for c_status in ("consumable", "bulk_consumable"):
+        pkg_m1 = {
+            "document_header": {"designation": "M1-01", "revision": "A"},
+            "cad_parts": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
+            "bom_items": [
+                {"part_number": "P", "qty": 1, "mass_each_kg": 1.0, "cad_status": "modeled"},
+                {"part_number": "Q", "qty": 1, "mass_each_kg": None, "cad_status": c_status},
+            ],
+            "declared_total_mass_kg": 1.0,
+        }
+        p_m1 = tmp_path / f"m1_{c_status}.json"
+        p_m1.write_text(json.dumps(pkg_m1), encoding="utf-8")
+        rc_m1, r_m1 = _run_json("ssot_bom_check.py", ["--input", str(p_m1)])
+        assert rc_m1 in (1, 2) and r_m1["status"] in ("INCONCLUSIVE", "FAIL")
+        assert "bom_items:Q" in r_m1["missing_mass_items"]
+        assert "mass_rollup" not in r_m1["checked_sections"]
+        assert "mass_rollup" in r_m1["unchecked_sections"]
+        assert r_m1["bom_total_mass_kg"] is None
+        assert r_m1["bom_consumable_mass_kg"] is None
+        assert r_m1["bom_known_partial_mass_kg"] == pytest.approx(1.0)
+
+        # Without declared_total_mass_kg -> INCONCLUSIVE (rc 1), still NOT PASS!
+        pkg_m1_nod = copy.deepcopy(pkg_m1)
+        pkg_m1_nod.pop("declared_total_mass_kg")
+        r_m1_nod = ssot.check_ssot_consistency(pkg_m1_nod)
+        assert r_m1_nod["status"] == "INCONCLUSIVE"
+        assert "bom_items:Q" in r_m1_nod["missing_mass_items"]
+        assert "mass_rollup" not in r_m1_nod["checked_sections"]
+
+    # --- P1 #1 (Addendum 1.2.1 §A3): 1:1 parity with EngCert for numeric AR mass allowance ---
+    base_ar = {
+        "document_header": {"designation": "AR-01", "revision": "A"},
+        "cad_parts": [{"part_number": "P", "qty": 2, "mass_each_kg": Decimal("1.0")}],
+        "bom_items": [
+            {"part_number": "P", "qty": 2, "mass_each_kg": Decimal("1.0"), "cad_status": "modeled"},
+            {"part_number": "G", "qty": "AR", "uom": "g", "cad_status": "consumable"},
+        ],
+    }
+    # Case 1: AR mass=None, declared=2.0 -> PASS (excluded cleanly)
+    ar1 = copy.deepcopy(base_ar)
+    ar1["bom_items"][1]["mass_each_kg"] = None
+    ar1["declared_total_mass_kg"] = Decimal("2.0")
+    r_ar1 = ssot.check_ssot_consistency(ar1)
+    assert r_ar1["status"] == "PASS" and r_ar1["unquantified_ar_items"] == ["G"] and r_ar1["missing_mass_items"] == []
+
+    # Case 2: AR mass=0.1 kg allowance, declared=2.1 -> PASS (counted ONCE: 1 x 0.1)
+    ar2 = copy.deepcopy(base_ar)
+    ar2["bom_items"][1]["mass_each_kg"] = Decimal("0.1")
+    ar2["declared_total_mass_kg"] = Decimal("2.1")
+    r_ar2 = ssot.check_ssot_consistency(ar2)
+    assert r_ar2["status"] == "PASS" and r_ar2["bom_total_mass_kg"] == pytest.approx(2.1)
+    assert r_ar2["ar_mass_allowance_items"] == ["G"] and r_ar2["unquantified_ar_items"] == []
+
+    # Case 3: AR mass=0.1 kg allowance, declared=2.0 -> FAIL (2.1 != 2.0, 1:1 with EngCert REFUTED!)
+    ar3 = copy.deepcopy(base_ar)
+    ar3["bom_items"][1]["mass_each_kg"] = Decimal("0.1")
+    ar3["declared_total_mass_kg"] = Decimal("2.0")
+    r_ar3 = ssot.check_ssot_consistency(ar3)
+    assert r_ar3["status"] == "FAIL" and r_ar3["bom_total_mass_kg"] == pytest.approx(2.1)
+
+    # --- M2: in-process overwrite of standards file (verified true -> false, code change, clause drop) MUST invalidate immediately! ---
+    cdir = tmp_path / "m2_corpus"
+    cdir.mkdir()
+    xf = cdir / "x.json"
+    xf.write_text(json.dumps({"code": "X 1", "verified": True, "clauses": [{"clause": "1.1"}]}), encoding="utf-8")
+    p_row = {"part_number": "P", "qty": 1, "mass_each_kg": Decimal("1.0")}
+    m2_pkg = {"cad_parts": [p_row], "bom_items": [p_row], "standard_references": [{"standard": "X 1", "clause": "1.1"}]}
+
+    r_m2_a = ssot.check_ssot_consistency(m2_pkg, standards_dir=cdir)
+    assert r_m2_a["status"] == "PASS"
+    assert r_m2_a["standards_corpus_checks"]["references"][0]["status"] == "reference_verified"
+
+    # Overwrite verified: true -> false in the SAME Python process!
+    xf.write_text(json.dumps({"code": "X 1", "verified": False, "clauses": [{"clause": "1.1"}]}), encoding="utf-8")
+    r_m2_b = ssot.check_ssot_consistency(m2_pkg, standards_dir=cdir)
+    assert r_m2_b["status"] == "INCONCLUSIVE"
+    assert r_m2_b["standards_corpus_checks"]["references"][0]["status"] == "unverified_corpus_entry"
+    assert r_m2_b["standards_corpus_checks"]["references"][0]["sha256"] == hashlib.sha256(xf.read_bytes()).hexdigest()
+
+    # Overwrite removing clause 1.1 in the SAME Python process -> FAIL!
+    xf.write_text(json.dumps({"code": "X 1", "verified": True, "clauses": [{"clause": "2.0"}]}), encoding="utf-8")
+    r_m2_c = ssot.check_ssot_consistency(m2_pkg, standards_dir=cdir)
+    assert r_m2_c["status"] == "FAIL"
+    assert r_m2_c["standards_corpus_checks"]["references"][0]["status"] == "clause_not_found"
+
+    # Overwrite changing code X 1 -> X 2 in the SAME Python process -> FAIL (not_found)!
+    xf.write_text(json.dumps({"code": "X 2", "verified": True, "clauses": [{"clause": "1.1"}]}), encoding="utf-8")
+    r_m2_d = ssot.check_ssot_consistency(m2_pkg, standards_dir=cdir)
+    assert r_m2_d["status"] == "FAIL"
+    assert r_m2_d["standards_corpus_checks"]["references"][0]["status"] == "not_found"
+
+    # --- M3: string negative verified ("false", "no", "0", "preliminary", "revoked") beats status: "active"! ---
+    for neg_val in ("false", "no", "0", "draft", "preliminary", "revoked", "superseded"):
+        nf = cdir / "n.json"
+        nf.write_text(json.dumps({"code": "N 1", "verified": neg_val, "status": "active"}), encoding="utf-8")
+        m3_pkg = {"cad_parts": [p_row], "bom_items": [p_row], "standard_references": [{"standard": "N 1"}]}
+        p_m3 = tmp_path / f"m3_{neg_val}.json"
+        p_m3.write_text(json.dumps({
+            "cad_parts": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
+            "bom_items": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
+            "standard_references": [{"standard": "N 1"}],
+        }), encoding="utf-8")
+        rc_m3, r_m3 = _run_json("ssot_bom_check.py", ["--input", str(p_m3), "--standards-dir", str(cdir)])
+        assert rc_m3 == 1 and r_m3["status"] == "INCONCLUSIVE", (neg_val, rc_m3, r_m3)
+        assert r_m3["standards_corpus_checks"]["references"][0]["status"] == "unverified_corpus_entry"
+
+    # --- M4: exact worker-monotonic pair duration enforces --pair-timeout-s even for sub-50ms pairs! ---
+    backend = _require_occt_or_skip()
+    if backend is None:
+        return
+    step_b = EX_DIR / "rev_b_fixed.step"
+    raw_plan = json.loads((EX_DIR / "assembly_plan.json").read_text(encoding="utf-8"))
+    pair_plan = {
+        "vol_tol_mm3": raw_plan["vol_tol_mm3"],
+        "allowed_interferences": raw_plan["allowed_interferences"],
+        "ground_parts": raw_plan["ground_parts"],
+        "allow_static_only": True,
+        "assembly_steps": [],
+    }
+    pp_path = tmp_path / "m4_pairplan.json"
+    pp_path.write_text(json.dumps(pair_plan), encoding="utf-8")
+
+    # Tight 0.001s pair limit on rev_b_fixed.step MUST return INCONCLUSIVE (exit 1), NEVER PASS!
+    proc_m4 = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "cad_dfa_audit.py"),
+            "--step", str(step_b), "--plan", str(pp_path),
+            "--timeout-s", "30", "--pair-timeout-s", "0.001", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc_m4.returncode == 1, (proc_m4.returncode, proc_m4.stderr, proc_m4.stdout[:400])
+    rep_m4 = json.loads(proc_m4.stdout)
+    assert rep_m4["status"] == "INCONCLUSIVE"
+    assert rep_m4["triad_envelope"]["status"] == "INCONCLUSIVE"
+    assert rep_m4["timed_out"] is True
+    assert rep_m4.get("timed_out_pairs") or rep_m4.get("over_budget_pairs")
+
+    # Adequate budget (--timeout-s 60 --pair-timeout-s 10) on full assembly_plan.json stays PASS (exit 0)!
+    proc_m4_ok = subprocess.run(
+        [
+            sys.executable, str(SCRIPTS / "cad_dfa_audit.py"),
+            "--step", str(step_b), "--plan", str(EX_DIR / "assembly_plan.json"),
+            "--timeout-s", "60", "--pair-timeout-s", "10", "--json",
+        ],
+        capture_output=True, text=True, check=False,
+    )
+    assert proc_m4_ok.returncode == 0, (proc_m4_ok.returncode, proc_m4_ok.stderr, proc_m4_ok.stdout[:400])
+    rep_m4_ok = json.loads(proc_m4_ok.stdout)
+    assert rep_m4_ok["status"] == "PASS" and rep_m4_ok["triad_envelope"]["status"] == "PASS"
