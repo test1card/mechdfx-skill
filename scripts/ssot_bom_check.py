@@ -702,36 +702,49 @@ def _parse_simple_yaml_mapping(text: str) -> dict[str, Any]:
     return out
 
 
+def _classify_flag_value(v: Any, fmap: dict[str, Any]) -> str:
+    """Classify a non-None verification/completeness flag value as 'pos', 'neg', or 'unknown' (M3)."""
+    if isinstance(v, bool):
+        return "pos" if v else "neg"
+    if isinstance(v, (int, float, Decimal)):
+        if isinstance(v, float) and not math.isfinite(v):
+            return "neg"
+        if v == 0:
+            return "neg"
+        if v == 1:
+            return "pos"
+        return "unknown"
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if not low:
+            return "unknown"
+        if low in _DEFAULT_BOOL_FALSE_VALUES or low in fmap["unverified_values"]:
+            return "neg"
+        if low in fmap["verified_values"] or low in _DEFAULT_BOOL_TRUE_VALUES:
+            return "pos"
+        return "unknown"
+    return "unknown"
+
+
 def _infer_verified_status(doc: dict[str, Any], fmap: dict[str, Any]) -> str:
-    """Resolve explicit verification status ('verified' | 'unverified' | 'file_present') with strict negative precedence (M3)."""
+    """Resolve explicit verification status ('verified' | 'unverified' | 'file_present') with strict negative/unknown precedence (M3)."""
     pos = False
     neg = False
     for k in fmap["complete_keys"]:
         if k in doc and doc[k] is not None:
-            v = doc[k]
-            if v is False or (isinstance(v, str) and v.strip().lower() in _DEFAULT_BOOL_FALSE_VALUES):
-                neg = True
-            elif isinstance(v, str) and v.strip().lower() in fmap["unverified_values"]:
+            cls = _classify_flag_value(doc[k], fmap)
+            if cls != "pos":
                 neg = True
     for k in fmap["verified_keys"]:
         if k not in doc or doc[k] is None:
             continue
-        v = doc[k]
-        is_bool_flag_key = k.lower() in ("verified", "is_verified")
-        if isinstance(v, bool):
-            if v:
-                pos = True
-            else:
-                neg = True
-        elif isinstance(v, str) and v.strip():
-            low = v.strip().lower()
-            if low in _DEFAULT_BOOL_FALSE_VALUES or low in fmap["unverified_values"]:
-                neg = True
-            elif low in fmap["verified_values"] or (is_bool_flag_key and low in _DEFAULT_BOOL_TRUE_VALUES):
-                pos = True
-            elif is_bool_flag_key:
-                # Unknown/unrecognized string on an explicit 'verified' flag must never allow another key to upgrade trust
-                neg = True
+        cls = _classify_flag_value(doc[k], fmap)
+        if cls == "pos":
+            pos = True
+        else:
+            # Explicit negative (False, 0, 0.0, "false", "0", "draft", ...) OR unrecognized non-null value
+            # (e.g. verified: 2, verified: "maybe", verified: []) MUST block upgrading via status: "active"
+            neg = True
     if neg:
         return "unverified"
     if pos:

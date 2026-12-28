@@ -2925,20 +2925,44 @@ def test_astra_triad12_signoff_x1_m1_p1_m2_m3_m4_regressions(tmp_path: Path):
     assert r_m2_d["status"] == "FAIL"
     assert r_m2_d["standards_corpus_checks"]["references"][0]["status"] == "not_found"
 
-    # --- M3: string negative verified ("false", "no", "0", "preliminary", "revoked") beats status: "active"! ---
-    for neg_val in ("false", "no", "0", "draft", "preliminary", "revoked", "superseded"):
-        nf = cdir / "n.json"
-        nf.write_text(json.dumps({"code": "N 1", "verified": neg_val, "status": "active"}), encoding="utf-8")
-        m3_pkg = {"cad_parts": [p_row], "bom_items": [p_row], "standard_references": [{"standard": "N 1"}]}
-        p_m3 = tmp_path / f"m3_{neg_val}.json"
-        p_m3.write_text(json.dumps({
-            "cad_parts": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
-            "bom_items": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
-            "standard_references": [{"standard": "N 1"}],
-        }), encoding="utf-8")
-        rc_m3, r_m3 = _run_json("ssot_bom_check.py", ["--input", str(p_m3), "--standards-dir", str(cdir)])
-        assert rc_m3 == 1 and r_m3["status"] == "INCONCLUSIVE", (neg_val, rc_m3, r_m3)
-        assert r_m3["standards_corpus_checks"]["references"][0]["status"] == "unverified_corpus_entry"
+    # --- M3: negative/unrecognized flags (bool, string, numeric 0/0.0/2, list, complete:0) beat status: "active"! ---
+    p_m3_std = tmp_path / "m3_std.json"
+    p_m3_std.write_text(json.dumps({
+        "cad_parts": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
+        "bom_items": [{"part_number": "P", "qty": 1, "mass_each_kg": 1.0}],
+        "standard_references": [{"standard": "ISO 100"}],
+    }), encoding="utf-8")
+    m3_dir = tmp_path / "m3_corpus"
+    m3_dir.mkdir()
+    for tag, doc_obj, exp_rc, exp_ref_st in (
+        ("str_false", {"code": "ISO 100", "verified": "false", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("str_no", {"code": "ISO 100", "verified": "no", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("str_zero", {"code": "ISO 100", "verified": "0", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("str_draft", {"code": "ISO 100", "verified": "draft", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("str_prelim", {"code": "ISO 100", "verified": "preliminary", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("str_revoked", {"code": "ISO 100", "verified": "revoked", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("int_zero", {"code": "ISO 100", "verified": 0, "status": "active"}, 1, "unverified_corpus_entry"),
+        ("float_zero", {"code": "ISO 100", "verified": 0.0, "status": "active"}, 1, "unverified_corpus_entry"),
+        ("complete_zero", {"code": "ISO 100", "complete": 0, "status": "active"}, 1, "unverified_corpus_entry"),
+        ("int_two", {"code": "ISO 100", "verified": 2, "status": "active"}, 1, "unverified_corpus_entry"),
+        ("str_maybe", {"code": "ISO 100", "verified": "maybe", "status": "active"}, 1, "unverified_corpus_entry"),
+        ("empty_list", {"code": "ISO 100", "verified": [], "status": "active"}, 1, "unverified_corpus_entry"),
+        ("int_one", {"code": "ISO 100", "verified": 1, "status": "active"}, 0, "reference_verified"),
+        ("bool_true", {"code": "ISO 100", "verified": True, "status": "active"}, 0, "reference_verified"),
+        ("none_fallback", {"code": "ISO 100", "verified": None, "status": "active"}, 0, "reference_verified"),
+    ):
+        (m3_dir / "s.json").write_text(json.dumps(doc_obj), encoding="utf-8")
+        rc_m3, r_m3 = _run_json("ssot_bom_check.py", ["--input", str(p_m3_std), "--standards-dir", str(m3_dir)])
+        assert rc_m3 == exp_rc, (tag, rc_m3, r_m3)
+        assert r_m3["standards_corpus_checks"]["references"][0]["status"] == exp_ref_st, (tag, r_m3)
+
+    # Custom .standards-map.json numeric 0 also blocks status: "active"
+    m3_custom = tmp_path / "m3_custom"
+    m3_custom.mkdir()
+    (m3_custom / ".standards-map.json").write_text(json.dumps({"verified_keys": ["qa_ok", "status"]}), encoding="utf-8")
+    (m3_custom / "s.json").write_text(json.dumps({"code": "ISO 100", "qa_ok": 0, "status": "active"}), encoding="utf-8")
+    rc_mc, r_mc = _run_json("ssot_bom_check.py", ["--input", str(p_m3_std), "--standards-dir", str(m3_custom)])
+    assert rc_mc == 1 and r_mc["standards_corpus_checks"]["references"][0]["status"] == "unverified_corpus_entry"
 
     # --- M4: exact worker-monotonic pair duration enforces --pair-timeout-s even for sub-50ms pairs! ---
     backend = _require_occt_or_skip()
