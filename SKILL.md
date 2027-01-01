@@ -3,7 +3,9 @@ name: mechdfx
 description: >-
   Use when designing, reviewing, or releasing mechanical hardware, CAD/STEP
   (.step/.stp) assemblies, engineering drawings, BOMs, or shop-floor packages.
-  Audits ordered assembly trajectories, 3D socket/wrench access, worst-case
+  Guides mechanical concept selection from a brief, design sequencing,
+  trade studies and verification planning. Audits ordered assembly
+  trajectories, 3D socket/wrench access, worst-case
   bearing lands/chamfers, blind taps, O-ring grooves, bolt torque/preload,
   ergonomics/CoG tilt stability, DFM/metrology guard bands and TUR, COTS
   operating envelopes/derating curves, safety stop-category state machines,
@@ -25,15 +27,18 @@ metadata:
 > **`mechdfx` owns hardware reality** ("can a shop make and inspect it, can a human assemble and service it
 > with real tools without dropping, crushing, or binding anything, do COTS limits and safety states hold across
 > every mode, and are CAD, BOM, schematics, and drawings 1:1 consistent?"). **This file is the router** — load
-> a file from `references/` only when its gate is in play.
+> the relevant workflow or gate from `references/` on demand.
 
 ## Start here (pick the situation)
 
 | Situation | First action |
 |---|---|
-| **New mechanism / assembly CAD** | Lock datum scheme (3-2-1), assembly sequence, serviceability boundaries, and **Gate 0** OEM interface list before detailing fasteners, grooves, or tolerances. |
-| **Design revision / ECO** | State only **what changed**, re-run every deterministic gate touched by the delta (sweep, tool envelope, `gap(z)`, stack-up, DFM/TUR, COTS, SSOT `--baseline`), and verify FFF part-number rules. |
+| **Brief only / new mechanism / concept selection** | Read [the design workflow](references/design-workflow.md). Define acceptance and interfaces, allocate budgets, compare concepts and test the assumption most likely to change the choice before detailing. |
+| **Assembly layout** | Trace load paths and motion in each mode. Choose datums and locating constraints, plan assembly and service access, and list **Gate 0** OEM interfaces before detailing fasteners, grooves or tolerances. |
+| **Design revision / ECO** | Trace changed inputs to affected predictions and evidence using [the design workflow](references/design-workflow.md). Re-run every deterministic gate touched by the delta (sweep, tool envelope, `gap(z)`, stack-up, DFM/TUR, COTS, SSOT `--baseline`), and verify FFF part-number rules. |
 | **Pre-release / shop-floor review** | Run all applicable deterministic scripts in `scripts/` fail-closed, audit all 7 gates below, and separate automated passes from open **Human & Shop-Floor Gates**. |
+
+For design work, report the current decision, supporting revision and limiting margin, what could change the choice, and the next discriminating check. Keep each claim tied to one configuration and operating case. For a focused audit go directly to the relevant gate.
 
 ## Two-layer architecture: code gates vs human gates
 

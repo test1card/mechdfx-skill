@@ -2,6 +2,11 @@
   "_about": "Machine-readable index of references/*.md for agent/human navigation. CI asserts file list, titles, and exact line counts match references/.",
   "references": [
     {
+      "file": "references/design-workflow.md",
+      "title": "Mechanical design workflow from requirements to prototype evidence",
+      "lines": 81
+    },
+    {
       "file": "references/dfa-kinematics-service.md",
       "title": "Gate 1 — DFA: Assembly & Serviceability Kinematics",
       "lines": 115

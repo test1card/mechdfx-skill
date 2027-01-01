@@ -1,5 +1,5 @@
 {
-  "_about": "Balanced implicit-trigger and near-miss negative routing evaluation suite (22 cases: 11 should_trigger=true covering all 7 gates without naming the skill, 11 should_trigger=false covering FEMis FEA/CFD boundaries, PCB layout, software, and non-engineering tasks).",
+  "_about": "Balanced routing evaluation suite with 12 positive cases covering early design and all 7 gates, and 12 negative cases covering solver work, PCB layout, software and unrelated tasks.",
   "cases": [
     {
       "id": "trig-pos-01-step-sweep",
@@ -79,6 +79,13 @@
       "rationale": "CAD-BOM-drawing-schematic 1:1 SSOT and FFF ECO governance (Gate 7)."
     },
     {
+      "id": "trig-pos-12-design-workflow",
+      "prompt": "We have a brief for a removable belt tensioner and no drawings yet. What should we do first, how should we compare a screw and a cam, and which checks should precede detailed design?",
+      "should_trigger": true,
+      "category": "mechanical_design_workflow",
+      "rationale": "Planning an assembly from requirements through concept selection and verification."
+    },
+    {
       "id": "trig-neg-01-fea-gci",
       "prompt": "Run a three-mesh Grid Convergence Index (GCI) study in Ansys MAPDL to quantify discretization error on our steady-state nonlinear contact stress model.",
       "should_trigger": false,
@@ -154,6 +161,13 @@
       "should_trigger": false,
       "category": "academic_citations",
       "rationale": "Bibliography/citation verification is unrelated to mechanical DfX."
+    },
+    {
+      "id": "trig-neg-12-solver-workflow",
+      "prompt": "For an existing belt tensioner with fixed geometry and loads, give the solver sequence for a nonlinear contact simulation, mesh refinement and numerical convergence checks only.",
+      "should_trigger": false,
+      "category": "solver_workflow",
+      "rationale": "The requested work is entirely within solver setup and numerical verification."
     }
   ]
 }

@@ -44,8 +44,8 @@ python3 scripts/run_skill_evals.py
     `p = 0.0625`, mid-p `0.03125`). With only `16` matched pairs (`20` total clusters), the suite is
     intentionally **underpowered** for statistically significant uplift claims; `--compare` explicitly
     sets `underpowered_warning: true` whenever `n_clusters < 30` or `b + c < 10`.
-- **Trigger routing suite (`evals/trigger_prompts.json`):** 22 balanced implicit-trigger cases
-  (`11` `should_trigger: true` covering all 7 gates without naming `mechdfx`/`DfX`; `11` hard
+- **Trigger routing suite (`evals/trigger_prompts.json`):** 24 balanced implicit-trigger cases
+  (`12` `should_trigger: true` covering early design and all 7 gates without naming `mechdfx`/`DfX`, `12` hard
   near-miss `should_trigger: false` testing the `FEMis` FEA/CFD/GCI boundary, PCB layout, software,
   and non-engineering tasks), validated structurally offline and scorable via `--score-triggers`.
 - **Stdlib paired inference (`scripts/run_skill_evals.py`):** Offline JSONL `--score` / `--compare`

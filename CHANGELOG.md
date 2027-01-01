@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Added a route from a mechanical brief to concept selection, layout, verification and prototype feedback. Included a decision record, a flanged housing example and guidance on rechecking design changes.
+- Added two routing prompts for early design work and a solver-only request. The seven DfX gates and release criteria are unchanged.
+
 ## [0.7.0] - 2026-12-28
 
 Triad 1.2 release adding parent-guarded OCCT timeout/phase profiling, shared `quantity_catalog.json`

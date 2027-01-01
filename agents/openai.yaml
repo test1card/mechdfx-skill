@@ -1,6 +1,6 @@
 interface:
   display_name: "mechdfx — Mechanical Design & DfX"
-  short_description: "Domain-neutral mechanical DfX & deterministic CAD/BOM gates."
-  default_prompt: "Use $mechdfx to audit this mechanical assembly across the 7 DfX gates and separate deterministic passes from Gate 0 human sign-off."
+  short_description: "Plan mechanical designs and check CAD, assembly and release."
+  default_prompt: "Use $mechdfx to plan a mechanical design from requirements or audit an existing assembly. Identify the next decision and separate automated checks from human sign-off."
 policy:
   allow_implicit_invocation: true

@@ -304,7 +304,10 @@ def test_offline_score_compare_and_trigger_scoring(tmp_path):
     # Trigger suite validation & scoring (Python + CLI)
     assert not validate_triggers()
     triggers = load_triggers()
-    assert len(triggers) == 22
+    assert len(triggers) == 24
+    by_category = {t["category"]: t["should_trigger"] for t in triggers}
+    assert by_category["mechanical_design_workflow"] is True
+    assert by_category["solver_workflow"] is False
     trig_preds = tmp_path / "trig.jsonl"
     trig_rows = [{"id": t["id"], "triggered": t["should_trigger"]} for t in triggers]
     with trig_preds.open("w", encoding="utf-8") as ft:

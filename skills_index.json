@@ -1,16 +1,17 @@
 {
-  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, 7 universal DfX references, 8 Draft 2020-12 input/exchange schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
+  "_about": "Top-level machine-readable manifest of the mechdfx skill — entry point for agents and humans to discover the router, design workflow, 7 universal DfX references, 8 Draft 2020-12 input/exchange schemas, runnable scripts, and paired/trigger eval suites. CI enforces exact sync with the tree.",
   "name": "mechdfx",
   "version": "0.7.0",
   "skill": "SKILL.md",
-  "summary": "Standalone, domain-neutral mechanical design, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
+  "summary": "Standalone, domain-neutral mechanical design planning, concept selection, CAD authoring, DfX auditing, and shop-floor release-readiness playbook with fail-closed Python and OCCT scripts. Orthogonal companion to FEMis.",
   "governance": {
+    "design_workflow": "references/design-workflow.md",
     "gates": "SKILL.md (## The 7 universal mechanical design gates (router))",
     "status_model": ["CONCEPT / DRAFT", "RELEASE-CANDIDATE"],
     "human_gates": "SKILL.md (## Two-layer architecture: code gates vs human gates)"
   },
   "references_index": "references_index.json",
-  "reference_count": 7,
+  "reference_count": 8,
   "schemas": [
     "schemas/assembly_plan.schema.json",
     "schemas/cots_envelope.schema.json",
@@ -60,7 +61,7 @@
     "cases": 36,
     "pairs": 16,
     "triggers_file": "evals/trigger_prompts.json",
-    "trigger_cases": 22,
+    "trigger_cases": 24,
     "runner": "scripts/run_skill_evals.py"
   },
   "tests": {
